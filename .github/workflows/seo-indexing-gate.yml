@@ -1,0 +1,82 @@
+name: SEO Indexing Gate
+
+# Pre-merge SEO/AEO gate for smmagent.app. The app renders on demand (no static HTML), so the job
+# builds it, starts it, fetches every sitemap URL plus robots.txt / sitemap.xml / llms.txt into a
+# directory and runs the shared checker in dir mode: canonical, title/meta, noindex, JSON-LD,
+# og tags, sitemap/robots host, internal links. Required status check on main:
+# "Local build SEO check (pre-deploy)". Not path-filtered: a required check that only runs on
+# matching paths blocks every PR it skips. The post-deploy live crawl stays in
+# fast-coolify-deploy.yml (Public Production Canary), which rolls back on failure.
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: seo-indexing-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  local-build-check:
+    name: Local build SEO check (pre-deploy)
+    # Pinned: ubuntu-latest moved to 26.04, which breaks Playwright system deps.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Start the build and materialise the SEO surface (fails closed if empty)
+        run: |
+          set -euo pipefail
+          npx --no-install next start -p 39140 > /tmp/next-start.log 2>&1 &
+          curl -sS --retry 40 --retry-delay 1 --retry-connrefused -o /dev/null http://127.0.0.1:39140/robots.txt
+          python3 .github/scripts/materialise-surface.py \
+            --server http://127.0.0.1:39140 \
+            --canonical https://smmagent.app \
+            --out /tmp/seo-surface
+      - name: Run SEO indexing gate (dir mode)
+        run: |
+          python3 .github/scripts/web-seo-check.py \
+            --dir /tmp/seo-surface \
+            --url https://smmagent.app \
+            --skip-sitemap-files \
+            --json /tmp/seo-report.json
+      - name: Negative control - the gate must reject a page with its canonical removed
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/seo-negative && cp -R /tmp/seo-surface /tmp/seo-negative
+          python3 - <<'PY'
+          import re, pathlib, sys
+          p = pathlib.Path("/tmp/seo-negative/index.html")
+          t = p.read_text(errors="replace")
+          s = re.sub(r'<link[^>]*rel="canonical"[^>]*>', "", t)
+          if s == t:
+              sys.exit("negative control fixture is stale: no rel=canonical in index.html")
+          p.write_text(s)
+          PY
+          set +e
+          python3 .github/scripts/web-seo-check.py --dir /tmp/seo-negative --url https://smmagent.app --skip-sitemap-files > /tmp/seo-negative.txt 2>&1
+          code=$?
+          set -e
+          if [ "$code" -ne 1 ] || ! grep -q 'canonical-missing' /tmp/seo-negative.txt; then
+            echo "::error::negative control FAILED - expected exit 1 with canonical-missing, got $code"
+            cat /tmp/seo-negative.txt
+            exit 1
+          fi
+          echo "negative control OK"
+      - name: Upload SEO report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: seo-report
+          path: /tmp/seo-report.json
+          if-no-files-found: ignore
