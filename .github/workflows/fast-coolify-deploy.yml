@@ -24,7 +24,7 @@ env:
 jobs:
   gate:
     name: Local Gates
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       duration_seconds: ${{ steps.gate-duration.outputs.seconds }}
     steps:
@@ -81,7 +81,7 @@ jobs:
 
   build:
     name: Build and Push GHCR Image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: gate
     timeout-minutes: 20
     permissions:
@@ -144,7 +144,7 @@ jobs:
 
   deploy:
     name: Trigger Coolify Deploy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs:
       - gate
       - build
@@ -229,7 +229,7 @@ jobs:
 
   canary:
     name: Public Production Canary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: deploy
     timeout-minutes: 15
     outputs:
@@ -393,7 +393,7 @@ jobs:
 
   rollback:
     name: Roll Back Failed Canary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs:
       - deploy
       - canary
@@ -435,7 +435,7 @@ jobs:
 
   report:
     name: Write Deploy Report
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: write
