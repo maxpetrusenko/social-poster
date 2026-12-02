@@ -53,7 +53,14 @@ export default async function BuyerPageRoute({ params }: Props) {
               </section>
             ))}
           </div>
-          <nav aria-label="Other use cases" className="mt-12 text-sm">
+          {isSiteFlagOn("seo_h007") && (
+            <p className="mt-12 text-sm">
+              <Link href="/services" className="text-[var(--accent-tech)] hover:underline">
+                All SMM Agent services and use cases
+              </Link>
+            </p>
+          )}
+          <nav aria-label="Other use cases" className="mt-8 text-sm">
             <ul className="space-y-2">
               {others.map((o) => (
                 <li key={o.slug}>

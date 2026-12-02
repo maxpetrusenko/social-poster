@@ -2,6 +2,7 @@ import type { MetadataRoute } from "next";
 import { isSiteFlagOn } from "@/lib/seo-flags";
 import { BLOG_POSTS } from "@/lib/blog/posts";
 import { getPublishedDynamicBlogPosts } from "@/lib/blog/automation";
+import { SERVICE_PAGES, HUB_PAGES_LASTMOD } from "@/lib/seo/hub-pages";
 import { BUYER_PAGES, BUYER_PAGES_LASTMOD } from "@/lib/seo/buyer-pages";
 import {
   getCanonicalUrl,
@@ -97,6 +98,19 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       }))
     : [];
 
+  // seo_h007: /services hub and one page per service (site flag; off = not listed, routes 404).
+  const hubPages: MetadataRoute.Sitemap = isSiteFlagOn("seo_h007")
+    ? [
+        { url: urlFor("/services"), lastModified: toLastModified(HUB_PAGES_LASTMOD), changeFrequency: "monthly" as const, priority: 0.8 },
+        ...SERVICE_PAGES.map((page) => ({
+          url: urlFor(`/services/${page.slug}`),
+          lastModified: toLastModified(HUB_PAGES_LASTMOD),
+          changeFrequency: "monthly" as const,
+          priority: 0.7,
+        })),
+      ]
+    : [];
+
   return [
     {
       url: urlFor("/"),
@@ -111,6 +125,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       priority: 0.8,
     },
     ...fixed,
+    ...hubPages,
     ...buyerPages,
     ...legal,
     ...blogCategories,

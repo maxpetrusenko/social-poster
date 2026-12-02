@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { headers } from "next/headers";
+import { isSiteFlagOn } from "@/lib/seo-flags";
 import {
   getPublicSiteBrandName,
   normalizeHost,
@@ -33,6 +34,9 @@ export async function LandingFooter({
           {resolvedBrandName}
         </div>
         <div className="flex flex-wrap justify-center gap-x-5 gap-y-2">
+          {isSiteFlagOn("seo_h007") && (
+            <Link href="/services" className="hover:text-[var(--ink)] transition-colors">Services</Link>
+          )}
           <Link href="/blog" className="hover:text-[var(--ink)] transition-colors">Blog</Link>
           <Link href="/privacy" className="hover:text-[var(--ink)] transition-colors">Privacy Policy</Link>
           <Link href="/terms" className="hover:text-[var(--ink)] transition-colors">Terms of Service</Link>
