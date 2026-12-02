@@ -65,13 +65,13 @@ export const SERVICE_PAGES: ServicePage[] = [
     name: "Post scheduling",
     title: "Social Media Post Scheduling Tool | SMM Agent",
     description:
-      "Social media post scheduling across connected accounts: approved posts go out at the slots you set. Join the SMM Agent waitlist.",
+      "Social media post scheduling across connected accounts: posts go out at the slots you set. Join the SMM Agent waitlist.",
     h1: "Social media post scheduling",
     intro:
-      "SMM Agent handles social media post scheduling: approved posts go out at the time slots you set, across the platforms you connect.",
+      "SMM Agent handles social media post scheduling: posts go out at the time slots you set, across the platforms you connect.",
     points: [
       { heading: "Slots you control", body: "Pick when posts go out for each account." },
-      { heading: "Approved posts only", body: "Only drafts that someone approved enter the schedule." },
+      { heading: "Works with approvals", body: "With approvals on, only drafts a person approved enter the schedule." },
       { heading: "One calendar", body: "See what is queued across all connected accounts in one place." },
     ],
     buyerSlugs: ["social-media-scheduler-for-agencies", "ai-social-media-manager-for-small-teams"],
@@ -81,10 +81,10 @@ export const SERVICE_PAGES: ServicePage[] = [
     name: "Approval workflow",
     title: "Social Media Approval Workflow | SMM Agent",
     description:
-      "A social media approval workflow: drafts wait for sign-off and nothing publishes until someone approves it. Join the SMM Agent waitlist.",
+      "A social media approval workflow: when approvals are on, drafts wait for sign-off before they publish. Join the SMM Agent waitlist.",
     h1: "Social media approval workflow",
     intro:
-      "SMM Agent gives you a social media approval workflow: drafts wait in a review queue and nothing publishes until a person approves it.",
+      "SMM Agent gives you a social media approval workflow: when approvals are on, drafts wait in a review queue until a person approves them.",
     points: [
       { heading: "Review queue", body: "Pending drafts sit in one list for approve, edit or reject." },
       { heading: "Human sign-off", body: "Publishing follows your approval mode, so you decide how much is automatic." },

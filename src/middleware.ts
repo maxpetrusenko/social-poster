@@ -23,6 +23,7 @@ import {
 const PUBLIC_PRODUCT_PATHS = [
   "/social-media-bot",
   "/for",
+  "/services",
   "/sitemap.xml",
   "/robots.txt",
 ];
@@ -91,7 +92,9 @@ function isSeoPublicPath(pathname: string) {
     SEO_PUBLIC_PATHS.includes(pathname) ||
     pathname.startsWith("/blog/") ||
     pathname.startsWith("/docs/") ||
-    pathname.startsWith("/for/")
+    pathname.startsWith("/for/") ||
+    pathname === "/services" ||
+    pathname.startsWith("/services/")
   );
 }
 
