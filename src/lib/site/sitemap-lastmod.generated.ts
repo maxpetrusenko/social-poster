@@ -34,16 +34,16 @@ export const ROUTE_SOURCES: Record<string, string[]> = {
 
 /** static route -> newest commit date (%cs) among that route's source paths. */
 export const ROUTE_LASTMOD: Record<string, string> = {
-  "/": "2026-09-21",
-  "/blog": "2026-10-22",
-  "/docs": "2026-07-24",
-  "/social-media-bot": "2026-09-15",
-  "/privacy": "2026-07-24",
-  "/terms": "2026-07-24",
+  "/": "2026-12-02",
+  "/blog": "2026-10-30",
+  "/docs": "2026-10-30",
+  "/social-media-bot": "2026-10-30",
+  "/privacy": "2026-10-30",
+  "/terms": "2026-10-30",
 };
 
 /**
  * Newest generated value. Last-resort fallback so no sitemap entry can ever be
  * emitted without a lastmod; still source-derived, never the request time.
  */
-export const LATEST_ROUTE_LASTMOD = "2026-10-22";
+export const LATEST_ROUTE_LASTMOD = "2026-12-02";
