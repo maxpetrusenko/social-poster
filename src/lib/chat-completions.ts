@@ -24,13 +24,18 @@ export type ChatCompletionsCall = {
   jsonMode?: boolean;
   maxTokens?: number;
   temperature?: number;
+  /**
+   * DeepSeek v4 models think by default and the reasoning tokens count against max_tokens. A long prompt can spend the
+   * whole budget on reasoning, leaving content empty (finish_reason length). "disabled" sends thinking off.
+   */
+  thinking?: "disabled";
   signal?: AbortSignal;
   tags?: string[];
   metadata?: Record<string, unknown>;
 };
 
 type ChatCompletionsResponse = {
-  choices?: Array<{ message?: { content?: string | null } | null }>;
+  choices?: Array<{ message?: { content?: string | null } | null; finish_reason?: string | null }>;
 };
 
 function getLangSmithProject() {
@@ -63,6 +68,9 @@ export async function callChatCompletions(
       };
       if (typeof call.temperature === "number") body.temperature = call.temperature;
       if (call.jsonMode) body.response_format = { type: "json_object" };
+      if (call.thinking === "disabled" && /deepseek\.com/i.test(call.baseUrl)) {
+        body.thinking = { type: "disabled" };
+      }
 
       const response = await fetch(chatCompletionsUrl(call.baseUrl), {
         method: "POST",
@@ -88,8 +96,11 @@ export async function callChatCompletions(
 
       const content = parsed.choices?.[0]?.message?.content ?? "";
       if (!content.trim()) {
-        // Empty content in JSON mode is a provider failure, not a valid draft.
-        throw new ChatCompletionsError(response.status, raw);
+        // Empty content in JSON mode is a provider failure, not a valid draft. finish_reason first so a log says why.
+        throw new ChatCompletionsError(
+          response.status,
+          `finish_reason=${parsed.choices?.[0]?.finish_reason ?? "unknown"} ${raw}`
+        );
       }
 
       return content;

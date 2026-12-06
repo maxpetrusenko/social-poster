@@ -17,6 +17,8 @@ export type WritingModelCall = {
   /** Ask for a JSON object response. */
   json?: boolean;
   maxTokens?: number;
+  /** DeepSeek thinking mode. Off by default: reasoning tokens eat max_tokens and leave content empty on long prompts. */
+  thinking?: "enabled" | "disabled";
   /** Forwarded only to the Responses API provider. */
   reasoning?: { effort: "low" | "medium" | "high" };
   signal?: AbortSignal;
@@ -89,6 +91,7 @@ export async function callWritingModel(input: WritingModelCall): Promise<Writing
           prompt: input.prompt,
           jsonMode: input.json,
           maxTokens: input.maxTokens,
+          thinking: input.thinking === "enabled" ? undefined : "disabled",
           signal: input.signal,
           tags: input.tags,
           metadata: { ...input.metadata, modelSource: runtime.source, provider: runtime.provider },
