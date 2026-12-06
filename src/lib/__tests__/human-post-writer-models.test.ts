@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/safe-remote-fetch", () => ({ safeFetchRemote: vi.fn(async () => null) }));
@@ -53,8 +53,24 @@ const RESPONSES_PAYLOAD = {
 };
 
 describe("draftHumanPostContent writing models", () => {
+  beforeEach(() => {
+    process.env.FEED_WRITER_OPENAI_FALLBACK = "1"; // these cases exercise the provider chain itself
+  });
   afterEach(() => {
     vi.clearAllMocks();
+    delete process.env.FEED_WRITER_OPENAI_FALLBACK;
+  });
+
+  it("writes on DeepSeek alone by default and never calls OpenAI", async () => {
+    delete process.env.FEED_WRITER_OPENAI_FALLBACK;
+    vi.mocked(resolveWritingRuntimes).mockResolvedValue([DEEPSEEK, OPENAI]);
+    vi.mocked(callChatCompletions).mockRejectedValue(new Error("Chat completions API error: 500"));
+
+    const drafts = await draftHumanPostContent(STORY, ["twitter", "linkedin"]);
+
+    expect(drafts.source).toBe("fallback");
+    expect(callOpenAIResponses).not.toHaveBeenCalled();
+    expect(drafts.error).not.toContain("openai/");
   });
 
   it("writes with the DeepSeek chat protocol first", async () => {
