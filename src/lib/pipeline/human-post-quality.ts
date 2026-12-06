@@ -1,5 +1,6 @@
 import { cleanRichText } from "./content-clean";
 import { findNoAiSlopIssues } from "../writing/no-ai-slop";
+import { lintXVoice } from "../writing/x-voice-lint";
 
 export type PostQualityStory = {
   title: string;
@@ -129,6 +130,9 @@ export function assessPostQuality(
   }
 
   if (containsGenericPhrase(text)) reasons.push("generic_filler");
+  if (normalizePlatform(platform) === "twitter") {
+    for (const hit of lintXVoice(content)) reasons.push(`x_lint:${hit}`);
+  }
   for (const issue of findNoAiSlopIssues(content)) {
     reasons.push(`no_ai_slop:${issue.code}`);
   }
