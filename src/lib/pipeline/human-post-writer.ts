@@ -1,4 +1,5 @@
 import { resolveWritingRuntimes, type WritingRuntime } from "@/lib/model-runtime";
+import { preferDeepseekOnly } from "@/lib/writing-runtime-filter";
 import { callWritingModel, extractResponsesText } from "@/lib/writing-model";
 import { safeFetchRemote } from "@/lib/safe-remote-fetch";
 import type { RssSettingsConfig } from "@/lib/rss-config";
@@ -64,10 +65,12 @@ export async function draftHumanPostContent(
   const fallback = buildFallbackDrafts(sanitizedStory, normalizedPlatforms);
 
   try {
-    const runtimes = await resolveWritingRuntimes({
-      workspaceId: options.workspaceId ?? null,
-      fallbackModel: DEFAULT_MODEL,
-    });
+    const runtimes = preferDeepseekOnly(
+      await resolveWritingRuntimes({
+        workspaceId: options.workspaceId ?? null,
+        fallbackModel: DEFAULT_MODEL,
+      })
+    );
     if (runtimes.length === 0) {
       return { ...fallback, error: "No writing model credentials available" };
     }
