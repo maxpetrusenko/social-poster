@@ -1,3 +1,5 @@
+import { resolveWritingRuntimes } from "@/lib/model-runtime";
+import { preferDeepseekOnly } from "@/lib/writing-runtime-filter";
 import { callWritingModel, extractResponsesText } from "@/lib/writing-model";
 import {
   assessPostQuality,
@@ -18,7 +20,11 @@ export class FeedPostHold extends Error {
 }
 
 async function ask(name: string, prompt: string, workspaceId: string | null, json: boolean) {
+  const runtimes = preferDeepseekOnly(
+    await resolveWritingRuntimes({ workspaceId, fallbackModel: MODEL, slot: "writing" })
+  );
   const result = await callWritingModel({
+    runtimes,
     name,
     prompt,
     json,
