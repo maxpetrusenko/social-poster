@@ -110,6 +110,10 @@ export function assessPostQuality(
   if (/#\p{L}[\p{L}\p{N}_-]*/u.test(text)) reasons.push("hashtag");
   if (/\bBREAKING\b/i.test(text)) reasons.push("breaking");
   if (containsEmoji(text)) reasons.push("emoji");
+  if (/^(?:HN|Hacker News|Show HN)\s*:/i.test(text) || startsWithSourceLabel(text, story.sourceName)) {
+    reasons.push("source_label_prefix");
+  }
+  if (/\.{3,}\.?$|\u2026$/.test(text)) reasons.push("cut_off");
 
   const titleOccurrences =
     normalizedTitle.length > 12
@@ -180,6 +184,12 @@ export function buildDeterministicPostFallback(
     `${title}.`,
     platform
   );
+}
+
+function startsWithSourceLabel(text: string, sourceName?: string) {
+  const label = (sourceName ?? "").trim();
+  if (label.length < 2) return false;
+  return text.toLowerCase().startsWith(`${label.toLowerCase()}:`);
 }
 
 function firstUsefulSummarySentence(summary: string, title: string) {
