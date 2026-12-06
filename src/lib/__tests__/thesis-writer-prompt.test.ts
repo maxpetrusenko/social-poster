@@ -66,10 +66,11 @@ describe("human post writer prompt with a thesis", () => {
     expect(prompt).not.toContain("stay neutral. Do not invent Max's opinion");
   });
 
-  it("keeps the old neutral contract when no thesis is supplied", () => {
+  it("keeps the no-invention contract when no thesis is supplied", () => {
     const prompt = buildHumanPostPrompt(story, ["twitter"], "Carbon scores 59.", rssSettings, false);
 
-    expect(prompt).toContain("stay neutral. Do not invent Max's opinion");
+    expect(prompt).toContain("Do not invent Max's personal experience, emotion, numbers, or quotes");
+    expect(prompt).toContain("Never open with the source name or a headline paste");
     expect(prompt).not.toContain("<thesis-data>");
   });
 
