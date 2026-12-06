@@ -2,6 +2,7 @@
   "name": "social-poster",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "dev": "NEXT_DIST_DIR=.next-dev next dev --turbopack",
     "dev:https": "APP_URL=https://127.0.0.1:3000 NEXT_DIST_DIR=.next-dev next dev --turbopack --experimental-https --experimental-https-key certs/localhost+2-key.pem --experimental-https-cert certs/localhost+2.pem",
@@ -60,6 +61,7 @@
     "next": "^15.3.0",
     "node-cron": "^3.0.3",
     "nodemailer": "^6.10.0",
+    "posthog-js": "^1.442.1",
     "puppeteer-core": "^24.41.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

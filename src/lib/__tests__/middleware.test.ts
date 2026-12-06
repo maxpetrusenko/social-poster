@@ -207,4 +207,15 @@ describe("middleware auth redirects", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("location")).toBeNull();
   });
+
+  it.each(["/services", "/services/approval-workflow"])(
+    "sets x-seo-path for %s on the marketing host",
+    async (path) => {
+      vi.stubEnv("NODE_ENV", "development");
+      const { middleware } = await import("@/middleware");
+      const response = await middleware(requestFor(`https://smmagent.app${path}`));
+
+      expect(response.headers.get("x-middleware-request-x-seo-path")).toBe(path);
+    }
+  );
 });

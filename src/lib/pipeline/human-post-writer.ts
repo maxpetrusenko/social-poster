@@ -1,11 +1,12 @@
 import { resolveWritingRuntimes, type WritingRuntime } from "@/lib/model-runtime";
-import { callWritingModel } from "@/lib/writing-model";
+import { callWritingModel, extractResponsesText } from "@/lib/writing-model";
 import { safeFetchRemote } from "@/lib/safe-remote-fetch";
 import type { RssSettingsConfig } from "@/lib/rss-config";
 import {
   NO_AI_SLOP_EDITING_INSTRUCTIONS,
   WRITING_INSTRUCTION_PRECEDENCE,
 } from "@/lib/writing/no-ai-slop";
+import { THESIS_WRITING_RULES, thesisToWriterBlock, type Thesis } from "./thesis";
 import {
   assessPostQuality,
   buildDeterministicPostFallback,
@@ -39,6 +40,7 @@ type DraftCall = {
   story: ReturnType<typeof sanitizeHumanPostStory>;
   strict: boolean;
   tags: string[];
+  thesis?: Thesis | null;
 };
 
 
@@ -52,6 +54,8 @@ export async function draftHumanPostContent(
   options: {
     workspaceId?: string | null;
     rssSettings?: RssSettingsConfig | null;
+    /** Supplied point of view. When present the writer stops being neutral. */
+    thesis?: Thesis | null;
   } = {}
 ): Promise<HumanPostDrafts> {
   const normalizedPlatforms = Array.from(new Set(platformTypes.map(normalizePlatform)));
@@ -75,6 +79,7 @@ export async function draftHumanPostContent(
       articleText,
       rssSettings: options.rssSettings ?? null,
       strict: false,
+      thesis: options.thesis ?? null,
     });
     const parsed = firstDraft.parsed;
     const usedRuntime = firstDraft.runtime;
@@ -98,6 +103,7 @@ export async function draftHumanPostContent(
           articleText,
           rssSettings: options.rssSettings ?? null,
           strict: true,
+          thesis: options.thesis ?? null,
         })
       ).parsed;
       applyParsedDrafts({
@@ -107,6 +113,33 @@ export async function draftHumanPostContent(
         contentByPlatform,
         qualityIssues,
       });
+    }
+
+    const tightened = await Promise.all(
+      rejectedPlatforms.map(async (platform) => {
+        const previous = contentByPlatform[platform] ?? parsed.contentByPlatform[platform] ?? "";
+        const attempt = await tightenDraft({
+          runtime: usedRuntime,
+          story: sanitizedStory,
+          thesis: options.thesis ?? null,
+          platform,
+          previous,
+          problems: qualityIssues[platform] ?? [],
+        });
+        return { platform, attempt };
+      })
+    );
+    for (const { platform, attempt } of tightened) {
+      const candidate = attempt ? cleanHumanPostDraft(attempt, platform) : "";
+      if (!candidate) continue;
+      const quality = assessPostQuality(candidate, sanitizedStory, platform);
+      if (quality.ok) {
+        contentByPlatform[platform] = candidate;
+      } else {
+        qualityIssues[platform] = Array.from(
+          new Set([...(qualityIssues[platform] ?? []), ...quality.reasons])
+        );
+      }
     }
 
     const acceptedAny = normalizedPlatforms.some(
@@ -147,6 +180,7 @@ async function generateDraft(input: {
   articleText: string;
   rssSettings: RssSettingsConfig | null;
   strict: boolean;
+  thesis?: Thesis | null;
 }): Promise<{ parsed: ReturnType<typeof parseDraftResponse>; runtime: WritingRuntime }> {
   const call: DraftCall = {
     name: input.strict
@@ -157,11 +191,13 @@ async function generateDraft(input: {
       input.platforms,
       input.articleText,
       input.rssSettings,
-      input.strict
+      input.strict,
+      input.thesis ?? null
     ),
     story: input.story,
     strict: input.strict,
     tags: ["pipeline", "social-post", "human-perspective"],
+    thesis: input.thesis ?? null,
   };
 
   const failures: string[] = [];
@@ -176,6 +212,54 @@ async function generateDraft(input: {
   }
 
   throw new Error(`All writing models failed: ${failures.join(" | ")}`);
+}
+
+/**
+ * One last rewrite for a draft that broke a hard limit. Same claim, fewer words:
+ * models routinely land 20-40% over the limit and cutting is a different task from drafting.
+ */
+async function tightenDraft(input: {
+  runtime: WritingRuntime;
+  story: ReturnType<typeof sanitizeHumanPostStory>;
+  thesis: Thesis | null;
+  platform: string;
+  previous: string;
+  problems: string[];
+}): Promise<string> {
+  const limit = input.platform === "twitter" ? X_LIMIT : 900;
+  const prompt = `Rewrite Max's post so it passes the hard limits. Keep the same claim and the same facts. Cut words, never the judgment.
+
+Hard limits:
+- ${limit} characters maximum, aim for ${Math.round(limit * 0.8)}.
+- lowercase, including the first letter.
+- no hashtags, no emoji, no links, no em dashes, no "For builders," preamble.
+- do not add any number that is not in the draft below.
+
+Problems with the current draft: ${input.problems.join("; ") || "length"}.
+
+${input.thesis ? `The view being written: ${input.thesis.claim}\n` : ""}Story title: ${input.story.title}
+
+Current draft:
+${input.previous}
+
+Return the post text only. No quotes, no explanation.`;
+
+  try {
+    const result = await callWritingModel({
+      name: "pipeline-human-post-tighten",
+      prompt,
+      json: false,
+      fallbackModel: input.runtime.model,
+      slot: "writing",
+      runtimes: [input.runtime],
+      tags: ["pipeline", "human-post", "tighten"],
+      metadata: { source: "pipeline", platform: input.platform, title: input.story.title },
+    });
+    const text = (extractResponsesText(result.data) || result.text || "").trim();
+    return text.replace(/^["'`]+|["'`]+$/g, "").trim();
+  } catch {
+    return "";
+  }
 }
 
 async function callRuntime(runtime: WritingRuntime, call: DraftCall) {
@@ -232,7 +316,8 @@ export function buildHumanPostPrompt(
   platforms: string[],
   articleText: string,
   rssSettings: RssSettingsConfig | null,
-  strict: boolean
+  strict: boolean,
+  thesis: Thesis | null = null
 ) {
   const title = story.title;
   const summary = story.summary;
@@ -252,7 +337,7 @@ export function buildHumanPostPrompt(
 
 ${WRITING_INSTRUCTION_PRECEDENCE}
 
-Goal: state the useful sourced information clearly. If no personal-language evidence is supplied, stay neutral. Do not invent Max's opinion, emotion, thesis, hook, metaphor, or conclusion.
+${thesis ? `Goal: write the post from the supplied point of view. The claim, stakes, falsifier and evidence are given below. State them in Max's voice. Do not add facts, numbers or quotes that are not in the evidence list.\n\n${THESIS_WRITING_RULES}\n\n${thesisToWriterBlock(thesis)}` : "Goal: state the useful sourced information clearly. If no personal-language evidence is supplied, stay neutral. Do not invent Max's opinion, emotion, thesis, hook, metaphor, or conclusion."}
 
 Hard rules:
 - Stay source-faithful. Do not add facts not present below.
