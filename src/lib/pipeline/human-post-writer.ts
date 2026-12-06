@@ -6,6 +6,7 @@ import {
   NO_AI_SLOP_EDITING_INSTRUCTIONS,
   WRITING_INSTRUCTION_PRECEDENCE,
 } from "@/lib/writing/no-ai-slop";
+import { X_VOICE_BLOCK } from "@/lib/writing/x-voice";
 import { THESIS_WRITING_RULES, thesisToWriterBlock, type Thesis } from "./thesis";
 import {
   assessPostQuality,
@@ -337,7 +338,10 @@ export function buildHumanPostPrompt(
 
 ${WRITING_INSTRUCTION_PRECEDENCE}
 
-${thesis ? `Goal: write the post from the supplied point of view. The claim, stakes, falsifier and evidence are given below. State them in Max's voice. Do not add facts, numbers or quotes that are not in the evidence list.\n\n${THESIS_WRITING_RULES}\n\n${thesisToWriterBlock(thesis)}` : "Goal: state the useful sourced information clearly. If no personal-language evidence is supplied, stay neutral. Do not invent Max's opinion, emotion, thesis, hook, metaphor, or conclusion."}
+${thesis ? `Goal: write the post from the supplied point of view. The claim, stakes, falsifier and evidence are given below. State them in Max's voice. Do not add facts, numbers or quotes that are not in the evidence list.\n\n${THESIS_WRITING_RULES}\n\n${thesisToWriterBlock(thesis)}` : "Goal: write the post the way Max would say it to a friend who builds with agents. Lead with the one sourced fact, then, if the facts support it, the mechanism or consequence that follows from them. Do not invent Max's personal experience, emotion, numbers, or quotes. Never open with the source name or a headline paste."}
+
+Apply this voice to the twitter post. LinkedIn keeps the same plain, fact-first register with normal capitalization.
+${X_VOICE_BLOCK}
 
 Hard rules:
 - Stay source-faithful. Do not add facts not present below.

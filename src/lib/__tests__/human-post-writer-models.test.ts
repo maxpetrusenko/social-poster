@@ -107,7 +107,7 @@ describe("draftHumanPostContent writing models", () => {
     expect(drafts.provider).toBeUndefined();
     expect(drafts.error).toContain("deepseek/deepseek-flash");
     expect(drafts.error).toContain("openai/gpt-4.1-mini");
-    expect(drafts.contentByPlatform.twitter).toMatch(/^HN: /);
+    expect(drafts.contentByPlatform.twitter).not.toMatch(/^HN: /);
   });
 
   it("says so when no writing credential exists at all", async () => {

@@ -14,6 +14,7 @@ import { resolveAgentPersonaScheduleContent } from "../agent-persona-updates";
 import { resolveFixedScheduleContent } from "../fixed-schedule-post";
 import { publishPlatformTargets } from "../publish-service";
 import { draftHumanPostContent } from "../human-post-writer";
+import { approveFeedDrafts, isFeedGateEnabled } from "../feed-post-gate";
 import {
   resolvePostStatusFromTargetResults,
   resolvePublishResultsStatus,
@@ -225,7 +226,7 @@ export async function runImagePostJob(
     // 2. Caption
     const s2: PipelineStep = { name: "caption:write", status: "running", startedAt: new Date().toISOString() };
     steps.push(s2);
-    const humanDrafts = scheduledContent
+    let humanDrafts = scheduledContent
       ? null
       : await draftHumanPostContent(
           {
@@ -243,6 +244,22 @@ export async function runImagePostJob(
             thesis,
           }
         );
+    let raterRounds: unknown = null;
+    if (humanDrafts && isFeedGateEnabled()) {
+      // Hold, never post, a fallback template or a draft the 3-run rater scores under 8 (rewrites up to 3 times first).
+      const approved = await approveFeedDrafts(
+        humanDrafts,
+        {
+          title: enrichedStory.title,
+          summary: enrichedStory.summary,
+          link: enrichedStory.link,
+          sourceName: enrichedStory.sourceName,
+        },
+        schedule.workspaceId
+      );
+      humanDrafts = approved.drafts;
+      raterRounds = approved.gate?.rounds ?? null;
+    }
     const confirmStep: PipelineStep = {
       name: "thesis:confirm",
       status: "skipped",
@@ -291,6 +308,7 @@ export async function runImagePostJob(
     s2.status = "completed";
     s2.completedAt = new Date().toISOString();
     s2.output = {
+      rater: raterRounds,
       drafts: humanDrafts
         ? {
             source: humanDrafts.source,
