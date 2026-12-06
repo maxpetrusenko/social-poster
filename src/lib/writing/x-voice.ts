@@ -10,6 +10,7 @@ export const X_VOICE_RULES = `Voice (style only, never facts):
 - one idea, one or two sentences, under 200 characters when the fact fits.
 - the take is a mechanism or a consequence that follows from the source ("so the agent follows the stale doc"), never an adjective. No "interesting", "game changer", "worth noting".
 - a dry closing clause beats a moral. Short, deadpan, one wry turn, "so ..." conclusions. Never a lesson, a call to action, or a question that answers itself.
+- golden register (Max's accepted writing, style only): lowercase engineer, plain words, the real situation in the first clause, prose not a structured explainer. No lists, no section labels, no headings, no lesson or takeaway ending.
 - numbers only when the source gives them. Never invent a count, quote or result, and never invent a personal experience.
 - never start with "HN:", a source name or a headline paste. Never a source label, credit line or link.`;
 

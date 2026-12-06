@@ -156,3 +156,20 @@ describe("quality rules for the news lane", () => {
     expect(assessPostQuality(GOOD, STORY, "twitter").reasons).toEqual([]);
   });
 });
+
+describe("x voice lint mirror", () => {
+  it("flags dashes, ai tells, lists, labels and lesson endings, passes plain prose", async () => {
+    const { lintXVoice } = await import("@/lib/writing/x-voice-lint");
+    expect(lintXVoice("it ships today \u2014 and that is all")).toContain("em/en dash");
+    expect(lintXVoice("it leverages the cache")).toEqual(["AI-tell: leverages"]);
+    expect(lintXVoice("one\n1. a\n2. b")).toContain("numbered or bulleted list (write prose)");
+    expect(lintXVoice("steps:\nthen it ran")).toContain("section label line ending in a colon");
+    expect(lintXVoice("the lesson is to cap sends")).toContain("lesson or takeaway framing");
+    expect(lintXVoice(GOOD)).toEqual([]);
+  });
+  it("feeds the twitter quality check but not linkedin", () => {
+    const dashed = "mistral renamed le chat to vibe \u2014 and ships a macOS download for long coding tasks";
+    expect(assessPostQuality(dashed, STORY, "twitter").reasons).toContain("x_lint:em/en dash");
+    expect(assessPostQuality(dashed, STORY, "linkedin").reasons.some((r) => r.startsWith("x_lint"))).toBe(false);
+  });
+});
