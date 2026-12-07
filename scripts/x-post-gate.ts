@@ -2,7 +2,7 @@
 /**
  * x-post-gate check --kind original|reply|quote --text "..." [--text-file F] [--media] [--link]
  *                   [--scheduled-at ISO] [--lane NAME] [--author HANDLE] [--self-reply] [--phase publish|schedule]
- *                   [--db PATH] [--ledger PATH] [--rules PATH] [--now ISO] [--exclude-post-id ID]
+ *                   [--account-handle H] [--slot-approved] [--db PATH] [--ledger PATH] [--rules PATH] [--now ISO] [--exclude-post-id ID]
  * Prints {verdict, failures, warnings} JSON. Exit 0 pass, 1 block, 2 usage or runtime error.
  * Rules: config/x-post-rules.json (or --rules / X_POST_GATE_RULES). Deterministic: no network, no LLM.
  * History: SMM SQLite (--db / SMM_DB_PATH / DATABASE_PATH, read-only) + Hermes ledger (--ledger / X_POST_GATE_LEDGER).
@@ -16,7 +16,7 @@ import { loadXGateConfig } from "../src/lib/x-post-gate/rules-config";
 import type { XGatePhase, XHistoryEntry, XPostKind } from "../src/lib/x-post-gate/types";
 
 function parseArgs(argv: string[]) {
-  const flags = new Set(["media", "link", "self-reply"]);
+  const flags = new Set(["media", "link", "self-reply", "slot-approved"]);
   const out: Record<string, string | boolean> = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -53,7 +53,12 @@ function main() {
   if (dbPath && fs.existsSync(dbPath)) {
     const db = new Database(dbPath, { readonly: true, fileMustExist: true });
     try {
-      const sql = buildSmmHistorySql((now - historyWindowMs(config)) / 1000, phase === "schedule");
+      const sql = buildSmmHistorySql((now - historyWindowMs(config)) / 1000, {
+        includeScheduled: true,
+        nowSeconds: Math.floor(now / 1000),
+        nearTermOnly: phase === "publish",
+        scope: { handle: (args["account-handle"] as string) || null },
+      });
       smmHistory = smmRowsToHistory(db.prepare(sql).all() as SmmHistoryRow[], (args["exclude-post-id"] as string) || null);
     } finally {
       db.close();
@@ -70,6 +75,8 @@ function main() {
       author: (args.author as string) || null,
       scheduledAt: (args["scheduled-at"] as string) || null,
       lane: (args.lane as string) || null,
+      account: { handle: (args["account-handle"] as string) || null },
+      slotApproved: Boolean(args["slot-approved"]),
       phase,
     },
     { now, config, smmHistory, ledgerPath: (args.ledger as string) || undefined }

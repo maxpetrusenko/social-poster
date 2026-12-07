@@ -16,8 +16,19 @@ export type XGateRule = {
 export type XGateConfig = {
   version: number;
   handle?: string;
+  /** Other spellings of the same account (platform row handles that differ from `handle`). */
+  handle_aliases?: string[];
   timezone: string;
   rules: XGateRule[];
+};
+
+/** The X account a post targets. Scopes history and decides whether the Max-specific rules apply. */
+export type XAccountScope = {
+  workspaceId?: string | null;
+  platformId?: string | null;
+  accountId?: string | null;
+  /** Handle with or without @. Unknown (null) means the rules apply. */
+  handle?: string | null;
 };
 
 export type XPostInput = {
@@ -33,6 +44,10 @@ export type XPostInput = {
   excludePostId?: string | null;
   /** Reply to our own post (a continuation). */
   selfReply?: boolean;
+  /** Target account. Rules apply only when its handle matches config.handle (or it is unknown). */
+  account?: XAccountScope | null;
+  /** Publish phase: the post's slot already passed the schedule-phase gate, so quiet_hours is skipped. */
+  slotApproved?: boolean;
   /** Handle of the account a reply/quote targets (no @). */
   author?: string | null;
 };

@@ -1,19 +1,53 @@
 import fs from "node:fs";
-import type { XHistoryEntry, XPostKind } from "./types";
+import type { XAccountScope, XHistoryEntry, XPostKind } from "./types";
+
+const STALE_SCHEDULED_SECONDS = 24 * 3600;
+const NEAR_TERM_SECONDS = 24 * 3600;
+
+function sqlString(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+export type SmmHistoryOptions = {
+  /** Count scheduled/publishing rows of other posts. */
+  includeScheduled: boolean;
+  /** epoch seconds; scheduled rows older than now - 24h are stale and ignored. Defaults to sinceSeconds. */
+  nowSeconds?: number;
+  /** Publish phase: only scheduled rows due within the next 24h count. Schedule phase has no upper bound. */
+  nearTermOnly?: boolean;
+  /** Restrict to one workspace and one X account (platform id, account id or handle). */
+  scope?: XAccountScope | null;
+};
 
 /** SQL for X posts in SMM's SQLite (posts + post_targets + platforms). All numbers are integers computed by the caller. */
-export function buildSmmHistorySql(sinceSeconds: number, includeScheduled: boolean): string {
+export function buildSmmHistorySql(sinceSeconds: number, options: SmmHistoryOptions | boolean): string {
+  const opts: SmmHistoryOptions = typeof options === "boolean" ? { includeScheduled: options } : options;
   const since = Math.floor(sinceSeconds);
-  const scheduled = includeScheduled
-    ? `OR (p.status IN ('scheduled','publishing') AND pt.status IN ('pending','publishing') AND p.scheduled_at >= ${since})`
+  const now = Math.floor(opts.nowSeconds ?? since);
+  const lower = Math.max(since, now - STALE_SCHEDULED_SECONDS);
+  const upper = opts.nearTermOnly ? ` AND p.scheduled_at <= ${now + NEAR_TERM_SECONDS}` : "";
+  const scheduled = opts.includeScheduled
+    ? `OR (p.status IN ('scheduled','publishing') AND pt.status IN ('pending','publishing') AND p.scheduled_at >= ${lower}${upper})`
     : "";
+
+  const scope = opts.scope;
+  const filters: string[] = [];
+  if (scope?.workspaceId) filters.push(`p.workspace_id = ${sqlString(scope.workspaceId)}`);
+  const account: string[] = [];
+  if (scope?.platformId) account.push(`pl.id = ${sqlString(scope.platformId)}`);
+  if (scope?.accountId) account.push(`pl.account_id = ${sqlString(scope.accountId)}`);
+  const handle = (scope?.handle ?? "").trim().replace(/^@/, "").toLowerCase();
+  if (handle) account.push(`lower(ltrim(COALESCE(pl.handle, ''), '@')) = ${sqlString(handle)}`);
+  if (account.length > 0) filters.push(`(${account.join(" OR ")})`);
+  const scopeSql = filters.length > 0 ? `\n   AND ${filters.join("\n   AND ")}` : "";
+
   return `SELECT p.id AS post_id, p.content AS content, p.scheduled_at AS scheduled_at,
        p.published_at AS post_published_at, pt.status AS target_status, pt.published_at AS target_published_at,
        pt.platform_post_id AS platform_post_id
   FROM posts p
   JOIN post_targets pt ON pt.post_id = p.id
   JOIN platforms pl ON pl.id = pt.platform_id
- WHERE lower(pl.type) IN ('x','twitter')
+ WHERE lower(pl.type) IN ('x','twitter')${scopeSql}
    AND (
      (pt.status = 'published' AND COALESCE(pt.published_at, p.published_at) >= ${since})
      ${scheduled}

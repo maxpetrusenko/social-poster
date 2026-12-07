@@ -37,6 +37,8 @@ export type PublishPlatformInput = {
   threadLongPosts?: boolean;
   /** SMM post id; lets the X post gate ignore the post's own rows. */
   postId?: string;
+  /** The post's scheduled_at; quiet hours judge this slot at publish time. */
+  scheduledAt?: Date | null;
 };
 
 export type PublishExecutionSummary = {
@@ -128,6 +130,8 @@ export async function publishPlatformTargets(
         text: target.content,
         media: hasMedia(target),
         postId: target.postId,
+        platform: target.platform,
+        scheduledAt: target.scheduledAt,
       });
       if (!gate.ok) {
         outcomes.push(createValidationFailure(target, gate.error));

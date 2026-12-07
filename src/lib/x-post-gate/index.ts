@@ -1,7 +1,7 @@
 import { evaluateXPost } from "./engine";
 import { readLedgerHistory } from "./history";
-import { loadXGateConfig } from "./rules-config";
-import type { XGateConfig, XGateVerdict, XHistoryEntry, XPostInput } from "./types";
+import { loadXGateConfigSafe } from "./rules-config";
+import type { XGateConfig, XGateIssue, XGateVerdict, XHistoryEntry, XPostInput } from "./types";
 
 export * from "./types";
 export { evaluateXPost, mergeHistory } from "./engine";
@@ -24,14 +24,22 @@ export type CheckOptions = {
   /** Pre-loaded SMM history. The app passes its drizzle result; the CLI passes a sqlite result. */
   smmHistory?: XHistoryEntry[];
   ledgerPath?: string;
+  /** gate_error notes from loaders (config fallback, history load failure); appended to verdict.warnings. */
+  extraWarnings?: XGateIssue[];
 };
 
 /** Evaluate one post against config + merged history. Pure given its inputs (no clock when `now` is passed). */
 export function checkXPostWithHistory(input: XPostInput, options: CheckOptions = {}): XGateVerdict {
-  const config = options.config ?? loadXGateConfig();
+  const loaded = options.config ? { config: options.config, errors: [] as string[] } : loadXGateConfigSafe();
+  const config = loaded.config;
   const now = options.now ?? Date.now();
   const ledger = readLedgerHistory(options.ledgerPath ?? defaultLedgerPath(), now - historyWindowMs(config));
-  return evaluateXPost(input, { config, now, history: [...(options.smmHistory ?? []), ...ledger] });
+  const verdict = evaluateXPost(input, { config, now, history: [...(options.smmHistory ?? []), ...ledger] });
+  const loaderWarnings = [
+    ...loaded.errors.map((detail) => ({ rule_id: "gate_error", detail })),
+    ...(options.extraWarnings ?? []),
+  ];
+  return loaderWarnings.length > 0 ? { ...verdict, warnings: [...verdict.warnings, ...loaderWarnings] } : verdict;
 }
 
 export function formatGateFailure(verdict: XGateVerdict): string {

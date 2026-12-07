@@ -4,7 +4,7 @@ import { platforms, postTargets } from "@/db/schema";
 import { gateMode } from "./gate-mode";
 import { formatGateFailure } from "./index";
 import { checkXPost } from "./smm-history";
-import type { XPostInput } from "./types";
+import type { XAccountScope, XPostInput } from "./types";
 
 export type GuardResult = { ok: true; warnings: string[] } | { ok: false; error: string };
 
@@ -22,36 +22,67 @@ export async function guardXPost(input: XPostInput): Promise<GuardResult> {
     }
     return { ok: false, error };
   } catch (error) {
+    // Infra failure (the gate itself broke): fail open so a DB or config problem never stops publishing.
+    // Content verdicts (dupes, lints, bait) are the only thing that blocks.
     const message = `x-post-gate error: ${error instanceof Error ? error.message : String(error)}`;
-    if (mode === "warn") {
-      console.warn(`[x-post-gate:warn-only] ${message}`);
-      return { ok: true, warnings: [] };
-    }
-    return { ok: false, error: message };
+    console.error(`[x-post-gate] ${message}; failing open`);
+    return { ok: true, warnings: [`gate_error: ${message}`] };
   }
+}
+
+export type XTargetPlatform = {
+  id?: string | null;
+  workspaceId?: string | null;
+  accountId?: string | null;
+  handle?: string | null;
+};
+
+export function accountScopeOf(platform?: XTargetPlatform | null): XAccountScope | null {
+  if (!platform) return null;
+  return {
+    workspaceId: platform.workspaceId ?? null,
+    platformId: platform.id ?? null,
+    accountId: platform.accountId ?? null,
+    handle: platform.handle ?? null,
+  };
 }
 
 export async function guardXOriginalForPublish(args: {
   text: string;
   media?: boolean;
   postId?: string | null;
+  platform?: XTargetPlatform | null;
+  /** The post's scheduled_at. Quiet hours judge this slot, not the (possibly late) publish time. */
+  scheduledAt?: Date | string | null;
 }): Promise<GuardResult> {
+  const scheduledAt = args.scheduledAt ? new Date(args.scheduledAt) : null;
+  const hasSlot = scheduledAt !== null && Number.isFinite(scheduledAt.getTime());
   return guardXPost({
     kind: "original",
     text: args.text,
     media: args.media,
     phase: "publish",
     excludePostId: args.postId ?? null,
+    account: accountScopeOf(args.platform),
+    scheduledAt: hasSlot ? scheduledAt.toISOString() : null,
+    // A scheduled post got its slot approved by guardXSchedule when it was created or edited: a late cron or a retry must not fail on it.
+    slotApproved: hasSlot,
   });
 }
 
-async function hasXTarget(platformIds: string[]): Promise<boolean> {
-  if (platformIds.length === 0) return false;
+async function xTargets(platformIds: string[]): Promise<XTargetPlatform[]> {
+  if (platformIds.length === 0) return [];
   const rows = await db
-    .select({ type: platforms.type })
+    .select({
+      id: platforms.id,
+      type: platforms.type,
+      workspaceId: platforms.workspaceId,
+      accountId: platforms.accountId,
+      handle: platforms.handle,
+    })
     .from(platforms)
     .where(inArray(platforms.id, platformIds));
-  return rows.some((row) => ["x", "twitter"].includes(row.type.toLowerCase()));
+  return rows.filter((row) => ["x", "twitter"].includes(row.type.toLowerCase()));
 }
 
 /** Schedule-time guard: reject slots that break spacing, daily caps or quiet hours. No-op when no X target. */
@@ -63,20 +94,34 @@ export async function guardXSchedule(args: {
   postId?: string | null;
 }): Promise<GuardResult> {
   if (gateMode() === "off") return { ok: true, warnings: [] };
-  let ids = args.platformIds ?? null;
-  if (!ids && args.postId) {
-    const rows = await db
-      .select({ platformId: postTargets.platformId })
-      .from(postTargets)
-      .where(eq(postTargets.postId, args.postId));
-    ids = rows.map((row) => row.platformId);
+  let targets: XTargetPlatform[];
+  try {
+    let ids = args.platformIds ?? null;
+    if (!ids && args.postId) {
+      const rows = await db
+        .select({ platformId: postTargets.platformId })
+        .from(postTargets)
+        .where(eq(postTargets.postId, args.postId));
+      ids = rows.map((row) => row.platformId);
+    }
+    targets = await xTargets(ids ?? []);
+  } catch (error) {
+    const message = `x-post-gate error: ${error instanceof Error ? error.message : String(error)}`;
+    console.error(`[x-post-gate] ${message}; failing open`);
+    return { ok: true, warnings: [`gate_error: ${message}`] };
   }
-  if (!(await hasXTarget(ids ?? []))) return { ok: true, warnings: [] };
-  return guardXPost({
-    kind: "original",
-    text: args.text,
-    phase: "schedule",
-    scheduledAt: args.scheduledAt.toISOString(),
-    excludePostId: args.postId ?? null,
-  });
+  const warnings: string[] = [];
+  for (const platform of targets) {
+    const result = await guardXPost({
+      kind: "original",
+      text: args.text,
+      phase: "schedule",
+      scheduledAt: args.scheduledAt.toISOString(),
+      excludePostId: args.postId ?? null,
+      account: accountScopeOf(platform),
+    });
+    if (!result.ok) return result;
+    warnings.push(...result.warnings);
+  }
+  return { ok: true, warnings };
 }

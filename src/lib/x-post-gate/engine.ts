@@ -58,12 +58,46 @@ export type EvaluateOptions = {
   lints?: Record<string, LintFn>;
 };
 
+const KNOWN_TYPES = new Set([
+  "max_per_day",
+  "max_per_rolling",
+  "max_per_author_per_day",
+  "regex_per_day",
+  "min_text_chars",
+  "link_relay_shape",
+  "min_gap_minutes",
+  "exact_duplicate",
+  "near_duplicate",
+  "canned_reply",
+  "regex_block",
+  "max_links",
+  "quiet_hours",
+  "max_length",
+  "builtin_lint",
+]);
+
+export function normalizeHandle(value: string | null | undefined): string {
+  return (value ?? "").trim().replace(/^@/, "").toLowerCase();
+}
+
+/** The rules are Max-specific: other accounts pass through untouched. An unknown account handle keeps the rules on. */
+export function appliesToAccount(config: XGateConfig, input: XPostInput): boolean {
+  const target = normalizeHandle(input.account?.handle);
+  const own = normalizeHandle(config.handle);
+  if (!target || !own) return true;
+  const names = [own, ...(config.handle_aliases ?? []).map(normalizeHandle)];
+  return names.includes(target);
+}
+
 export function evaluateXPost(input: XPostInput, options: EvaluateOptions): XGateVerdict {
   const { config, now } = options;
   const lints = options.lints ?? DEFAULT_LINTS;
   const phase = input.phase ?? "publish";
-  const effective = input.scheduledAt ? Date.parse(input.scheduledAt) : now;
-  const at = Number.isFinite(effective) ? effective : now;
+  if (!appliesToAccount(config, input)) return { verdict: "pass", failures: [], warnings: [] };
+  const scheduled = input.scheduledAt ? Date.parse(input.scheduledAt) : NaN;
+  // Schedule phase judges the slot. Publish phase judges the real publish time, except quiet_hours (see below).
+  const at = phase === "schedule" && Number.isFinite(scheduled) ? scheduled : now;
+  const slotAt = Number.isFinite(scheduled) ? scheduled : now;
   const history = mergeHistory(options.history);
   const failures: XGateIssue[] = [];
   const warnings: XGateIssue[] = [];
@@ -74,7 +108,24 @@ export function evaluateXPost(input: XPostInput, options: EvaluateOptions): XGat
     if (rule.phases && !rule.phases.includes(phase)) continue;
     if (Array.isArray(rule.lanes) && !(input.lane && (rule.lanes as string[]).includes(input.lane))) continue;
 
-    const details = runRule(rule, input, { config, history, at, now, lints });
+    if (!KNOWN_TYPES.has(rule.type)) {
+      warnings.push({ rule_id: "gate_error", detail: `rule ${rule.id}: unknown rule type "${rule.type}", skipped` });
+      continue;
+    }
+    if (rule.type === "quiet_hours" && phase === "publish" && input.slotApproved) continue;
+
+    let details: string[];
+    try {
+      const ruleAt = rule.type === "quiet_hours" ? slotAt : at;
+      details = runRule(rule, input, { config, history, at: ruleAt, now, lints });
+    } catch (error) {
+      // A broken rule (bad regex, missing lint) is a config problem, not a content verdict: warn, never block.
+      warnings.push({
+        rule_id: "gate_error",
+        detail: `rule ${rule.id}: ${error instanceof Error ? error.message : String(error)}, skipped`,
+      });
+      continue;
+    }
     const sink = rule.severity === "warn" ? warnings : failures;
     for (const detail of details) sink.push({ rule_id: rule.id, detail });
   }
@@ -239,11 +290,11 @@ function runRule(rule: XGateRule, input: XPostInput, ctx: Ctx): string[] {
     case "builtin_lint": {
       const name = String(rule.name ?? "");
       const lint = ctx.lints[name];
-      if (!lint) return [`unknown builtin lint "${name}"`];
+      if (!lint) throw new Error(`unknown builtin lint "${name}"`);
       return lint(input, rule);
     }
     default:
-      return [`unknown rule type "${rule.type}"`];
+      throw new Error(`unknown rule type "${rule.type}"`);
   }
 }
 

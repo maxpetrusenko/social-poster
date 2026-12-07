@@ -27,10 +27,33 @@ describe("publish guard modes", () => {
     expect(await guardXOriginalForPublish({ text: "hello world again" })).toEqual({ ok: true, warnings: ["original_links: 2 external links"] });
   });
 
-  it("fails closed when the gate itself throws", async () => {
+  it("fails open with a loud error and a gate_error warning when the gate itself throws", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
     mocks.checkXPost.mockRejectedValueOnce(new Error("db locked"));
     const result = await guardXOriginalForPublish({ text: "x" });
-    expect(result).toEqual({ ok: false, error: "x-post-gate error: db locked" });
+    expect(result).toEqual({ ok: true, warnings: ["gate_error: x-post-gate error: db locked"] });
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("db locked"));
+    err.mockRestore();
+  });
+
+  it("passes the target account and a scheduled slot through, marking the slot approved", async () => {
+    mocks.checkXPost.mockResolvedValue({ verdict: "pass", failures: [], warnings: [] });
+    const slot = new Date("2026-12-07T19:00:00Z");
+    await guardXOriginalForPublish({
+      text: "x",
+      postId: "p1",
+      scheduledAt: slot,
+      platform: { id: "pl1", workspaceId: "w1", accountId: "a1", handle: "@petrusenko_max" },
+    });
+    expect(mocks.checkXPost).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        account: { workspaceId: "w1", platformId: "pl1", accountId: "a1", handle: "@petrusenko_max" },
+        scheduledAt: slot.toISOString(),
+        slotApproved: true,
+      })
+    );
+    await guardXOriginalForPublish({ text: "x" });
+    expect(mocks.checkXPost).toHaveBeenLastCalledWith(expect.objectContaining({ scheduledAt: null, slotApproved: false }));
   });
 
   it("warn mode never blocks and off mode skips the check", async () => {

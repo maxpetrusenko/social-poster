@@ -1,6 +1,7 @@
 import { findNoAiSlopIssues } from "../writing/no-ai-slop";
 import { lintXVoice } from "../writing/x-voice-lint";
 import { assessPostQuality } from "../pipeline/human-post-quality";
+import { BOOKMARK_LINTS } from "./bookmark-lints";
 import type { XPostInput } from "./types";
 
 export type LintFn = (input: XPostInput, rule: Record<string, unknown>) => string[];
@@ -21,4 +22,5 @@ export const DEFAULT_LINTS: Record<string, LintFn> = {
     const result = assessPostQuality(input.text, { title: "" }, "twitter");
     return result.reasons.filter((reason) => !matchesIgnore(reason, ignore));
   },
+  ...BOOKMARK_LINTS,
 };

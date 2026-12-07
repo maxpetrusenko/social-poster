@@ -1,11 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import vectors from "../../../config/x-post-gate-vectors.json";
 import bundledConfig from "../../../config/x-post-rules.json";
 import { evaluateXPost, mergeHistory } from "./engine";
-import { readLedgerHistory, smmRowsToHistory } from "./history";
+import { buildSmmHistorySql, readLedgerHistory, smmRowsToHistory } from "./history";
+import { checkXPostWithHistory } from "./index";
+import { logLedgerNoticeOnce, resetLedgerNotice } from "./ledger-notice";
+import { loadXGateConfigSafe, resetLastKnownGood } from "./rules-config";
 import { jaccard, normalizeTokens } from "./text";
 import type { XGateConfig, XHistoryEntry, XPostInput } from "./types";
 
@@ -122,10 +125,31 @@ describe("x-post-gate determinism and config behaviour", () => {
     expect(verdict.failures).toEqual([{ rule_id: "no_gm", detail: "matches /^gm\\b/" }]);
   });
 
-  it("fails closed on an unknown rule type", () => {
-    const broken: XGateConfig = { ...config, rules: [{ id: "typo", type: "max_per_dya", kinds: ["original"] }] };
+  it("warns, never blocks, on an unknown rule type or unknown lint", () => {
+    const broken: XGateConfig = {
+      ...config,
+      rules: [
+        { id: "typo", type: "max_per_dya", kinds: ["original"] },
+        { id: "nolint", type: "builtin_lint", name: "missing", kinds: ["original"] },
+        { id: "badre", type: "regex_block", patterns: ["("], kinds: ["original"] },
+      ],
+    };
     const verdict = evaluateXPost({ kind: "original", text: clean }, { config: broken, history: [], now: NOW });
+    expect(verdict.verdict).toBe("pass");
+    expect(verdict.warnings.map((w) => w.rule_id)).toEqual(["gate_error", "gate_error", "gate_error"]);
+  });
+
+  it("content rules stay fail-closed next to a broken rule", () => {
+    const mixed: XGateConfig = {
+      ...config,
+      rules: [
+        { id: "typo", type: "nope", kinds: ["original"] },
+        { id: "no_gm", type: "regex_block", kinds: ["original"], patterns: ["^gm\\b"] },
+      ],
+    };
+    const verdict = evaluateXPost({ kind: "original", text: "gm all" }, { config: mixed, history: [], now: NOW });
     expect(verdict.verdict).toBe("block");
+    expect(verdict.failures.map((f) => f.rule_id)).toEqual(["no_gm"]);
   });
 
   it("warn severity never blocks", () => {
@@ -207,5 +231,112 @@ describe("x-post-gate text and history helpers", () => {
     const out = readLedgerHistory(file, Date.parse("2026-11-01T00:00:00Z"));
     expect(out.map((e) => e.text)).toEqual(["ok one"]);
     expect(readLedgerHistory(path.join(os.tmpdir(), "does-not-exist.jsonl"), 0)).toEqual([]);
+  });
+});
+
+describe("x-post-gate account scope, quiet hours and phases", () => {
+  const quiet: XGateConfig = {
+    ...config,
+    rules: config.rules.filter((r) => r.id === "quiet_hours" || r.id === "exact_duplicate"),
+  };
+  // 2026-12-08T06:00Z = 01:00 America/New_York, inside quiet hours.
+  const NIGHT = Date.parse("2026-12-08T06:00:00Z");
+  const ids = (v: ReturnType<typeof evaluateXPost>) => v.failures.map((f) => f.rule_id);
+
+  it("other accounts pass through untouched; Max's and unknown accounts are gated", () => {
+    const dup: XHistoryEntry = { ts: NOW - 3_600_000, kind: "original", text: clean, status: "published", source: "smm" };
+    const gated = (handle: string | null) =>
+      evaluateXPost({ kind: "original", text: clean, account: { handle } }, { config, history: [dup], now: NOW });
+    expect(gated("@Petrusenko_Max").verdict).toBe("block");
+    expect(gated(null).verdict).toBe("block");
+    expect(gated("someone_else")).toEqual({ verdict: "pass", failures: [], warnings: [] });
+  });
+
+  it("publish phase judges quiet hours against scheduled_at, not the late publish time", () => {
+    const base = { kind: "original" as const, text: clean };
+    const late = evaluateXPost({ ...base, scheduledAt: "2026-12-07T19:00:00Z" }, { config: quiet, history: [], now: NIGHT });
+    expect(ids(late)).toEqual([]);
+    expect(ids(evaluateXPost(base, { config: quiet, history: [], now: NIGHT }))).toEqual(["quiet_hours"]);
+    const approved = { ...base, scheduledAt: "2026-12-08T06:00:00Z", slotApproved: true };
+    expect(ids(evaluateXPost(approved, { config: quiet, history: [], now: NIGHT + 3_600_000 }))).toEqual([]);
+    expect(ids(evaluateXPost({ ...approved, slotApproved: false }, { config: quiet, history: [], now: NIGHT }))).toEqual(["quiet_hours"]);
+    expect(ids(evaluateXPost({ ...approved, phase: "schedule" }, { config: quiet, history: [], now: NOW }))).toEqual(["quiet_hours"]);
+  });
+});
+
+describe("buildSmmHistorySql scope and scheduled window", () => {
+  const NOW_S = 1_800_000_000;
+  it("filters by workspace and account, escaping quotes", () => {
+    const sql = buildSmmHistorySql(NOW_S - 86_400 * 31, {
+      includeScheduled: true,
+      nowSeconds: NOW_S,
+      scope: { workspaceId: "w'1", platformId: "p1", accountId: "acc", handle: "@Petrusenko_Max" },
+    });
+    expect(sql).toContain("p.workspace_id = 'w''1'");
+    expect(sql).toContain("pl.id = 'p1'");
+    expect(sql).toContain("pl.account_id = 'acc'");
+    expect(sql).toContain("= 'petrusenko_max'");
+  });
+
+  it("counts due and near-term scheduled rows at publish, ignores stale ones", () => {
+    const sql = buildSmmHistorySql(NOW_S - 86_400 * 31, { includeScheduled: true, nowSeconds: NOW_S, nearTermOnly: true });
+    expect(sql).toContain(`p.scheduled_at >= ${NOW_S - 86_400}`);
+    expect(sql).toContain(`p.scheduled_at <= ${NOW_S + 86_400}`);
+    const sched = buildSmmHistorySql(NOW_S - 86_400 * 31, { includeScheduled: true, nowSeconds: NOW_S });
+    expect(sched).not.toContain("p.scheduled_at <=");
+    expect(buildSmmHistorySql(NOW_S, false)).not.toContain("scheduled_at >=");
+  });
+});
+
+describe("x-post-gate config loading fails open", () => {
+  const prev = process.env.X_POST_GATE_RULES;
+  afterEach(() => {
+    if (prev === undefined) delete process.env.X_POST_GATE_RULES;
+    else process.env.X_POST_GATE_RULES = prev;
+    resetLastKnownGood();
+  });
+  const write = (body: string) => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "xgate-cfg-")), "rules.json");
+    fs.writeFileSync(file, body);
+    return file;
+  };
+
+  it("falls back to built-in defaults, then to the last-known-good config", () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    process.env.X_POST_GATE_RULES = write("{not json");
+    const first = loadXGateConfigSafe();
+    expect(first.config.rules.length).toBe(config.rules.length);
+    expect(first.errors[0]).toContain("built-in defaults");
+
+    const good = { version: 1, timezone: "UTC", rules: [{ id: "only", type: "max_length", limit: 9 }] };
+    process.env.X_POST_GATE_RULES = write(JSON.stringify(good));
+    expect(loadXGateConfigSafe().errors).toEqual([]);
+
+    process.env.X_POST_GATE_RULES = write(JSON.stringify({ version: 1, timezone: "Not/AZone", rules: [] }));
+    const again = loadXGateConfigSafe();
+    expect(again.config.rules).toEqual(good.rules);
+    expect(again.errors[0]).toContain("last-known-good");
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it("checkXPostWithHistory adds a gate_error warning and still blocks bad content", () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    process.env.X_POST_GATE_RULES = write("[]");
+    const verdict = checkXPostWithHistory({ kind: "original", text: "we shipped a robust fix — all calm" }, { now: NOW });
+    expect(verdict.warnings.some((w) => w.rule_id === "gate_error")).toBe(true);
+    expect(verdict.verdict).toBe("block");
+    err.mockRestore();
+  });
+
+  it("logs the unset ledger once and never throws", () => {
+    delete process.env.X_POST_GATE_LEDGER;
+    resetLedgerNotice();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    logLedgerNoticeOnce();
+    logLedgerNoticeOnce();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain("X_POST_GATE_LEDGER");
+    warn.mockRestore();
   });
 });

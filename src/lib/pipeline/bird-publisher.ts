@@ -184,6 +184,7 @@ export async function publishToBird(
     const gate = await guardXOriginalForPublish({
       text: target.content,
       media: resolveBirdMediaUrls(target).length > 0,
+      platform: target.platform,
     });
     if (!gate.ok) {
       return {

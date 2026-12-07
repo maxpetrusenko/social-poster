@@ -131,6 +131,7 @@ async function publishScheduledPost(post: ScheduledPost) {
           {
             platform,
             postId: post.id,
+            scheduledAt: post.scheduledAt,
             content,
             mediaUrl: platformMediaUrl,
             mediaUrls: platformMediaUrls,

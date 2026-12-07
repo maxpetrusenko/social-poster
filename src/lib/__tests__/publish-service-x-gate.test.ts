@@ -38,7 +38,7 @@ describe("publishPlatformTargets x-post-gate wiring", () => {
     expect(mocks.publishToBird).not.toHaveBeenCalled();
     expect(summary.outcomes[0]).toMatchObject({ success: false, classification: "validation_error" });
     expect(summary.errors[0].error).toContain("x-post-gate blocked");
-    expect(mocks.guard).toHaveBeenCalledWith({ text: "hello there", media: false, postId: "p1" });
+    expect(mocks.guard).toHaveBeenCalledWith({ text: "hello there", media: false, postId: "p1", platform: xPlatform, scheduledAt: undefined });
   });
 
   it("publishes when the gate passes and marks the bird call as already gated", async () => {
