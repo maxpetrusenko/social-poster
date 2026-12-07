@@ -39,7 +39,7 @@ function addDays(parts: ReturnType<typeof getZonedDateParts>, days: number) {
   return getZonedDateParts(utcNoon, "UTC");
 }
 
-function firstCandidateSlot(options: Required<Omit<SlotOptions, "existingSlots">>) {
+function firstCandidateSlot(options: Required<Omit<SlotOptions, "existingSlots" | "blockedHours">>) {
   const parts = getZonedDateParts(options.now, options.timeZone);
   let hour = options.startHour;
   let dayParts = parts;
