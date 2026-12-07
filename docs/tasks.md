@@ -1,6 +1,6 @@
 # Social Agent — Tasks & Status
 
-Last updated: 2026-07-22 (autonomous weekly blog publication)
+Last updated: 2026-12-07 (agent-text audit: AGENTS.md trimmed, rules moved to tests)
 
 Work-to-post production visibility note 2026-08-01: `/dashboard/review` is now visible in the default dashboard navigation as Review, not only in the agentic shell. Production contains four live `eligible` work-to-post candidates for Max's workspace. `Schedule` and `Post now` remain guarded: they require an exact passing `content_reviews` row for the current revision, create only `dispatch_intents` (`simulated_scheduled` / `simulated_published`), and do not create real scheduled `posts`, call X, reply, or DM. Decision success now persists `content_candidates.status` to `scheduled` or `published` so cards move columns after refresh.
 
