@@ -73,7 +73,7 @@ function firstCandidateSlot(options: Required<Omit<SlotOptions, "existingSlots" 
   );
 }
 
-function nextSlot(slot: Date, options: Required<Omit<SlotOptions, "existingSlots" | "now">>) {
+function nextSlot(slot: Date, options: Required<Omit<SlotOptions, "existingSlots" | "now" | "blockedHours">>) {
   const parts = getZonedDateParts(slot, options.timeZone);
   if (parts.hour < options.endHour) {
     return dateFromZonedParts(
