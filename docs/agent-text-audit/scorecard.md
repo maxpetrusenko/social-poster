@@ -5,3 +5,11 @@
 - Never-opened docs: n/a (no runs).
 - Leaks: n/a.
 - Gate (mini): see PR body.
+
+Bytes (`~/agent-text-audit/bytes.sh`, base tag vs head before any ablation-driven change):
+
+```
+path                                                         pre-agent-text-audit-2026-12-07       HEAD
+AGENTS.md                                                           584        290
+TOTAL                                                               584        290
+```
