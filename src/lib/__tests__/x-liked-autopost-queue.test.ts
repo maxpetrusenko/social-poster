@@ -18,6 +18,16 @@ describe("X liked autopost queue", () => {
     expect(slot.toISOString()).toBe("2026-06-10T14:00:00.000Z");
   });
 
+  it("skips blackout hours", () => {
+    const slot = findNextXLikedAutopostSlot({
+      now: new Date("2026-06-10T14:15:00.000Z"), // 10:15 ET -> next free hour is 11, blacked out until 14
+      timeZone,
+      blockedHours: [11, 12, 13],
+    });
+
+    expect(slot.toISOString()).toBe("2026-06-10T18:00:00.000Z");
+  });
+
   it("overflows occupied slots to the next day after 8 PM", () => {
     const existingSlots = [
       new Date("2026-06-10T14:00:00.000Z"),

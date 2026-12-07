@@ -15,6 +15,7 @@ type SlotOptions = {
   timeZone?: string;
   startHour?: number;
   endHour?: number;
+  blockedHours?: number[];
 };
 
 type PublishTargetLike = {
@@ -110,9 +111,13 @@ export function findNextXLikedAutopostSlot(options: SlotOptions = {}) {
   const occupied = new Set(
     (options.existingSlots ?? []).map((slot) => slotKey(slot, normalized.timeZone))
   );
+  const blocked = new Set(options.blockedHours ?? []);
   let candidate = firstCandidateSlot(normalized);
 
-  while (occupied.has(slotKey(candidate, normalized.timeZone))) {
+  while (
+    occupied.has(slotKey(candidate, normalized.timeZone)) ||
+    blocked.has(getZonedDateParts(candidate, normalized.timeZone).hour)
+  ) {
     candidate = nextSlot(candidate, normalized);
   }
 

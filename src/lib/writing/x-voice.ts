@@ -12,7 +12,8 @@ export const X_VOICE_RULES = `Voice (style only, never facts):
 - a dry closing clause beats a moral. Short, deadpan, one wry turn, "so ..." conclusions. Never a lesson, a call to action, or a question that answers itself.
 - golden register (Max's accepted writing, style only): lowercase engineer, plain words, the real situation in the first clause, prose not a structured explainer. No lists, no section labels, no headings, no lesson or takeaway ending.
 - numbers only when the source gives them. Never invent a count, quote or result, and never invent a personal experience.
-- never start with "HN:", a source name or a headline paste. Never a source label, credit line or link.`;
+- never start with "HN:", a source name or a headline paste. Never a source label, credit line or link.
+- text first: the post must stand on its words alone. Prefer Max-voice text over a headline-card image (photo posts got 19% fewer views); never write a caption that leans on the image ("see card", "pictured").`;
 
 export const X_VOICE_EXAMPLES = [
   "that works until it drafts something public under your name. then the flat llm voice reads like a bot to every reader",

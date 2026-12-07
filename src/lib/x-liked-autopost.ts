@@ -12,6 +12,11 @@ import {
   isReplyTweet,
   type BirdTweet,
 } from "@/lib/replies/bird";
+import { getZonedDateParts } from "@/lib/timezone";
+import {
+  readXLikedAutopostBlackoutHours,
+  readXLikedAutopostMaxPerDay,
+} from "@/lib/x-liked-autopost-config";
 import { safeFetchRemote } from "@/lib/safe-remote-fetch";
 import { uploadMediaAsset } from "@/lib/storage/r2";
 import {
@@ -233,6 +238,34 @@ async function alreadyImported(workspaceId: string, sourceUrl: string, dedupKey:
     .from(dedupCache)
     .where(eq(dedupCache.key, dedupKey));
   return existingKeys.length > 0;
+}
+
+function etDayKey(date: Date, timeZone: string) {
+  const p = getZonedDateParts(date, timeZone);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+/** Liked-autopost posts (queued or published) in the last 48h, counted by the ET day of their slot. */
+async function countXLikedPostsPerDay(workspaceId: string, now: Date, timeZone: string) {
+  const rows = await db
+    .select({ scheduledAt: posts.scheduledAt, publishedAt: posts.publishedAt, metadata: posts.metadata })
+    .from(posts)
+    .where(
+      and(
+        eq(posts.workspaceId, workspaceId),
+        inArray(posts.status, ["scheduled", "publishing", "published"]),
+        gte(posts.createdAt, new Date(now.getTime() - 48 * 60 * 60 * 1000))
+      )
+    );
+  const perDay = new Map<string, number>();
+  for (const row of rows) {
+    if ((row.metadata as { source?: string } | null)?.source !== "x-liked-autopost") continue;
+    const at = row.scheduledAt ?? row.publishedAt;
+    if (!(at instanceof Date)) continue;
+    const key = etDayKey(at, timeZone);
+    perDay.set(key, (perDay.get(key) ?? 0) + 1);
+  }
+  return perDay;
 }
 
 async function findExistingXLikedQueuedSlots(workspaceId: string, now: Date) {
@@ -465,6 +498,9 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
     ? []
     : await findExistingXLikedQueuedSlots(options.workspaceId, new Date());
   const queueTimeZone = workspace.timezone || "America/New_York";
+  const likedPerDay = dryRun
+    ? new Map<string, number>()
+    : await countXLikedPostsPerDay(options.workspaceId, new Date(), queueTimeZone);
 
   for (const tweet of likedTweets) {
     if (result.imported >= limit) break;
@@ -679,7 +715,15 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
       now,
       existingSlots: queuedSlots,
       timeZone: queueTimeZone,
+      blockedHours: readXLikedAutopostBlackoutHours(),
     });
+    const maxPerDay = readXLikedAutopostMaxPerDay();
+    const slotDay = etDayKey(scheduledAt, queueTimeZone);
+    if (maxPerDay !== null && (likedPerDay.get(slotDay) ?? 0) >= maxPerDay) {
+      result.skipped.push({ url: sourceUrl, reason: `daily cap ${maxPerDay} reached for ${slotDay}` });
+      continue;
+    }
+    likedPerDay.set(slotDay, (likedPerDay.get(slotDay) ?? 0) + 1);
     queuedSlots.push(scheduledAt);
 
     if (dryRun) {
