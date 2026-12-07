@@ -4,6 +4,8 @@ import {
   findNextXLikedAutopostSlot,
   getXLikedRecurringScheduleSlots,
   validateXLikedPublishTargets,
+  XLikedSlotUnavailableError,
+  xLikedDayKey,
 } from "../x-liked-autopost-queue";
 
 describe("X liked autopost queue", () => {
@@ -86,5 +88,36 @@ describe("X liked autopost queue", () => {
         reason: "empty platform content",
       },
     ]);
+  });
+});
+
+describe("X liked autopost slot guards", () => {
+  const timeZone = "America/New_York";
+  const now = new Date("2026-06-10T13:15:00.000Z"); // 09:15 ET
+
+  it("throws instead of looping when blackout hours cover the whole window", () => {
+    expect(() =>
+      findNextXLikedAutopostSlot({ now, timeZone, blockedHours: Array.from({ length: 24 }, (_, i) => i) })
+    ).toThrow(XLikedSlotUnavailableError);
+  });
+
+  it("throws when no free slot exists within maxDaysAhead", () => {
+    expect(() => findNextXLikedAutopostSlot({ now, timeZone, maxDaysAhead: 2, isDayFull: () => true })).toThrow(
+      /within 2 days/
+    );
+  });
+
+  it("rolls a capped day to the next day's first slot", () => {
+    const slot = findNextXLikedAutopostSlot({
+      now,
+      timeZone,
+      isDayFull: (day) => day === xLikedDayKey(now, timeZone),
+    });
+    expect(slot.toISOString()).toBe("2026-06-11T12:00:00.000Z"); // 08:00 ET next day
+  });
+
+  it("ignores out-of-range blocked hours", () => {
+    const slot = findNextXLikedAutopostSlot({ now, timeZone, blockedHours: [Number.NaN, -1, 99] });
+    expect(slot.toISOString()).toBe("2026-06-10T14:00:00.000Z");
   });
 });

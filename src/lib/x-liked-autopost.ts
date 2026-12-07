@@ -12,7 +12,6 @@ import {
   isReplyTweet,
   type BirdTweet,
 } from "@/lib/replies/bird";
-import { getZonedDateParts } from "@/lib/timezone";
 import {
   readXLikedAutopostBlackoutHours,
   readXLikedAutopostMaxPerDay,
@@ -42,7 +41,10 @@ import {
   findNextXLikedAutopostSlot,
   getXLikedRecurringScheduleSlots,
   validateXLikedPublishTargets,
+  XLikedSlotUnavailableError,
+  xLikedDayKey,
 } from "@/lib/x-liked-autopost-queue";
+import { guardXSchedule } from "@/lib/x-post-gate/publish-guard";
 import { and, asc, desc, eq, gte, inArray, or } from "drizzle-orm";
 
 type PlatformRow = typeof platforms.$inferSelect;
@@ -240,12 +242,9 @@ async function alreadyImported(workspaceId: string, sourceUrl: string, dedupKey:
   return existingKeys.length > 0;
 }
 
-function etDayKey(date: Date, timeZone: string) {
-  const p = getZonedDateParts(date, timeZone);
-  return `${p.year}-${p.month}-${p.day}`;
-}
+const etDayKey = xLikedDayKey;
 
-/** Liked-autopost posts (queued or published) in the last 48h, counted by the ET day of their slot. */
+/** Liked-autopost posts (queued or published), counted by the ET day of their publishedAt/scheduledAt. Rows from the last 48h on, including future slots. */
 async function countXLikedPostsPerDay(workspaceId: string, now: Date, timeZone: string) {
   const rows = await db
     .select({ scheduledAt: posts.scheduledAt, publishedAt: posts.publishedAt, metadata: posts.metadata })
@@ -254,13 +253,16 @@ async function countXLikedPostsPerDay(workspaceId: string, now: Date, timeZone: 
       and(
         eq(posts.workspaceId, workspaceId),
         inArray(posts.status, ["scheduled", "publishing", "published"]),
-        gte(posts.createdAt, new Date(now.getTime() - 48 * 60 * 60 * 1000))
+        or(
+          gte(posts.scheduledAt, new Date(now.getTime() - 48 * 60 * 60 * 1000)),
+          gte(posts.publishedAt, new Date(now.getTime() - 48 * 60 * 60 * 1000))
+        )
       )
     );
   const perDay = new Map<string, number>();
   for (const row of rows) {
     if ((row.metadata as { source?: string } | null)?.source !== "x-liked-autopost") continue;
-    const at = row.scheduledAt ?? row.publishedAt;
+    const at = row.publishedAt ?? row.scheduledAt;
     if (!(at instanceof Date)) continue;
     const key = etDayKey(at, timeZone);
     perDay.set(key, (perDay.get(key) ?? 0) + 1);
@@ -711,16 +713,34 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
       continue;
     }
 
-    const scheduledAt = findNextXLikedAutopostSlot({
-      now,
-      existingSlots: queuedSlots,
-      timeZone: queueTimeZone,
-      blockedHours: readXLikedAutopostBlackoutHours(),
-    });
     const maxPerDay = readXLikedAutopostMaxPerDay();
+    let scheduledAt: Date;
+    try {
+      // A capped day rolls the post to the next day's first free slot instead of dropping it.
+      scheduledAt = findNextXLikedAutopostSlot({
+        now,
+        existingSlots: queuedSlots,
+        timeZone: queueTimeZone,
+        blockedHours: readXLikedAutopostBlackoutHours(),
+        isDayFull: maxPerDay === null ? undefined : (day) => (likedPerDay.get(day) ?? 0) >= maxPerDay,
+      });
+    } catch (slotError) {
+      if (!(slotError instanceof XLikedSlotUnavailableError)) throw slotError;
+      if (!dryRun) await releaseDedupKey(dedupKey);
+      result.skipped.push({ url: sourceUrl, reason: slotError.message });
+      continue;
+    }
     const slotDay = etDayKey(scheduledAt, queueTimeZone);
-    if (maxPerDay !== null && (likedPerDay.get(slotDay) ?? 0) >= maxPerDay) {
-      result.skipped.push({ url: sourceUrl, reason: `daily cap ${maxPerDay} reached for ${slotDay}` });
+
+    const slotGate = await guardXSchedule({
+      scheduledAt,
+      text: content,
+      platformIds: publishTargets.map((target) => target.platform.id),
+    });
+    if (!slotGate.ok) {
+      // Nothing was queued: free the dedup claim so a later run can retry this like.
+      if (!dryRun) await releaseDedupKey(dedupKey);
+      result.skipped.push({ url: sourceUrl, reason: slotGate.error });
       continue;
     }
     likedPerDay.set(slotDay, (likedPerDay.get(slotDay) ?? 0) + 1);
