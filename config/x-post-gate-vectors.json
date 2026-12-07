@@ -1,0 +1,1363 @@
+{
+ "description": "Golden vectors shared by the TS engine (vitest) and the mini Python engine (pytest). Lint rules (builtin_lint) are skipped. history items: {at,kind,text,status,author?} or {gen:{kind,count,start,step_min}} (generated unique-token texts). Thresholds come from x-post-rules.json.",
+ "skip_types": [
+  "builtin_lint"
+ ],
+ "cases": [
+  {
+   "name": "original_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "original_daily_8_existing_warns",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "original",
+      "count": 8,
+      "start": "2026-12-07T05:00:00Z",
+      "step_min": 60
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": [
+     "original_daily_warn"
+    ]
+   }
+  },
+  {
+   "name": "original_daily_7_existing_clean",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "original",
+      "count": 7,
+      "start": "2026-12-07T05:00:00Z",
+      "step_min": 60
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "original_daily_9_existing_warns_only",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "original",
+      "count": 9,
+      "start": "2026-12-07T05:00:00Z",
+      "step_min": 60
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": [
+     "original_daily_warn"
+    ]
+   }
+  },
+  {
+   "name": "original_daily_10_existing_blocks",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "original",
+      "count": 10,
+      "start": "2026-12-07T05:00:00Z",
+      "step_min": 60
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "original_daily_cap"
+    ],
+    "warnings": [
+     "original_daily_warn"
+    ]
+   }
+  },
+  {
+   "name": "original_daily_counts_quotes",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "original",
+      "count": 5,
+      "start": "2026-12-07T05:00:00Z",
+      "step_min": 60
+     }
+    },
+    {
+     "gen": {
+      "kind": "quote",
+      "count": 5,
+      "start": "2026-12-07T10:00:00Z",
+      "step_min": 30
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "original_daily_cap"
+    ],
+    "warnings": [
+     "original_daily_warn"
+    ]
+   }
+  },
+  {
+   "name": "original_daily_next_day_clean",
+   "now": "2026-12-07T10:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again",
+    "scheduledAt": "2026-12-08T13:00:00Z",
+    "phase": "schedule"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "original",
+      "count": 10,
+      "start": "2026-12-07T05:00:00Z",
+      "step_min": 60
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "original_min_gap_warns",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T18:50:00Z",
+     "kind": "original",
+     "text": "something else entirely lunar basalt harbor",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": [
+     "original_min_gap"
+    ]
+   }
+  },
+  {
+   "name": "original_min_gap_counts_quotes",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T18:55:00Z",
+     "kind": "quote",
+     "text": "something else entirely lunar basalt harbor",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": [
+     "original_min_gap"
+    ]
+   }
+  },
+  {
+   "name": "original_min_gap_clean_at_2h",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T17:00:00Z",
+     "kind": "original",
+     "text": "something else entirely lunar basalt harbor",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "original_min_gap_schedule_future_slot_warns",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again",
+    "scheduledAt": "2026-12-07T21:00:00Z",
+    "phase": "schedule"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T21:10:00Z",
+     "kind": "original",
+     "text": "other topic cedar plume vista",
+     "status": "scheduled"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": [
+     "original_min_gap"
+    ]
+   }
+  },
+  {
+   "name": "noon_block_third_warns",
+   "now": "2026-12-07T10:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again",
+    "scheduledAt": "2026-12-07T18:30:00Z",
+    "phase": "schedule"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T16:00:00Z",
+     "kind": "original",
+     "text": "first noon slot ember quartz dune",
+     "status": "published"
+    },
+    {
+     "at": "2026-12-07T17:00:00Z",
+     "kind": "original",
+     "text": "second noon slot flint harbor moss",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": [
+     "noon_block_cap"
+    ]
+   }
+  },
+  {
+   "name": "noon_block_outside_hours_clean",
+   "now": "2026-12-07T10:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again",
+    "scheduledAt": "2026-12-07T20:30:00Z",
+    "phase": "schedule"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T16:00:00Z",
+     "kind": "original",
+     "text": "first noon slot ember quartz dune",
+     "status": "published"
+    },
+    {
+     "at": "2026-12-07T17:00:00Z",
+     "kind": "original",
+     "text": "second noon slot flint harbor moss",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "reply_daily_49_clean",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "reply",
+      "count": 49,
+      "start": "2026-12-07T08:00:00Z",
+      "step_min": 4
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "reply_daily_50_warns",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "reply",
+      "count": 50,
+      "start": "2026-12-07T08:00:00Z",
+      "step_min": 4
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": [
+     "reply_daily_warn"
+    ]
+   }
+  },
+  {
+   "name": "reply_daily_59_warns",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "reply",
+      "count": 59,
+      "start": "2026-12-07T08:00:00Z",
+      "step_min": 4
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": [
+     "reply_daily_warn"
+    ]
+   }
+  },
+  {
+   "name": "reply_daily_60_blocks",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "reply",
+      "count": 60,
+      "start": "2026-12-07T08:00:00Z",
+      "step_min": 4
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "reply_daily_cap"
+    ],
+    "warnings": [
+     "reply_daily_warn"
+    ]
+   }
+  },
+  {
+   "name": "reply_hourly_6_blocks",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "reply",
+      "count": 6,
+      "start": "2026-12-07T18:05:00Z",
+      "step_min": 8
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "reply_hourly_cap"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "reply_hourly_5_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "reply",
+      "count": 5,
+      "start": "2026-12-07T18:05:00Z",
+      "step_min": 8
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "reply_hourly_old_replies_ignored",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost"
+   },
+   "history": [
+    {
+     "gen": {
+      "kind": "reply",
+      "count": 6,
+      "start": "2026-12-07T16:00:00Z",
+      "step_min": 8
+     }
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "reply_author_twice_blocks",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost",
+    "author": "@Alice"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T14:00:00Z",
+     "kind": "reply",
+     "text": "zebra quartz meadow ledger pivot",
+     "status": "published",
+     "author": "alice"
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "reply_per_author_per_day"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "reply_author_other_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost",
+    "author": "bob"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T14:00:00Z",
+     "kind": "reply",
+     "text": "zebra quartz meadow ledger pivot",
+     "status": "published",
+     "author": "alice"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "reply_author_yesterday_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost",
+    "author": "alice"
+   },
+   "history": [
+    {
+     "at": "2026-12-06T14:00:00Z",
+     "kind": "reply",
+     "text": "zebra quartz meadow ledger pivot",
+     "status": "published",
+     "author": "alice"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "reply_author_unknown_skips",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T14:00:00Z",
+     "kind": "reply",
+     "text": "zebra quartz meadow ledger pivot",
+     "status": "published",
+     "author": "alice"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "selfpromo_second_use_blocks",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "fair point though honestly i run 12 cron jobs and retries mostly bite at night"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T14:00:00Z",
+     "kind": "reply",
+     "text": "i run 14 scheduled jobs on my one mini every day",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "reply_selfpromo_template"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "selfpromo_first_use_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "fair point though honestly i run 12 cron jobs and retries mostly bite at night"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "selfpromo_non_template_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "agreed on the second point though, queues hide the real cost"
+   },
+   "history": [
+    {
+     "at": "2026-12-07T14:00:00Z",
+     "kind": "reply",
+     "text": "i run 14 scheduled jobs on my one mini every day",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "selfpromo_yesterday_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "fair point though honestly i run 12 cron jobs and retries mostly bite at night"
+   },
+   "history": [
+    {
+     "at": "2026-12-06T14:00:00Z",
+     "kind": "reply",
+     "text": "i run 14 scheduled jobs on my one mini every day",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "self_reply_link_only_blocks",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "https://medium.com/p/abc great read",
+    "selfReply": true
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "self_reply_link_only"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "self_reply_link_only_ignored_for_other_replies",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "https://medium.com/p/abc great read"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "self_reply_with_substance_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "full writeup with the cost table and the retry budget numbers https://medium.com/p/abc",
+    "selfReply": true
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "news_relay_prefix_blocks",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "HN: Show HN agent framework hits 2k stars https://a.example.com/p"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "news_relay_prefix",
+     "news_relay_shape"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "news_relay_ellipsis_url_blocks",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "i read the routing paper twice and the cost table is the part worth your time.... https://a.example.com/p"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "news_relay_prefix"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "news_relay_shape_blocks",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "Anthropic ships new agent sdk with tool search https://a.example.com/p"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "news_relay_shape"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "news_relay_first_person_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "i spent the weekend rewriting the router and it cut p95 in half https://a.example.com/p"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "news_relay_question_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "is this agent sdk worth switching to? https://a.example.com/p"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "news_relay_no_link_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "Anthropic ships new agent sdk with tool search"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "exact_duplicate_block",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "we cut the p95 latency of the agent router from 900ms to 310ms by caching tool schemas"
+   },
+   "history": [
+    {
+     "at": "2026-12-02T12:00:00Z",
+     "kind": "original",
+     "text": "we cut the p95 latency of the agent router from 900ms to 310ms by caching tool schemas",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "exact_duplicate",
+     "near_duplicate"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "exact_duplicate_ignores_case_url_punctuation",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "WE CUT THE P95 LATENCY OF THE AGENT ROUTER FROM 900MS TO 310MS BY CACHING TOOL SCHEMAS!! https://example.com/x"
+   },
+   "history": [
+    {
+     "at": "2026-12-02T12:00:00Z",
+     "kind": "original",
+     "text": "we cut the p95 latency of the agent router from 900ms to 310ms by caching tool schemas",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "exact_duplicate",
+     "near_duplicate"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "exact_duplicate_outside_window_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "we cut the p95 latency of the agent router from 900ms to 310ms by caching tool schemas"
+   },
+   "history": [
+    {
+     "at": "2026-10-20T12:00:00Z",
+     "kind": "original",
+     "text": "we cut the p95 latency of the agent router from 900ms to 310ms by caching tool schemas",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "near_duplicate_block",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "we cut the p95 latency of the agent router from 900ms to 310ms by pinning tool schemas"
+   },
+   "history": [
+    {
+     "at": "2026-12-02T12:00:00Z",
+     "kind": "original",
+     "text": "we cut the p95 latency of the agent router from 900ms to 310ms by caching tool schemas",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "near_duplicate"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "near_duplicate_vs_reply_history_block",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "we cut the p95 latency of the agent router from 900ms to 310ms by pinning tool schemas"
+   },
+   "history": [
+    {
+     "at": "2026-12-06T12:00:00Z",
+     "kind": "reply",
+     "text": "we cut the p95 latency of the agent router from 900ms to 310ms by caching tool schemas",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "near_duplicate"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "near_duplicate_pass_different",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "rewrote the cache layer so cold starts stop timing out on the first request"
+   },
+   "history": [
+    {
+     "at": "2026-12-02T12:00:00Z",
+     "kind": "original",
+     "text": "we cut the p95 latency of the agent router from 900ms to 310ms by caching tool schemas",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "canned_reply_block",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "this is the part that stays overlooked in most agent evals really"
+   },
+   "history": [
+    {
+     "at": "2026-12-03T10:00:00Z",
+     "kind": "reply",
+     "text": "this is the part that gets overlooked in most agent evals honestly",
+     "status": "published"
+    },
+    {
+     "at": "2026-12-04T11:00:00Z",
+     "kind": "reply",
+     "text": "this is the part that gets overlooked in most agent evals honestly",
+     "status": "published"
+    },
+    {
+     "at": "2026-12-05T12:00:00Z",
+     "kind": "reply",
+     "text": "this is the part that gets overlooked in most agent evals honestly",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "canned_reply"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "canned_reply_ignores_leading_mention",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "@someone @other this is the part that stays overlooked in most agent evals really"
+   },
+   "history": [
+    {
+     "at": "2026-12-03T10:00:00Z",
+     "kind": "reply",
+     "text": "this is the part that gets overlooked in most agent evals honestly",
+     "status": "published"
+    },
+    {
+     "at": "2026-12-04T11:00:00Z",
+     "kind": "reply",
+     "text": "this is the part that gets overlooked in most agent evals honestly",
+     "status": "published"
+    },
+    {
+     "at": "2026-12-05T12:00:00Z",
+     "kind": "reply",
+     "text": "this is the part that gets overlooked in most agent evals honestly",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "canned_reply"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "canned_reply_pass_unrelated",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "the retry budget is the number nobody tunes, ours was 10x too high"
+   },
+   "history": [
+    {
+     "at": "2026-12-03T10:00:00Z",
+     "kind": "reply",
+     "text": "this is the part that gets overlooked in most agent evals honestly",
+     "status": "published"
+    },
+    {
+     "at": "2026-12-04T11:00:00Z",
+     "kind": "reply",
+     "text": "this is the part that gets overlooked in most agent evals honestly",
+     "status": "published"
+    },
+    {
+     "at": "2026-12-05T12:00:00Z",
+     "kind": "reply",
+     "text": "this is the part that gets overlooked in most agent evals honestly",
+     "status": "published"
+    }
+   ],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "engagement_bait_block:like_if",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "like if you ship on fridays and other words to pass length"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "engagement_bait"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "engagement_bait_block:retweet_if",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "Retweet if agents will replace you and other words to pass length"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "engagement_bait"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "engagement_bait_block:rt_to",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "RT to support open source and other words to pass length"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "engagement_bait"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "engagement_bait_block:comment_yes",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "comment YES for the repo and other words to pass length"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "engagement_bait"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "engagement_bait_block:follow_for",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "follow for more agent tips and other words to pass length"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "engagement_bait"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "engagement_bait_block:drop_a",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "drop a link to your repo below and other words to pass length"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "engagement_bait"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "engagement_bait_block:tag_someone",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "tag someone who needs this and other words to pass length"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "engagement_bait"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "engagement_bait_pass",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "retweeting nothing today, just shipped a fix for the likes counter"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "links_two_external_warn",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "writeup at https://a.example.com/p and repo at https://b.example.org/r with the numbers"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": [
+     "original_links"
+    ]
+   }
+  },
+  {
+   "name": "links_one_external_ok",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "my writeup at https://a.example.com/p with the numbers inside"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "links_x_domain_ignored",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "see https://x.com/i/status/1 and https://twitter.com/a/status/2 and https://a.example.com/p"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "quiet_hours_schedule_midnight_block",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again",
+    "scheduledAt": "2026-12-08T05:00:00Z",
+    "phase": "schedule"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "quiet_hours"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "quiet_hours_publish_4am_block",
+   "now": "2026-12-07T09:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "quiet_hours"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "quiet_hours_7am_boundary_pass",
+   "now": "2026-12-07T12:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "quiet_hours_23_boundary_block",
+   "now": "2026-12-08T04:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "quiet_hours"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "quiet_hours_22_pass",
+   "now": "2026-12-08T03:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "quiet_hours_dst_summer_block",
+   "now": "2026-07-01T03:30:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "quiet_hours"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "quiet_hours_dst_summer_pass",
+   "now": "2026-07-01T02:30:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix after two days of flaky deploys and the queue is calm again"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "pass",
+    "failures": [],
+    "warnings": []
+   }
+  },
+  {
+   "name": "reply_length_block",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "w0x w1x w2x w3x w4x w5x w6x w7x w8x w9x w10x w11x w12x w13x w14x w15x w16x w17x w18x w19x w20x w21x w22x w23x w24x w25x w26x w27x w28x w29x w30x w31x w32x w33x w34x w35x w36x w37x w38x w39x w40x w41x w42x w43x w44x w45x w46x w47x w48x w49x w50x w51x w52x w53x w54x w55x w56x w57x w58x w59x w60x w61x w62x w63x w64x w65x w66x w67x w68x w69x w70x w71x w72x w73x w74x w75x w76x w77x w78x w79x"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "reply_length"
+    ],
+    "warnings": []
+   }
+  },
+  {
+   "name": "quote_length_block",
+   "now": "2026-12-07T19:00:00Z",
+   "input": {
+    "kind": "quote",
+    "text": "w0x w1x w2x w3x w4x w5x w6x w7x w8x w9x w10x w11x w12x w13x w14x w15x w16x w17x w18x w19x w20x w21x w22x w23x w24x w25x w26x w27x w28x w29x w30x w31x w32x w33x w34x w35x w36x w37x w38x w39x w40x w41x w42x w43x w44x w45x w46x w47x w48x w49x w50x w51x w52x w53x w54x w55x w56x w57x w58x w59x w60x w61x w62x w63x w64x w65x w66x w67x w68x w69x w70x w71x w72x w73x w74x w75x w76x w77x w78x w79x"
+   },
+   "history": [],
+   "expect": {
+    "verdict": "block",
+    "failures": [
+     "reply_length"
+    ],
+    "warnings": []
+   }
+  }
+ ]
+}
