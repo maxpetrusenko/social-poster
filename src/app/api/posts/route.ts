@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireApiWorkspaceEditor } from "@/lib/api-authorization";
 import { recordTenantAuditEvent } from "@/lib/audit";
 import { readStringArray } from "@/lib/post-publish-metadata";
+import { guardXSchedule } from "@/lib/x-post-gate/publish-guard";
 import crypto from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 
@@ -120,6 +121,17 @@ export async function POST(request: NextRequest) {
           { error: "One or more selected channels are outside the current workspace." },
           { status: 400 }
         );
+      }
+    }
+
+    if (normalizedIntent === "schedule" && nextScheduledAt) {
+      const slot = await guardXSchedule({
+        scheduledAt: nextScheduledAt,
+        text: normalizedContent,
+        platformIds: normalizedPlatformIds,
+      });
+      if (!slot.ok) {
+        return NextResponse.json({ error: slot.error, code: "x_post_gate" }, { status: 422 });
       }
     }
 

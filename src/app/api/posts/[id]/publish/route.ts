@@ -139,6 +139,7 @@ export async function POST(
 
     const result = await publishOneTarget({
       platform,
+      postId: post.id,
       content: override.caption || post.content,
       mediaUrl: platformMediaUrl,
       mediaUrls: platformMediaUrls,

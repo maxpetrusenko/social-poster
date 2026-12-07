@@ -130,6 +130,7 @@ async function publishScheduledPost(post: ScheduledPost) {
       ? await publishPlatformTargets([
           {
             platform,
+            postId: post.id,
             content,
             mediaUrl: platformMediaUrl,
             mediaUrls: platformMediaUrls,

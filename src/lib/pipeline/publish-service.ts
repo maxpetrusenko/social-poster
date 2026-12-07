@@ -19,6 +19,7 @@ import {
   recordAuthFailureFromError,
 } from "@/lib/platform-auth-status";
 import { readConnectionIssue } from "@/lib/platform-connection-state";
+import { guardXOriginalForPublish } from "@/lib/x-post-gate/publish-guard";
 import { and, eq } from "drizzle-orm";
 
 type PlatformRow = typeof platforms.$inferSelect;
@@ -34,6 +35,8 @@ export type PublishPlatformInput = {
   firstComment?: string;
   collaborators?: string[];
   threadLongPosts?: boolean;
+  /** SMM post id; lets the X post gate ignore the post's own rows. */
+  postId?: string;
 };
 
 export type PublishExecutionSummary = {
@@ -118,6 +121,18 @@ export async function publishPlatformTargets(
     if (capabilityFailure) {
       outcomes.push(createValidationFailure(target, capabilityFailure));
       continue;
+    }
+
+    if (isXPlatform(target.platform)) {
+      const gate = await guardXOriginalForPublish({
+        text: target.content,
+        media: hasMedia(target),
+        postId: target.postId,
+      });
+      if (!gate.ok) {
+        outcomes.push(createValidationFailure(target, gate.error));
+        continue;
+      }
     }
 
     const outcome = await publishSingleTarget(target);
@@ -211,6 +226,7 @@ async function publishViaBirdWithDirectFallback(
   birdPlatform: PlatformRow
 ): Promise<PublishResult> {
   const birdResult = await publishToBird({
+    gateChecked: true,
     platform: birdPlatform,
     content: target.content,
     mediaUrl: target.mediaUrl,
@@ -233,6 +249,7 @@ async function publishViaBirdWithDirectFallback(
   if (shouldRetryTextOnly) {
     fallbackTarget = stripMedia(target);
     const textOnlyBirdResult = await publishToBird({
+      gateChecked: true,
       platform: birdPlatform,
       content: fallbackTarget.content,
       threadLongPosts: fallbackTarget.threadLongPosts,
