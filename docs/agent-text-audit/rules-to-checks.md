@@ -13,4 +13,6 @@ Every rule that was in AGENTS.md at the base commit. Each check was run against 
 | Pointer to ~/Desktop/AGENTS.MD | points at a file outside the repo | NOT-CHECKABLE |
 | "Every task: improve correctness, taste, UX, ..." | needs human taste, no observable artifact | NOT-CHECKABLE |
 
+After the ablation the pointer line and the "every task" line were deleted with the rest of the prose (rule: median A=B=C=10, minimal text wins); no rule text remains beyond the 3-line root note.
+
 NOT-CHECKABLE: 2 of 8 rows (25%) over AGENTS.md as written; counting the 11 original claims in inventory.md, 2 of 11 (18%).

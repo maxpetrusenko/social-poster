@@ -17,4 +17,4 @@ Scope: AGENTS.md, the only agent-facing file (584 bytes). `article-agent/` holds
 | Simli Face ID | RESTATES (DEPLOYMENT.md, docs/tasks.md) | delete |
 | Cartesia Voice ID | RESTATES (.env.example CARTESIA_VOICE_ID) | delete |
 
-Bytes by class (of 584): see scorecard.md after the edit; RESTATES lines are the large majority, ENFORCEABLE is one short line.
+Bytes: see scorecard.md (bytes.sh output).
