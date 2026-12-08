@@ -1,5 +1,18 @@
 const APP_TIME_ZONE = process.env.TZ?.trim() || "America/New_York";
-const SCHEDULE_CRON_TIME_ZONE = "UTC";
+// Schedule crons are read in this zone. Default UTC keeps existing rows unchanged; set SCHEDULE_CRON_TIME_ZONE
+// (for example America/New_York) and rewrite the stored cron expressions in that zone in the same deploy.
+const SCHEDULE_CRON_TIME_ZONE = resolveScheduleCronTimeZone(process.env.SCHEDULE_CRON_TIME_ZONE);
+
+function resolveScheduleCronTimeZone(value: string | undefined) {
+  const zone = value?.trim();
+  if (!zone) return "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+    return zone;
+  } catch {
+    return "UTC";
+  }
+}
 
 type ZonedDateParts = {
   year: number;
