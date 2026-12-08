@@ -18,12 +18,15 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("next/headers", () => ({ headers: async () => new Headers({ host: state.host }) }));
 vi.mock("@/lib/auth", () => ({ getSession: async () => state.session }));
-for (const mod of ["nav", "hero", "who-is-this-for", "how-it-works", "features", "cta-section", "honest-reviews", "smm-home"]) {
-  vi.mock(`@/components/landing/${mod}`, () => ({
-    LandingNav: () => null, HeroSection: () => null, WhoIsThisFor: () => null, HowItWorks: () => null,
-    FeaturesGrid: () => null, CtaSection: () => null, HonestReviews: () => null, SmmAgentHome: () => null,
-  }));
-}
+const stub = vi.hoisted(() => () => null);
+vi.mock("@/components/landing/nav", () => ({ LandingNav: stub, HeroSection: stub, WhoIsThisFor: stub, HowItWorks: stub, FeaturesGrid: stub, CtaSection: stub, HonestReviews: stub, SmmAgentHome: stub }));
+vi.mock("@/components/landing/hero", () => ({ LandingNav: stub, HeroSection: stub, WhoIsThisFor: stub, HowItWorks: stub, FeaturesGrid: stub, CtaSection: stub, HonestReviews: stub, SmmAgentHome: stub }));
+vi.mock("@/components/landing/who-is-this-for", () => ({ LandingNav: stub, HeroSection: stub, WhoIsThisFor: stub, HowItWorks: stub, FeaturesGrid: stub, CtaSection: stub, HonestReviews: stub, SmmAgentHome: stub }));
+vi.mock("@/components/landing/how-it-works", () => ({ LandingNav: stub, HeroSection: stub, WhoIsThisFor: stub, HowItWorks: stub, FeaturesGrid: stub, CtaSection: stub, HonestReviews: stub, SmmAgentHome: stub }));
+vi.mock("@/components/landing/features", () => ({ LandingNav: stub, HeroSection: stub, WhoIsThisFor: stub, HowItWorks: stub, FeaturesGrid: stub, CtaSection: stub, HonestReviews: stub, SmmAgentHome: stub }));
+vi.mock("@/components/landing/cta-section", () => ({ LandingNav: stub, HeroSection: stub, WhoIsThisFor: stub, HowItWorks: stub, FeaturesGrid: stub, CtaSection: stub, HonestReviews: stub, SmmAgentHome: stub }));
+vi.mock("@/components/landing/honest-reviews", () => ({ LandingNav: stub, HeroSection: stub, WhoIsThisFor: stub, HowItWorks: stub, FeaturesGrid: stub, CtaSection: stub, HonestReviews: stub, SmmAgentHome: stub }));
+vi.mock("@/components/landing/smm-home", () => ({ LandingNav: stub, HeroSection: stub, WhoIsThisFor: stub, HowItWorks: stub, FeaturesGrid: stub, CtaSection: stub, HonestReviews: stub, SmmAgentHome: stub }));
 
 describe("agent rules", () => {
   beforeEach(() => {
