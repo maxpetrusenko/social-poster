@@ -10,6 +10,7 @@
  */
 import fs from "node:fs";
 import Database from "better-sqlite3";
+import { accountHandles } from "../src/lib/x-post-gate/engine";
 import { buildSmmHistorySql, smmRowsToHistory, type SmmHistoryRow } from "../src/lib/x-post-gate/history";
 import { checkXPostWithHistory, historyWindowMs } from "../src/lib/x-post-gate/index";
 import { loadXGateConfig } from "../src/lib/x-post-gate/rules-config";
@@ -42,6 +43,7 @@ function main() {
   const text = typeof args.text === "string" ? args.text : typeof args["text-file"] === "string" ? fs.readFileSync(args["text-file"], "utf8") : null;
   if (text === null) fail("--text or --text-file required");
   const phase = (args.phase as XGatePhase | undefined) ?? (args["scheduled-at"] ? "schedule" : "publish");
+  if (!["publish", "schedule"].includes(phase)) fail("--phase must be publish|schedule");
   if (typeof args.rules === "string") process.env.X_POST_GATE_RULES = args.rules;
 
   const config = loadXGateConfig();
@@ -58,6 +60,7 @@ function main() {
         nowSeconds: Math.floor(now / 1000),
         nearTermOnly: phase === "publish",
         scope: { handle: (args["account-handle"] as string) || null },
+        handles: accountHandles(config, { kind, text: "", account: { handle: (args["account-handle"] as string) || null } }),
       });
       smmHistory = smmRowsToHistory(db.prepare(sql).all() as SmmHistoryRow[], (args["exclude-post-id"] as string) || null);
     } finally {

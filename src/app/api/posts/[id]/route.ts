@@ -7,7 +7,7 @@ import {
   requireApiWorkspaceManagerRead,
 } from "@/lib/api-authorization";
 import { readStringArray } from "@/lib/post-publish-metadata";
-import { guardXSchedule } from "@/lib/x-post-gate/publish-guard";
+import { guardXSchedule, platformCaptionOverrides } from "@/lib/x-post-gate/publish-guard";
 import crypto from "node:crypto";
 
 const MAX_ERROR_CHARS = 500;
@@ -210,6 +210,7 @@ export async function POST(
         text: normalizedContent,
         platformIds: normalizedPlatformIds,
         postId: id,
+        textByPlatformId: platformCaptionOverrides(platformOverrides),
       });
       if (!slot.ok) {
         return NextResponse.json({ error: slot.error, code: "x_post_gate" }, { status: 422 });

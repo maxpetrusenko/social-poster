@@ -14,6 +14,9 @@ export async function guardXPost(input: XPostInput): Promise<GuardResult> {
   try {
     const verdict = await checkXPost(input);
     const warnings = verdict.warnings.map((w) => `${w.rule_id}: ${w.detail}`);
+    for (const w of verdict.warnings) {
+      if (w.rule_id === "gate_error") console.error(`[x-post-gate] gate_error (failing open): ${w.detail}`);
+    }
     if (verdict.verdict === "pass") return { ok: true, warnings };
     const error = formatGateFailure(verdict);
     if (mode === "warn") {
@@ -32,6 +35,7 @@ export async function guardXPost(input: XPostInput): Promise<GuardResult> {
 
 export type XTargetPlatform = {
   id?: string | null;
+  type?: string | null;
   workspaceId?: string | null;
   accountId?: string | null;
   handle?: string | null;
@@ -52,7 +56,7 @@ export async function guardXOriginalForPublish(args: {
   media?: boolean;
   postId?: string | null;
   platform?: XTargetPlatform | null;
-  /** The post's scheduled_at. Quiet hours judge this slot, not the (possibly late) publish time. */
+  /** The post's scheduled_at. Quiet hours judge this slot only when it is already due (late cron, retry); an early manual publish is judged at now. */
   scheduledAt?: Date | string | null;
 }): Promise<GuardResult> {
   const scheduledAt = args.scheduledAt ? new Date(args.scheduledAt) : null;
@@ -65,8 +69,20 @@ export async function guardXOriginalForPublish(args: {
     excludePostId: args.postId ?? null,
     account: accountScopeOf(args.platform),
     scheduledAt: hasSlot ? scheduledAt.toISOString() : null,
-    // A scheduled post got its slot approved by guardXSchedule when it was created or edited: a late cron or a retry must not fail on it.
-    slotApproved: hasSlot,
+  });
+}
+
+/** A self-reply (firstComment) goes through the reply rules. Same fail-open contract as guardXPost. */
+export async function guardXSelfReplyForPublish(args: {
+  text: string;
+  platform?: XTargetPlatform | null;
+}): Promise<GuardResult> {
+  return guardXPost({
+    kind: "reply",
+    text: args.text,
+    phase: "publish",
+    selfReply: true,
+    account: accountScopeOf(args.platform),
   });
 }
 
@@ -92,6 +108,8 @@ export async function guardXSchedule(args: {
   platformIds?: string[] | null;
   /** Existing post being rescheduled: its targets count when platformIds is not sent. */
   postId?: string | null;
+  /** Per-platform caption overrides keyed by platform id or type (platformOverrides). Falls back to `text`. */
+  textByPlatformId?: Record<string, string> | null;
 }): Promise<GuardResult> {
   if (gateMode() === "off") return { ok: true, warnings: [] };
   let targets: XTargetPlatform[];
@@ -114,7 +132,9 @@ export async function guardXSchedule(args: {
   for (const platform of targets) {
     const result = await guardXPost({
       kind: "original",
-      text: args.text,
+      text: (platform.id ? args.textByPlatformId?.[platform.id] : undefined) ||
+        (platform.type ? args.textByPlatformId?.[platform.type] : undefined) ||
+        args.text,
       phase: "schedule",
       scheduledAt: args.scheduledAt.toISOString(),
       excludePostId: args.postId ?? null,
@@ -124,4 +144,15 @@ export async function guardXSchedule(args: {
     warnings.push(...result.warnings);
   }
   return { ok: true, warnings };
+}
+
+/** platformOverrides ({ [platformIdOrType]: { caption } }) -> { [platformIdOrType]: caption } for non-empty captions. */
+export function platformCaptionOverrides(overrides: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!overrides || typeof overrides !== "object") return out;
+  for (const [key, value] of Object.entries(overrides as Record<string, unknown>)) {
+    const caption = (value as { caption?: unknown } | null)?.caption;
+    if (typeof caption === "string" && caption.trim()) out[key] = caption.trim();
+  }
+  return out;
 }
