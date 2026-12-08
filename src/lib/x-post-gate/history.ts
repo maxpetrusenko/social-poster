@@ -2,7 +2,8 @@ import fs from "node:fs";
 import type { XAccountScope, XHistoryEntry, XPostKind } from "./types";
 
 const STALE_SCHEDULED_SECONDS = 24 * 3600;
-const NEAR_TERM_SECONDS = 24 * 3600;
+// 26h, not 24h: a US DST fall-back day is 25h long and must still be covered.
+const NEAR_TERM_SECONDS = 26 * 3600;
 
 function sqlString(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
@@ -17,6 +18,8 @@ export type SmmHistoryOptions = {
   nearTermOnly?: boolean;
   /** Restrict to one workspace and one X account (platform id, account id or handle). */
   scope?: XAccountScope | null;
+  /** Every spelling of the account (config.handle + handle_aliases, normalized). Overrides scope.handle in the handle filter. */
+  handles?: string[];
 };
 
 /** SQL for X posts in SMM's SQLite (posts + post_targets + platforms). All numbers are integers computed by the caller. */
@@ -36,12 +39,17 @@ export function buildSmmHistorySql(sinceSeconds: number, options: SmmHistoryOpti
   const account: string[] = [];
   if (scope?.platformId) account.push(`pl.id = ${sqlString(scope.platformId)}`);
   if (scope?.accountId) account.push(`pl.account_id = ${sqlString(scope.accountId)}`);
-  const handle = (scope?.handle ?? "").trim().replace(/^@/, "").toLowerCase();
-  if (handle) account.push(`lower(ltrim(COALESCE(pl.handle, ''), '@')) = ${sqlString(handle)}`);
+  const norm = (v: string) => v.trim().replace(/^@/, "").toLowerCase();
+  const handles = [...new Set([...(opts.handles ?? [scope?.handle ?? ""]).map(norm).filter(Boolean)])];
+  if (handles.length > 0) {
+    account.push(
+      `lower(trim(ltrim(trim(COALESCE(pl.handle, '')), '@'))) IN (${handles.map(sqlString).join(", ")})`
+    );
+  }
   if (account.length > 0) filters.push(`(${account.join(" OR ")})`);
   const scopeSql = filters.length > 0 ? `\n   AND ${filters.join("\n   AND ")}` : "";
 
-  return `SELECT p.id AS post_id, p.content AS content, p.scheduled_at AS scheduled_at,
+  return `SELECT p.id AS post_id, p.content AS content, p.metadata AS metadata, pt.platform_id AS platform_id, pl.type AS platform_type, p.scheduled_at AS scheduled_at,
        p.published_at AS post_published_at, pt.status AS target_status, pt.published_at AS target_published_at,
        pt.platform_post_id AS platform_post_id
   FROM posts p
@@ -57,6 +65,10 @@ export function buildSmmHistorySql(sinceSeconds: number, options: SmmHistoryOpti
 export type SmmHistoryRow = {
   post_id: string;
   content: string | null;
+  /** posts.metadata (JSON text or object); platformOverrides carry the caption that really went to X. */
+  metadata?: unknown;
+  platform_id?: string | null;
+  platform_type?: string | null;
   scheduled_at: number | null;
   post_published_at: number | null;
   target_status: string;
@@ -70,6 +82,22 @@ function toMs(value: number | null | undefined): number | null {
   return value > 1e11 ? value : value * 1000;
 }
 
+/** The X copy of a row: the platform override caption when set, else the base content (may be empty for media-only posts). */
+function resolveRowText(row: SmmHistoryRow): string {
+  let metadata = row.metadata;
+  if (typeof metadata === "string") {
+    try {
+      metadata = JSON.parse(metadata);
+    } catch {
+      metadata = null;
+    }
+  }
+  const overrides = (metadata as { platformOverrides?: Record<string, { caption?: unknown }> } | null)?.platformOverrides;
+  const override = overrides?.[row.platform_id ?? ""] ?? overrides?.[row.platform_type ?? ""];
+  const caption = typeof override?.caption === "string" ? override.caption.trim() : "";
+  return caption || row.content || "";
+}
+
 export function smmRowsToHistory(rows: SmmHistoryRow[], excludePostId?: string | null): XHistoryEntry[] {
   const out: XHistoryEntry[] = [];
   for (const row of rows) {
@@ -78,11 +106,11 @@ export function smmRowsToHistory(rows: SmmHistoryRow[], excludePostId?: string |
     const ts = published
       ? toMs(row.target_published_at) ?? toMs(row.post_published_at)
       : toMs(row.scheduled_at);
-    if (ts == null || !row.content) continue;
+    if (ts == null) continue;
     out.push({
       ts,
       kind: "original",
-      text: row.content,
+      text: resolveRowText(row),
       status: published ? "published" : "scheduled",
       source: "smm",
       id: row.platform_post_id || row.post_id,
@@ -95,12 +123,23 @@ const KINDS: XPostKind[] = ["original", "reply", "quote"];
 
 /** Hermes ledger: one JSON object per line {ts, kind, text, url?, lane?, id?}. Missing file is empty history. */
 export function readLedgerHistory(filePath: string | undefined, sinceMs: number): XHistoryEntry[] {
-  if (!filePath) return [];
+  return readLedgerHistoryChecked(filePath, sinceMs).entries;
+}
+
+/** Like readLedgerHistory, but reports a read failure other than a missing file (permissions, directory, I/O). */
+export function readLedgerHistoryChecked(
+  filePath: string | undefined,
+  sinceMs: number
+): { entries: XHistoryEntry[]; error: string | null } {
+  if (!filePath) return { entries: [], error: null };
   let raw: string;
   try {
     raw = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { entries: [], error: null };
+    const message = `ledger ${filePath} unreadable: ${error instanceof Error ? error.message : String(error)}`;
+    console.error(`[x-post-gate] ${message}; gating without ledger history`);
+    return { entries: [], error: message };
   }
   const out: XHistoryEntry[] = [];
   for (const line of raw.split("\n")) {
@@ -123,5 +162,5 @@ export function readLedgerHistory(filePath: string | undefined, sinceMs: number)
       // damaged line: skip, the ledger is append-only and best effort
     }
   }
-  return out;
+  return { entries: out, error: null };
 }

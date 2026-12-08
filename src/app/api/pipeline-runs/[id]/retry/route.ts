@@ -77,7 +77,9 @@ export async function POST(
     });
 
     const publishStepStartedAt = new Date();
-    const summary = await publishPlatformTargets(context.recoveredTargets);
+    const summary = await publishPlatformTargets(
+      context.recoveredTargets.map((target) => ({ ...target, postId: context.run.postId ?? undefined }))
+    );
     const publishEndedAt = new Date();
     const results = summary.outcomes;
     const failed = results.filter(
