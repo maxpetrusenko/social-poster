@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { track } from "@/lib/analytics";
 
 export function WaitlistForm({ source = "landing" }: { source?: string }) {
   const [email, setEmail] = useState("");
@@ -16,6 +17,7 @@ export function WaitlistForm({ source = "landing" }: { source?: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email, source }),
       });
+      if (res.ok) track("waitlist_signup", { source });
       setState(res.ok ? "done" : "error");
     } catch {
       setState("error");
