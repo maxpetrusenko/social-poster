@@ -12,7 +12,10 @@ Commits on chore/agent-text-audit, each revertable alone:
 6. 2c7f8cf and earlier docs commits (superseded by commit 9)
 7. a5e7f6e fix: advisory status-doc gate, hardened dark-mode and redirect tests
 8. 3793a70 test: explicit module mocks in agent-rules
-9. docs commit: scorecard, rules-to-checks, gemini-response and this file (no behavior)
+9. b6d3613 fix: require the status-doc date to advance
+10. docs commits: scorecard, rules-to-checks, gemini-response and this file (no behavior)
 
 Undo one: `git revert <sha>`.
 Restore the original AGENTS.md: `git checkout pre-agent-text-audit-2026-12-07 -- AGENTS.md`.
+
+Tested on the mini in a throwaway worktree at the PR head: the restore command reproduces AGENTS.md byte-identical to the tag, and `git revert --no-commit` of every commit from the tag to HEAD, newest first, applies cleanly.
