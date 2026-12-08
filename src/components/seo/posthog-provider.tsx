@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { usePathname } from "next/navigation";
 import posthog from "posthog-js";
 import { variantMap } from "@/lib/seo-flags";
+import { track } from "@/lib/analytics";
 
 const KEY = process.env.NEXT_PUBLIC_POSTHOG_KEY;
 const HOST = process.env.NEXT_PUBLIC_POSTHOG_HOST || "https://us.i.posthog.com";
@@ -92,6 +93,20 @@ export function PostHogProvider() {
       traffic_class: classifyTraffic(document.referrer, window.location.search),
     });
   }, [pathname]);
+
+  useEffect(() => {
+    // Sign-up intent: any link into /login (login is private, so it never gets its own pageview).
+    const onClick = (event: MouseEvent) => {
+      const link = (event.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!link || link.getAttribute("href") !== "/login") return;
+      track("signup_cta_click", {
+        path: window.location.pathname,
+        link_text: (link.textContent || "").trim().slice(0, 80),
+      });
+    };
+    document.addEventListener("click", onClick, { capture: true });
+    return () => document.removeEventListener("click", onClick, { capture: true });
+  }, []);
 
   return null;
 }
