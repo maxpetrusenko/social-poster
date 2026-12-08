@@ -1,9 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   isXLikedAutopostWorkerEnabled,
   readXLikedAutopostFetchCount,
+  readXLikedAutopostBlackoutHours,
   readXLikedAutopostIntervalMinutes,
+  readXLikedAutopostMaxPerDay,
   readXLikedAutopostLimit,
 } from "../x-liked-autopost-config";
 
@@ -39,5 +41,22 @@ describe("X liked autopost config", () => {
     expect(readXLikedAutopostIntervalMinutes({})).toBe(60);
     expect(readXLikedAutopostLimit({})).toBe(1);
     expect(readXLikedAutopostFetchCount({})).toBe(50);
+  });
+
+  it("reads the daily cap and blackout hours", () => {
+    expect(readXLikedAutopostMaxPerDay({})).toBeNull();
+    expect(readXLikedAutopostMaxPerDay({ X_LIKES_AUTOPUBLISH_MAX_PER_DAY: "2" })).toBe(2);
+    expect(readXLikedAutopostBlackoutHours({})).toEqual([]);
+    expect(readXLikedAutopostBlackoutHours({ X_LIKES_AUTOPUBLISH_BLACKOUT_HOURS: "11-13" })).toEqual([11, 12, 13]);
+    expect(readXLikedAutopostBlackoutHours({ X_LIKES_AUTOPUBLISH_BLACKOUT_HOURS: "9, 15-16" })).toEqual([9, 15, 16]);
+  });
+
+  it("ignores invalid blackout parts instead of throwing", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(
+      readXLikedAutopostBlackoutHours({ X_LIKES_AUTOPUBLISH_BLACKOUT_HOURS: "abc, 25, 13-11, 9-30, 14" })
+    ).toEqual([14]);
+    expect(warn).toHaveBeenCalledTimes(4);
+    warn.mockRestore();
   });
 });

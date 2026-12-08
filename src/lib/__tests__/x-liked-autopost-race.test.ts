@@ -168,4 +168,41 @@ describe("X liked autopost race safety", () => {
 
     sqlite.close();
   });
+
+  it("counts the cap by slot day, not createdAt, and rolls a capped day to the next day instead of skipping", async () => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "social-poster-x-liked-"));
+    vi.stubEnv("DATABASE_URL", path.join(tempDir, "test.db"));
+    vi.stubEnv("X_LIKES_AUTOPUBLISH_MAX_PER_DAY", "1");
+    vi.resetModules();
+
+    const { sqlite } = await import("@/db");
+    const { runXLikedAutopost } = await import("../x-liked-autopost");
+    const { findNextXLikedAutopostSlot, xLikedDayKey } = await import("../x-liked-autopost-queue");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const zone = "America/New_York";
+
+    sqlite.prepare(`INSERT INTO organizations (id, name, slug, default_timezone, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`).run("org", "Org", "org", zone, nowSec, nowSec);
+    sqlite.prepare(`INSERT INTO workspaces (id, organization_id, name, slug, timezone, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`).run("workspace", "org", "Workspace", "workspace", zone, nowSec, nowSec);
+    sqlite.prepare(`INSERT INTO profiles (id, workspace_id, name, is_default, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`).run("profile", "workspace", "Max", 1, nowSec, nowSec);
+    sqlite.prepare(`INSERT INTO platforms (id, workspace_id, name, type, handle, provider, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run("x", "workspace", "X", "twitter", "maxpetrusenko", "bird", 1, nowSec, nowSec);
+
+    // A liked post created 10 days ago but scheduled for the next free slot: createdAt filtering would miss it.
+    const taken = findNextXLikedAutopostSlot({ now: new Date(), timeZone: zone });
+    sqlite
+      .prepare(
+        `INSERT INTO posts (id, workspace_id, content, status, scheduled_at, metadata, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run("old", "workspace", "queued earlier", "scheduled", Math.floor(taken.getTime() / 1000), JSON.stringify({ source: "x-liked-autopost" }), nowSec - 10 * 86400, nowSec - 10 * 86400);
+
+    const result = await runXLikedAutopost({ workspaceId: "workspace", limit: 1, fetchCount: 1 });
+
+    expect(result.imported).toBe(1);
+    expect(result.skipped.filter((entry) => entry.reason.includes("daily cap"))).toEqual([]);
+    const queued = new Date(result.posts[0].scheduledAt as string);
+    expect(xLikedDayKey(queued, zone)).not.toBe(xLikedDayKey(taken, zone));
+    expect(queued.getTime()).toBeGreaterThan(taken.getTime());
+
+    sqlite.close();
+  });
 });
