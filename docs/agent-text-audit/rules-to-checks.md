@@ -10,9 +10,9 @@ Every rule that was in AGENTS.md at the base commit. Each check was run against 
 | Schema: src/db/schema.ts is the source of truth | the drizzle config imports it | RESTATES |
 | Stack, domain, deploy host | package.json, DEPLOYMENT.md, workflows | RESTATES |
 | Simli face ID, Cartesia voice ID | DEPLOYMENT.md, `.env.example` | RESTATES |
-| Pointer to ~/Desktop/AGENTS.MD | points at a file outside the repo | NOT-CHECKABLE |
-| "Every task: improve correctness, taste, UX, ..." | needs human taste, no observable artifact | NOT-CHECKABLE |
+| Pointer to ~/Desktop/AGENTS.MD | a link to a file outside the repo, not a rule | NOT-A-RULE |
+| "Every task: improve correctness, taste, UX, ..." | correctness and safety are covered by PR Gate (lint, typecheck, unit tests on every PR); taste, UX and speed have no observable artifact | NOT-CHECKABLE (taste part only) |
 
 After the ablation the pointer line and the "every task" line were deleted with the rest of the prose (rule: median A=B=C=10, minimal text wins); no rule text remains beyond the 3-line root note.
 
-NOT-CHECKABLE: 2 of 8 rows (25%) over AGENTS.md as written; counting the 11 original claims in inventory.md, 2 of 11 (18%).
+NOT-CHECKABLE: 1 of 7 rules (14%); 1 row is NOT-A-RULE (the pointer). Counting the 11 original claims in inventory.md, 1 of 11 (9%).
