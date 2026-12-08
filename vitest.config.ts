@@ -10,6 +10,7 @@ export default defineConfig({
   test: {
     environment: "happy-dom",
     globals: true,
+    env: { X_POST_GATE_MODE: "off" },
     testTimeout: 10000,
     include: [
       "src/**/*.test.{ts,tsx}",

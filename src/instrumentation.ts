@@ -1,6 +1,9 @@
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
     console.log("[boot] server starting");
+    void import("@/lib/x-post-gate/ledger-notice")
+      .then((m) => m.logLedgerNoticeOnce())
+      .catch(() => {});
     try {
       const { initScheduler } = await import("@/lib/scheduler");
       const { primeDashboardCandidates } = await import("@/lib/dashboard/candidates");

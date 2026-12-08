@@ -7,6 +7,7 @@ import {
   requireApiWorkspaceManagerRead,
 } from "@/lib/api-authorization";
 import { readStringArray } from "@/lib/post-publish-metadata";
+import { guardXSchedule, platformCaptionOverrides } from "@/lib/x-post-gate/publish-guard";
 import crypto from "node:crypto";
 
 const MAX_ERROR_CHARS = 500;
@@ -200,6 +201,19 @@ export async function POST(
           { error: "One or more selected channels are outside the current workspace." },
           { status: 400 }
         );
+      }
+    }
+
+    if (normalizedIntent === "schedule" && nextScheduledAt) {
+      const slot = await guardXSchedule({
+        scheduledAt: nextScheduledAt,
+        text: normalizedContent,
+        platformIds: normalizedPlatformIds,
+        postId: id,
+        textByPlatformId: platformCaptionOverrides(platformOverrides),
+      });
+      if (!slot.ok) {
+        return NextResponse.json({ error: slot.error, code: "x_post_gate" }, { status: 422 });
       }
     }
 

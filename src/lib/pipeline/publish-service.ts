@@ -19,6 +19,7 @@ import {
   recordAuthFailureFromError,
 } from "@/lib/platform-auth-status";
 import { readConnectionIssue } from "@/lib/platform-connection-state";
+import { guardXOriginalForPublish } from "@/lib/x-post-gate/publish-guard";
 import { and, eq } from "drizzle-orm";
 
 type PlatformRow = typeof platforms.$inferSelect;
@@ -34,6 +35,10 @@ export type PublishPlatformInput = {
   firstComment?: string;
   collaborators?: string[];
   threadLongPosts?: boolean;
+  /** SMM post id; lets the X post gate ignore the post's own rows. */
+  postId?: string;
+  /** The post's scheduled_at; quiet hours judge this slot at publish time. */
+  scheduledAt?: Date | null;
 };
 
 export type PublishExecutionSummary = {
@@ -120,7 +125,32 @@ export async function publishPlatformTargets(
       continue;
     }
 
-    const outcome = await publishSingleTarget(target);
+    // Gate the account that will really publish: a direct target redirected to Bird runs as the Bird platform.
+    const xRoute = isXPlatform(target.platform) ? await resolveXRoute(target.platform) : null;
+    if (xRoute) {
+      // The executing account, plus the requested one when Bird stands in for it (its direct fallback can still publish there).
+      const gated = xRoute.execution.id === target.platform.id ? [xRoute.execution] : [xRoute.execution, target.platform];
+      let blocked: string | null = null;
+      for (const platform of gated) {
+        const gate = await guardXOriginalForPublish({
+          text: target.content,
+          media: hasMedia(target),
+          postId: target.postId,
+          platform,
+          scheduledAt: target.scheduledAt,
+        });
+        if (!gate.ok) {
+          blocked = gate.error;
+          break;
+        }
+      }
+      if (blocked) {
+        outcomes.push(createValidationFailure(target, blocked));
+        continue;
+      }
+    }
+
+    const outcome = await publishSingleTarget(target, xRoute);
     await syncConnectionStatus(target.platform, outcome);
 
     outcomes.push(outcome);
@@ -168,19 +198,31 @@ async function syncConnectionStatus(
   });
 }
 
+type XRoute = {
+  /** The platform row that actually publishes (the Bird primary for a redirected direct target). */
+  execution: PlatformRow;
+  /** Set when Bird publishes this target (directly, or as the primary for a direct target). */
+  bird: PlatformRow | null;
+};
+
+async function resolveXRoute(platform: PlatformRow): Promise<XRoute> {
+  if (shouldPublishViaBird(platform)) return { execution: platform, bird: platform };
+  if (shouldPublishViaNativeProvider(platform)) {
+    const birdPrimary = await findEnabledXFallbackPlatform(platform, "bird");
+    if (birdPrimary) return { execution: birdPrimary, bird: birdPrimary };
+  }
+  return { execution: platform, bird: null };
+}
+
 async function publishSingleTarget(
-  target: PublishPlatformInput
+  target: PublishPlatformInput,
+  xRoute: XRoute | null = null
 ): Promise<PublishResult> {
-  if (isXPlatform(target.platform) && shouldPublishViaBird(target.platform)) {
-    return publishViaBirdWithDirectFallback(target, target.platform);
+  if (xRoute?.bird) {
+    return publishViaBirdWithDirectFallback(target, xRoute.bird);
   }
 
-  if (isXPlatform(target.platform) && shouldPublishViaNativeProvider(target.platform)) {
-    const birdPrimary = await findEnabledXFallbackPlatform(target.platform, "bird");
-    if (birdPrimary) {
-      return publishViaBirdWithDirectFallback(target, birdPrimary);
-    }
-
+  if (xRoute && shouldPublishViaNativeProvider(target.platform)) {
     return publishViaNativeProvider(target);
   }
 
@@ -211,6 +253,7 @@ async function publishViaBirdWithDirectFallback(
   birdPlatform: PlatformRow
 ): Promise<PublishResult> {
   const birdResult = await publishToBird({
+    gateChecked: true,
     platform: birdPlatform,
     content: target.content,
     mediaUrl: target.mediaUrl,
@@ -233,6 +276,7 @@ async function publishViaBirdWithDirectFallback(
   if (shouldRetryTextOnly) {
     fallbackTarget = stripMedia(target);
     const textOnlyBirdResult = await publishToBird({
+      gateChecked: true,
       platform: birdPlatform,
       content: fallbackTarget.content,
       threadLongPosts: fallbackTarget.threadLongPosts,

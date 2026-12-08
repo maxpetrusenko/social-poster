@@ -1,7 +1,16 @@
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const gate = vi.hoisted(() => ({
+  original: vi.fn(),
+  reply: vi.fn(),
+}));
+vi.mock("@/lib/x-post-gate/publish-guard", () => ({
+  guardXOriginalForPublish: gate.original,
+  guardXSelfReplyForPublish: gate.reply,
+}));
 
 import { publishToBird } from "./bird-publisher";
 
@@ -44,12 +53,26 @@ const platform = {
 describe("bird first comment (X self-reply)", () => {
   let dir: string;
   beforeEach(() => {
+    gate.original.mockResolvedValue({ ok: true, warnings: [] });
+    gate.reply.mockResolvedValue({ ok: true, warnings: [] });
     dir = mkdtempSync(path.join(tmpdir(), "bird-fc-"));
     process.env.BIRD_RUNNER = makeRunner(dir);
   });
   afterEach(() => {
     delete process.env.BIRD_RUNNER;
     delete process.env.FAKE_REPLY_FAIL;
+    process.env.X_POST_GATE_MODE = "off";
+  });
+
+  it("#6 a firstComment blocked by the reply rules is not posted; the original still succeeds", async () => {
+    process.env.X_POST_GATE_MODE = "enforce";
+    gate.reply.mockResolvedValueOnce({ ok: false, error: "x-post-gate blocked: self_reply_link_only" });
+    const result = await publishToBird({ platform, content: "main", firstComment: "https://x.com" });
+    expect(result.success).toBe(true);
+    expect(result.firstComment).toEqual({ success: false, error: expect.stringContaining("self_reply_link_only") });
+    expect(gate.reply).toHaveBeenCalledWith(expect.objectContaining({ text: "https://x.com" }));
+    const calls = readFileSync(path.join(dir, "calls.log"), "utf8");
+    expect(calls).not.toContain("reply");
   });
 
   it("replies to the returned tweet url and reports the reply id and url", async () => {

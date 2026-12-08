@@ -8,6 +8,8 @@ import { platforms } from "@/db/schema";
 import { getPublicAppUrlFromEnv } from "@/lib/app-url";
 import { readStoredConnectionConfig } from "@/lib/connection-config";
 
+import { gateMode } from "@/lib/x-post-gate/gate-mode";
+
 import type { FirstCommentOutcome, PublishResult } from "./publisher";
 import {
   buildBirdEnv,
@@ -31,6 +33,8 @@ type BirdPublishTarget = {
   threadLongPosts?: boolean;
   /** Reply to the posted tweet from the same account. Failure never fails the main post. */
   firstComment?: string;
+  /** Set by callers that already ran the X post gate (publishPlatformTargets). Direct callers leave it unset. */
+  gateChecked?: boolean;
 };
 
 export function resolveBirdCredentials(
@@ -174,6 +178,25 @@ async function downloadBirdMedia(url: string) {
 export async function publishToBird(
   target: BirdPublishTarget
 ): Promise<PublishResult> {
+  if (!target.gateChecked && gateMode() !== "off") {
+    // Lazy: publish-guard pulls in the SQLite client, which pure helpers in this file must not load.
+    const { guardXOriginalForPublish } = await import("@/lib/x-post-gate/publish-guard");
+    const gate = await guardXOriginalForPublish({
+      text: target.content,
+      media: resolveBirdMediaUrls(target).length > 0,
+      platform: target.platform,
+    });
+    if (!gate.ok) {
+      return {
+        platform: target.platform.type === "x" ? "twitter" : target.platform.type,
+        provider: "bird",
+        accountId: target.platform.accountId,
+        success: false,
+        classification: "validation_error",
+        error: gate.error,
+      };
+    }
+  }
   const credentials = resolveBirdCredentials(target.platform);
 
   const result = await publishToBirdWithCredentials(target, credentials);
@@ -272,7 +295,8 @@ async function publishToBirdWithCredentials(
     const firstComment = await publishBirdFirstComment(
       target.firstComment,
       lastUrl,
-      credentials
+      credentials,
+      target.platform
     );
 
     return {
@@ -307,11 +331,18 @@ async function publishToBirdWithCredentials(
 async function publishBirdFirstComment(
   comment: string | undefined,
   replyToUrl: string,
-  credentials: BirdCredentials
+  credentials: BirdCredentials,
+  platform: BirdPublishTarget["platform"]
 ): Promise<FirstCommentOutcome | undefined> {
   const text = comment?.trim();
   if (!text) return undefined;
   try {
+    if (gateMode() !== "off") {
+      // The original already went out (gateChecked covers only it); the self-reply gets its own reply-rule check.
+      const { guardXSelfReplyForPublish } = await import("@/lib/x-post-gate/publish-guard");
+      const gate = await guardXSelfReplyForPublish({ text, platform });
+      if (!gate.ok) return { success: false, error: gate.error };
+    }
     const output = await runBird(["reply", "--plain", replyToUrl, text], credentials);
     const url = extractBirdUrl(output);
     if (!url) {

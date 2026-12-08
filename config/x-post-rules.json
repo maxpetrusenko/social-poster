@@ -1,0 +1,384 @@
+{
+  "version": 1,
+  "description": "Pre-publish gate rules for every X post from @petrusenko_max. Single source of truth. Mirror: ~/.hermes/config/x-post-rules.json on the mini (scripts/sync-x-post-rules.sh). Rule fields: id, type, kinds (candidate kinds the rule applies to), severity (block|warn), phases (publish|schedule), runtimes (ts|py, default both). Types: max_per_day (optional hours), max_per_rolling, max_per_author_per_day, regex_per_day, min_text_chars, link_relay_shape, min_gap_minutes, exact_duplicate, near_duplicate, canned_reply, regex_block, max_links, quiet_hours, max_length, builtin_lint. Add a rule by adding an object; no code change needed for the non-builtin types. Thresholds from the 2026-12-07 analytics proposal (x-rules-proposed.json). Not implemented (need metadata the gate does not see): R03 news-card share, R04 image role, R05 question quota, R12 reply number shape, R15 comment SLA, R16 medium-share form.",
+  "handle": "petrusenko_max",
+  "timezone": "America/New_York",
+  "rules": [
+    {
+      "id": "original_daily_warn",
+      "type": "max_per_day",
+      "kinds": [
+        "original",
+        "quote"
+      ],
+      "count_kinds": [
+        "original",
+        "quote"
+      ],
+      "limit": 8,
+      "severity": "warn",
+      "phases": [
+        "publish",
+        "schedule"
+      ],
+      "source": "R07"
+    },
+    {
+      "id": "original_daily_cap",
+      "type": "max_per_day",
+      "kinds": [
+        "original",
+        "quote"
+      ],
+      "count_kinds": [
+        "original",
+        "quote"
+      ],
+      "limit": 10,
+      "phases": [
+        "publish",
+        "schedule"
+      ],
+      "source": "R07"
+    },
+    {
+      "id": "original_min_gap",
+      "type": "min_gap_minutes",
+      "kinds": [
+        "original",
+        "quote"
+      ],
+      "count_kinds": [
+        "original",
+        "quote"
+      ],
+      "minutes": 20,
+      "severity": "warn",
+      "phases": [
+        "publish",
+        "schedule"
+      ],
+      "source": "R06 (R17 same-window collision is covered by this wider gap)"
+    },
+    {
+      "id": "noon_block_cap",
+      "type": "max_per_day",
+      "kinds": [
+        "original",
+        "quote"
+      ],
+      "count_kinds": [
+        "original",
+        "quote"
+      ],
+      "hours": [
+        11,
+        12,
+        13
+      ],
+      "limit": 2,
+      "severity": "warn",
+      "phases": [
+        "publish",
+        "schedule"
+      ],
+      "source": "R08"
+    },
+    {
+      "id": "reply_daily_warn",
+      "type": "max_per_day",
+      "kinds": [
+        "reply"
+      ],
+      "limit": 50,
+      "severity": "warn",
+      "phases": [
+        "publish",
+        "schedule"
+      ],
+      "source": "R09"
+    },
+    {
+      "id": "reply_daily_cap",
+      "type": "max_per_day",
+      "kinds": [
+        "reply"
+      ],
+      "limit": 60,
+      "phases": [
+        "publish",
+        "schedule"
+      ],
+      "source": "R09"
+    },
+    {
+      "id": "reply_hourly_cap",
+      "type": "max_per_rolling",
+      "kinds": [
+        "reply"
+      ],
+      "minutes": 60,
+      "limit": 6,
+      "phases": [
+        "publish"
+      ],
+      "source": "R10"
+    },
+    {
+      "id": "reply_per_author_per_day",
+      "type": "max_per_author_per_day",
+      "kinds": [
+        "reply"
+      ],
+      "limit": 1,
+      "phases": [
+        "publish"
+      ],
+      "source": "R13"
+    },
+    {
+      "id": "reply_selfpromo_template",
+      "type": "regex_per_day",
+      "kinds": [
+        "reply"
+      ],
+      "patterns": [
+        "\\b\\d+ (?:scheduled jobs|agent repos)\\b",
+        "\\bi run \\d+\\b",
+        "\\bmy one mini\\b"
+      ],
+      "limit": 1,
+      "phases": [
+        "publish"
+      ],
+      "source": "R11 (the 5% rolling share clause is not implemented)"
+    },
+    {
+      "id": "self_reply_link_only",
+      "type": "min_text_chars",
+      "kinds": [
+        "reply"
+      ],
+      "only_self_reply": true,
+      "limit": 40,
+      "phases": [
+        "publish"
+      ],
+      "source": "R01"
+    },
+    {
+      "id": "news_relay_prefix",
+      "type": "regex_block",
+      "kinds": [
+        "original"
+      ],
+      "patterns": [
+        "^\\s*(?:HN|HuggingFace|The Verge|TechCrunch|Reuters|Bloomberg|Wired|Hacker News|arXiv|Source)\\b.{0,12}:",
+        "(?:\\.{4}|\\u2026)\\s*https?://\\S+\\s*$"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "source": "R02"
+    },
+    {
+      "id": "news_relay_shape",
+      "type": "link_relay_shape",
+      "kinds": [
+        "original"
+      ],
+      "max_words": 12,
+      "phases": [
+        "publish"
+      ],
+      "source": "R02"
+    },
+    {
+      "id": "exact_duplicate",
+      "type": "exact_duplicate",
+      "kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "history_kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "window_days": 30,
+      "phases": [
+        "publish"
+      ]
+    },
+    {
+      "id": "near_duplicate",
+      "type": "near_duplicate",
+      "kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "history_kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "threshold": 0.8,
+      "min_tokens": 4,
+      "window_days": 30,
+      "phases": [
+        "publish"
+      ]
+    },
+    {
+      "id": "canned_reply",
+      "type": "canned_reply",
+      "kinds": [
+        "reply"
+      ],
+      "threshold": 0.7,
+      "min_tokens": 4,
+      "last_n": 50,
+      "phases": [
+        "publish"
+      ]
+    },
+    {
+      "id": "engagement_bait",
+      "type": "regex_block",
+      "kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "patterns": [
+        "\\blike if\\b",
+        "\\bretweet if\\b",
+        "\\brt to\\b",
+        "\\bcomment yes\\b",
+        "\\bfollow for\\b",
+        "\\bdrop an?\\b",
+        "\\btag (?:someone|a friend|your)\\b"
+      ],
+      "phases": [
+        "publish"
+      ]
+    },
+    {
+      "id": "slop_lint",
+      "type": "builtin_lint",
+      "name": "no_ai_slop",
+      "kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ]
+    },
+    {
+      "id": "voice_lint",
+      "type": "builtin_lint",
+      "name": "x_voice",
+      "kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "phases": [
+        "publish"
+      ]
+    },
+    {
+      "id": "human_post_quality",
+      "type": "builtin_lint",
+      "name": "human_post_quality",
+      "kinds": [
+        "original"
+      ],
+      "ignore_reasons": [
+        "x_limit",
+        "empty_or_too_short",
+        "generic_filler",
+        "title_repeated",
+        "title_regurgitation",
+        "x_lint:*",
+        "no_ai_slop:*"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ]
+    },
+    {
+      "id": "reply_lint",
+      "type": "builtin_lint",
+      "name": "reply_lint",
+      "kinds": [
+        "reply"
+      ],
+      "lanes": [
+        "engage",
+        "comment",
+        "comments"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "py"
+      ]
+    },
+    {
+      "id": "original_links",
+      "type": "max_links",
+      "kinds": [
+        "original"
+      ],
+      "limit": 1,
+      "severity": "warn",
+      "ignore_domains": [
+        "x.com",
+        "twitter.com",
+        "t.co"
+      ],
+      "phases": [
+        "publish"
+      ]
+    },
+    {
+      "id": "reply_length",
+      "type": "max_length",
+      "kinds": [
+        "reply",
+        "quote"
+      ],
+      "limit": 280,
+      "phases": [
+        "publish"
+      ]
+    },
+    {
+      "id": "quiet_hours",
+      "type": "quiet_hours",
+      "kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "start_hour": 23,
+      "end_hour": 7,
+      "phases": [
+        "publish",
+        "schedule"
+      ]
+    }
+  ]
+}
