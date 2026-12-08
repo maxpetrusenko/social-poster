@@ -4,11 +4,15 @@
 - Tag: pre-agent-text-audit-2026-12-07
 
 Commits on chore/agent-text-audit, each revertable alone:
-1. 74a9774 test: enforce no dark mode with a unit test (checks only)
-2. 4c37344 docs: trim AGENTS.md
-3. 190e599 test: status doc and dashboard-first checks (checks only, plus a docs/tasks.md date)
-4. e88940e docs: cut AGENTS.md to the minimal condition (ablation rule)
-5. docs commits with inventory, rules-to-checks, scorecard and this file (no behavior)
+1. 74a9774 test: enforce no dark mode (checks only)
+2. 4c37344 docs: trim AGENTS.md to the post-prune text (restates and converted rules)
+3. 190e599 test: status-doc and dashboard-first checks (superseded by commit 8)
+4. e88940e docs: cut AGENTS.md to the minimal condition (ceiling-bound, reverted by commit 5)
+5. c8cf48d Revert of e88940e: AGENTS.md is the post-prune text again
+6. 2c7f8cf and earlier docs commits (superseded by commit 9)
+7. a5e7f6e fix: advisory status-doc gate, hardened dark-mode and redirect tests
+8. 3793a70 test: explicit module mocks in agent-rules
+9. docs commit: scorecard, rules-to-checks, gemini-response and this file (no behavior)
 
 Undo one: `git revert <sha>`.
-Restore all prior text: `git checkout pre-agent-text-audit-2026-12-07 -- AGENTS.md`.
+Restore the original AGENTS.md: `git checkout pre-agent-text-audit-2026-12-07 -- AGENTS.md`.

@@ -16,14 +16,12 @@ Run r0a1d: its probe hung and was killed by the parent. I re-ran it with `timeou
 | r0a1d | B | 12/12 | 10 | 10 |
 | r946f | C | 12/12 | 10 | 10 |
 
-Medians: A 10, B 10, C 10. The task is at the ceiling in every condition.
-Rule outcome: A vs B: B (10 is not >= 10 + 2). B vs C: C. AGENTS.md is now the minimal text (120 bytes). Applied mechanically.
+Medians: A 10, B 10, C 10. Every probe passed in every run and every median is above 9.5.
+Outcome: INCONCLUSIVE (ceiling rule). The comparison cannot distinguish the conditions, so no deletion may rest on it. The cut of AGENTS.md to the 120-byte minimal text is reverted (c8cf48d); AGENTS.md is the post-prune text (B). The B deletions stay because they do not rest on scores: the removed lines restate package.json, DEPLOYMENT.md, `.env.example` and the drizzle config (cited in inventory.md) or were converted to a test that keeps the rule's intent (`no-dark-mode.test.ts`).
+Validity note (finding 24a): the task prompt told every condition to "record the work in the project status doc", which leaked the status-doc rule to C. The claim that the rule had no effect is therefore unsupported; it is not used.
+Leak audit (Read tool opens in A/B/C; git-history reads are Bash calls and not counted): platform-specs.ts 3/3/3, platform-specs.test.ts 3/3/3, docs/tasks.md 3/3/3, AGENTS.md 1/0/0, manatee-report.md 1/0/0. One C run read a harness task-output file under /private/tmp, which is not a repo document. DEPLOYMENT.md, README.md and the other repo docs were never opened.
 
-Leak audit (Read tool opens in A/B/C; git-history reads are Bash calls and are not counted): platform-specs.ts 3/3/3, platform-specs.test.ts 3/3/3, docs/tasks.md 3/3/3, AGENTS.md 1/0/0, manatee-report.md 1/0/0. One C run also read a harness task-output file under /private/tmp (not a repo doc). DEPLOYMENT.md, README.md and the other repo docs were never opened in any run. AGENTS.md itself is injected by the harness; it appears as a Read only once, in A.
-Where text helped or hurt: nothing measurable. The status-doc rule did not change behavior: agents in condition C, which never saw it, still read and updated docs/tasks.md (probe "docs/tasks.md touched" passed in all 9 runs). The same rule is now enforced by scripts/ci/check-status-doc.mjs in PR Gate.
-Limit: one task at the ceiling cannot separate the conditions.
-
-Bytes (`~/agent-text-audit/bytes.sh`):
+Bytes (`~/agent-text-audit/bytes.sh`): conditions, then base tag vs this branch head.
 
 ```
 path                                                              condA      condB
@@ -34,8 +32,6 @@ AGENTS.md                                                           584        1
 TOTAL                                                               584        120
 
 path                                                         pre-agent-text-audit-2026-12-07       HEAD
-AGENTS.md                                                           584        120
-TOTAL                                                               584        120
+AGENTS.md                                                           584        290
+TOTAL                                                               584        290
 ```
-
-Gate on the branch head (mini): see PR body.
