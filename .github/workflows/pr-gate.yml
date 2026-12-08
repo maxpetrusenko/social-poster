@@ -40,6 +40,8 @@ jobs:
 
       - name: Status doc updated
         if: github.event_name == 'pull_request'
+        env:
+          STATUS_DOC_STRICT: ${{ contains(github.event.pull_request.labels.*.name, 'status-doc') && '1' || '0' }}
         run: node scripts/ci/check-status-doc.mjs origin/${{ github.base_ref }}
 
       - name: Unit tests

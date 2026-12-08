@@ -1,14 +1,41 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // Rules that used to be prose in AGENTS.md.
 const ROOT = path.resolve(__dirname, "../../..");
 
+const state = vi.hoisted(() => ({ session: null as unknown, host: "app.example.test" }));
+class Redirected extends Error {
+  constructor(public to: string) {
+    super(`redirect:${to}`);
+  }
+}
+vi.mock("next/navigation", () => ({
+  redirect: (to: string) => {
+    throw new Redirected(to);
+  },
+}));
+vi.mock("next/headers", () => ({ headers: async () => new Headers({ host: state.host }) }));
+vi.mock("@/lib/auth", () => ({ getSession: async () => state.session }));
+for (const mod of ["nav", "hero", "who-is-this-for", "how-it-works", "features", "cta-section", "honest-reviews", "smm-home"]) {
+  vi.mock(`@/components/landing/${mod}`, () => ({
+    LandingNav: () => null, HeroSection: () => null, WhoIsThisFor: () => null, HowItWorks: () => null,
+    FeaturesGrid: () => null, CtaSection: () => null, HonestReviews: () => null, SmmAgentHome: () => null,
+  }));
+}
+
 describe("agent rules", () => {
-  it("dashboard first: a signed-in visitor to / lands on /dashboard", () => {
-    const page = readFileSync(path.join(ROOT, "src/app/page.tsx"), "utf8");
-    expect(page).toMatch(/redirect\(\s*session\s*\?\s*"\/dashboard"/);
+  beforeEach(() => {
+    state.host = "app.example.test";
+  });
+
+  it("dashboard first: a signed-in visitor to / is sent to /dashboard, an anonymous one to /login", async () => {
+    const { default: HomePage } = await import("@/app/page");
+    state.session = { user: { id: "u1" } };
+    await expect(HomePage()).rejects.toMatchObject({ to: "/dashboard" });
+    state.session = null;
+    await expect(HomePage()).rejects.toMatchObject({ to: "/login" });
   });
 
   it("status doc exists and carries a valid Last updated date", () => {
@@ -17,5 +44,6 @@ describe("agent rules", () => {
     const match = readFileSync(file, "utf8").match(/^Last updated: (\d{4}-\d{2}-\d{2})/m);
     expect(match).not.toBeNull();
     expect(Number.isNaN(Date.parse(match![1]))).toBe(false);
+    expect(Date.parse(match![1])).toBeLessThanOrEqual(Date.now() + 864e5);
   });
 });
