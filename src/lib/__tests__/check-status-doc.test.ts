@@ -55,6 +55,45 @@ describe("check-status-doc", () => {
     });
     expect(run(root, true).status).toBe(0);
   });
+  it("a trailing-space edit of the Last updated line does not satisfy strict mode", () => {
+    const root = repo((r) => {
+      touchSrc(r);
+      writeFileSync(path.join(r, "docs/tasks.md"), "Last updated: 2026-01-01 \n\nnotes\n");
+    });
+    expect(run(root, true).status).toBe(1);
+  });
+  it("a backward date fails strict mode", () => {
+    const root = repo((r) => {
+      touchSrc(r);
+      writeFileSync(path.join(r, "docs/tasks.md"), "Last updated: 2025-12-31\n\nnotes\n");
+    });
+    expect(run(root, true).status).toBe(1);
+  });
+  it("the same date passes only when it is today", () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const make = (date: string) => repo((r) => {
+      touchSrc(r);
+      writeFileSync(path.join(r, "docs/tasks.md"), `Last updated: ${date}\n\nnotes\n`);
+    });
+    // base file carries 2026-01-01, so the same-date case is exercised by a base dated today
+    const root = mkdtempSync(path.join(os.tmpdir(), "status-doc-today-"));
+    dirs.push(root);
+    const git = (...a: string[]) => execFileSync("git", ["-c", "user.email=a@b", "-c", "user.name=t", ...a], { cwd: root });
+    git("init", "-q", "-b", "main");
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "docs"));
+    writeFileSync(path.join(root, "src/a.ts"), "export const a = 1;\n");
+    writeFileSync(path.join(root, "docs/tasks.md"), `Last updated: ${today}\n\nnotes\n`);
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    git("checkout", "-q", "-b", "pr");
+    writeFileSync(path.join(root, "src/a.ts"), "export const a = 2;\n");
+    writeFileSync(path.join(root, "docs/tasks.md"), `Last updated: ${today} (more)\n\nnotes\n`);
+    git("add", "-A");
+    git("commit", "-q", "-m", "change");
+    expect(run(root, true).status).toBe(0);
+    expect(run(make("2026-01-01"), true).status).toBe(1);
+  });
   it("test-only changes pass in strict mode", () => {
     const root = repo((r) => writeFileSync(path.join(r, "src/a.test.ts"), "export {};\n"));
     expect(run(root, true).status).toBe(0);

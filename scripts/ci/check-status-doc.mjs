@@ -16,10 +16,14 @@ const changed = git("diff", "--name-only", `${base}...HEAD`).split("\n").filter(
 const isTest = (f) => /(^|\/)__tests__\//.test(f) || /\.test\.[tj]sx?$/.test(f);
 const srcChanged = changed.filter((f) => f.startsWith("src/") && !isTest(f));
 
+// The `Last updated:` date must move forward (or equal today, when another PR already advanced it today).
+const today = new Date().toISOString().slice(0, 10);
 let advanced = false;
 if (changed.includes("docs/tasks.md")) {
   const diff = git("diff", "-U0", `${base}...HEAD`, "--", "docs/tasks.md");
-  advanced = /^\+Last updated:/m.test(diff);
+  const oldDate = diff.match(/^-Last updated: (\d{4}-\d{2}-\d{2})/m)?.[1];
+  const newDate = diff.match(/^\+Last updated: (\d{4}-\d{2}-\d{2})/m)?.[1];
+  advanced = !!newDate && (!oldDate || newDate > oldDate || (newDate === oldDate && oldDate === today));
 }
 
 if (srcChanged.length && !advanced) {
