@@ -27,6 +27,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -35,6 +37,12 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Status doc updated
+        if: github.event_name == 'pull_request'
+        env:
+          STATUS_DOC_STRICT: ${{ contains(github.event.pull_request.labels.*.name, 'status-doc') && '1' || '0' }}
+        run: node scripts/ci/check-status-doc.mjs origin/${{ github.base_ref }}
 
       - name: Unit tests
         run: npm run test:unit
