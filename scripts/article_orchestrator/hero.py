@@ -18,6 +18,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -147,8 +148,15 @@ def parse_brief(text):
     return out
 
 
-def final_caption(brief_caption, provider):
-    """Model caption plus the code-owned AI disclosure naming the provider that really made the file."""
+TYPESET_PROVIDERS = ("claude_post_media", "dry_run")  # render text on a card; they draw no scene
+
+
+def final_caption(brief_caption, provider, headline=""):
+    """Model caption plus the code-owned AI disclosure naming the provider that really made the file.
+    A typeset card is captioned as a title card (the model's scene caption would describe a picture that is
+    not there)."""
+    if provider in TYPESET_PROVIDERS and headline:
+        brief_caption = "Title card for this article: " + headline
     suffix = " %s (%s)." % (AI_DISCLOSURE, PROVIDER_LABELS.get(provider, provider))
     base = re.sub(r"\s+", " ", brief_caption).strip().rstrip(".")
     room = CAPTION_MAX - len(suffix) - 1
@@ -304,6 +312,7 @@ def run_chain(cfg, brief, out_dir, deadline_s, adapters=None, on_attempt=None):
     attempts = []
     pairs = adapters if adapters is not None else build_adapters(cfg)
     for entry, adapter in pairs:
+        t0 = time.monotonic()
         if not entry.get("enabled", True):
             res = unavailable(entry["name"], "disabled", "%s; re-enable after %s" % (
                 entry.get("disabled_reason"), entry.get("reenable_after")))
@@ -314,7 +323,8 @@ def run_chain(cfg, brief, out_dir, deadline_s, adapters=None, on_attempt=None):
                 res = error(entry["name"], "adapter raised %s" % ex)
             if res.status == OK and res.provider != entry["name"]:
                 res = error(entry["name"], "adapter reported provider %s under config entry %s" % (res.provider, entry["name"]))
-        rec = {"provider": entry["name"], "status": res.status, "reason": res.reason, "detail": res.detail}
+        rec = {"provider": entry["name"], "status": res.status, "reason": res.reason, "detail": res.detail,
+               "seconds": round(time.monotonic() - t0, 3)}
         attempts.append(rec)
         if on_attempt:
             on_attempt(rec)
@@ -337,13 +347,14 @@ def write_hero(pkg, res, brief, rights_basis=None, now=None):
         "provider": res.provider,
         "model": res.model,
         "route": res.route,
-        "prompt": brief["image_prompt"],
+        "prompt": brief["image_prompt"] if res.provider not in TYPESET_PROVIDERS else
+        "typeset card, no image model: %s | %s" % (brief["headline"], brief.get("sub") or ""),
         "headline": brief["headline"],
         "created_at": (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sha256": sha256_file(dest),
         "width": w,
         "height": h,
-        "caption": final_caption(brief["caption"], res.provider),
+        "caption": final_caption(brief["caption"], res.provider, brief["headline"]),
         "ai_generated": True,
         "rights_basis": rights_basis or "ai_generated_by_author_subscription_account",
         "c2pa": res.c2pa,
@@ -365,7 +376,9 @@ def strip_hero(markdown):
             i += 1
             while i < len(lines) and not lines[i].strip():
                 i += 1
-            if i < len(lines) and lines[i].strip().startswith("*") and lines[i].strip().endswith("*"):
+            # only our own caption goes: an italic author note under a hero image is not ours to delete
+            if i < len(lines) and lines[i].strip().startswith("*") and lines[i].strip().endswith("*") \
+                    and AI_DISCLOSURE in lines[i]:
                 i += 1
             while i < len(lines) and not lines[i].strip() and cleaned and not cleaned[-1].strip():
                 i += 1
@@ -382,7 +395,7 @@ def insert_hero(markdown, side, alt=None):
     lines = strip_hero(markdown).split("\n")
     at = 0
     for idx, ln in enumerate(lines):
-        if ln.startswith("# "):
+        if re.match(r"^#{1,2}\s", ln):  # V6 articles open with "## Title" then "### Subtitle"
             at = idx + 1
             j = at
             while j < len(lines) and not lines[j].strip():

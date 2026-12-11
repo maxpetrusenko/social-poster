@@ -226,7 +226,7 @@ def hero_image(ctx):
         log_state["n"] += 1
         st = "ok" if rec["status"] == "ok" else "failed"
         ctx.rows.append(st)
-        ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(), seconds=0.0,
+        ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(), seconds=rec.get("seconds", 0.0),
                            status=st, provider=rec["provider"],
                            reason=None if st == "ok" else ("%s:%s %s" % (rec["status"], rec["reason"], rec["detail"]))[:300],
                            input_hash=getattr(ctx, "input_hash", None))

@@ -938,13 +938,13 @@ class RedactBeforeTruncate(TmpCase):
 class EnvAllowlist(TmpCase):
     def test_provider_env_is_an_allowlist(self):
         extra = {"FOO_TOKEN": "t0k3nvalue123", "AWS_SECRET_ACCESS_KEY": "awssecret12345", "CLAUDE_CODE_OAUTH_TOKEN": "oauth123456",
-                 "HERMES_HOME": "/h", "PATH": "/usr/bin", "HOME": "/home/x", "LANG": "C", "TMPDIR": "/tmp"}
+                 "HERMES_HOME": "/h", "PATH": "/usr/bin", "HOME": "/home/x", "LANG": "C", "TMPDIR": "/tmp", "USER": "x"}
         with mock.patch.dict(os.environ, extra):
             roles = model_call.load_roles()
             gem = model_call.provider_env(dict(roles["providers"]["hermes_gemini"], name="hermes_gemini"))
             self.assertEqual(set(gem), {"PATH", "HOME", "LANG", "TMPDIR", "HERMES_HOME"})
             cl = model_call.provider_env(dict(roles["providers"]["claude_opus"], name="claude_opus"))
-            self.assertEqual(set(cl), {"PATH", "HOME", "LANG", "TMPDIR", "CLAUDE_CODE_OAUTH_TOKEN"})
+            self.assertEqual(set(cl), {"PATH", "HOME", "LANG", "TMPDIR", "CLAUDE_CODE_OAUTH_TOKEN", "USER"})
             for env in (gem, cl):
                 self.assertNotIn("FOO_TOKEN", env)
                 self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)

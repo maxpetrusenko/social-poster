@@ -11,7 +11,8 @@
       "billing_evidence": "claude -p uses the Claude subscription login; no API key in env (guard enforces); timed 3 s mini, 7 s pro in route-probe 2026-12-11",
       "proof": "route-probe 2026-12-11",
       "allow_env": [
-        "CLAUDE_CODE_OAUTH_TOKEN"
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "USER"
       ]
     },
     "claude_sonnet": {
@@ -23,7 +24,8 @@
       "billing_evidence": "same login as claude_opus",
       "proof": "route-probe 2026-12-11, 2 s on mini",
       "allow_env": [
-        "CLAUDE_CODE_OAUTH_TOKEN"
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "USER"
       ]
     },
     "hermes_gpt": {

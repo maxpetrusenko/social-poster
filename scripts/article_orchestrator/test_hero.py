@@ -119,6 +119,8 @@ class Chain(unittest.TestCase):
         side = hero.write_hero(pkg, res, BRIEF)
         self.assertEqual(side["provider"], "claude_post_media")
         self.assertIn("Claude", side["caption"])
+        self.assertTrue(side["caption"].startswith("Title card for this article: Who holds the pen."))
+        self.assertIn("typeset card", side["prompt"])
         self.assertNotIn("Gemini", side["caption"])
         with open(os.path.join(pkg, "assets", "hero.json")) as fh:
             self.assertEqual(json.load(fh), side)
@@ -223,6 +225,10 @@ class BriefCaptionArticle(unittest.TestCase):
         b = hero.parse_brief(json.dumps({**BRIEF, "caption": "A pen — and a ledger"}))
         self.assertNotIn("—", b["caption"])
 
+    def test_generative_provider_keeps_the_model_scene_caption(self):
+        cap = hero.final_caption("A closed ledger and a pen", "gemini_antigravity", "Headline")
+        self.assertEqual(cap, "A closed ledger and a pen. Image made with AI (Gemini).")
+
     def test_caption_always_carries_the_ai_disclosure_and_fits(self):
         for text in ("short", "x " * 400):
             cap = hero.final_caption(text, "claude_post_media")
@@ -237,6 +243,11 @@ class BriefCaptionArticle(unittest.TestCase):
         self.assertEqual(once, "# Title\n\n### Sub\n\n![Alt](assets/hero.png)\n\n*Cap. Image made with AI (X).*\n\nBody one.\n\nBody two.\n")
         self.assertEqual(hero.insert_hero(once, side), once)
         self.assertEqual(hero.strip_hero(once).split(), md.split())
+        v6 = hero.insert_hero("## Title\n\n### Sub line\n\n> Lead.\n\nBody.\n", side)
+        self.assertTrue(v6.startswith("## Title\n\n### Sub line\n\n![Alt](assets/hero.png)\n\n*Cap."))
+        # an author note under an older hero image survives: only a caption with the AI disclosure is removed
+        author = "# T\n\n![x](assets/hero.jpg)\n\n*I build agents for a living.*\n\nBody.\n"
+        self.assertIn("*I build agents for a living.*", hero.strip_hero(author))
         side2 = dict(side, caption="New caption. Image made with AI (X).")
         self.assertEqual(hero.insert_hero(once, side2).count("assets/hero.png"), 1)
 
