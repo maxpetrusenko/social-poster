@@ -1,0 +1,26 @@
+You are repairing one revision of a Medium article. The revision dropped or hid source links that the original had, or added links the original did not have. Put every missing link back as a visible markdown link and take every listed added link out.
+
+Rules:
+- Restore each missing link exactly as written in the original: same URL, same anchor text, attached to the claim it supported. Where the revised text no longer states that claim, add the link to the nearest sentence that makes the same point.
+- Change nothing else. Every other line of the revised article stays byte-for-byte as it is.
+- A restored link must be a normal markdown link [anchor](URL) in the prose: not in an HTML comment, a code block or a code span, and not a bare URL.
+- For each ADDED LINK below, remove the link target and keep its anchor text as plain words. Do not replace it with another link.
+- No em dashes, no new facts, no new numbers, no new links. Keep the title, the H3 subtitle directly under it, the headings, every other link and the image line.
+
+MISSING LINKS (URL, anchor text in the original, [what is wrong]):
+{{missing}}
+
+ADDED LINKS (not in the original, not a listed source; take out):
+{{added}}
+
+ORIGINAL ARTICLE (before the revision):
+<<<ORIGINAL
+{{original}}
+ORIGINAL>>>
+
+REVISED ARTICLE (to repair):
+<<<REVISED
+{{revised}}
+REVISED>>>
+
+Output the complete repaired article markdown only, with no commentary and no code fence.

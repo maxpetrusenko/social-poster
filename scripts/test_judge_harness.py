@@ -412,6 +412,62 @@ class LinkTests(unittest.TestCase):
         by_anchor = jh.check_links_kept(md0, md1, [{"quote": "second source"}])
         self.assertEqual(by_anchor["count"], 1)
 
+    BASE = "A [r](https://Example.com/Reg?id=ABC) and [o](https://example.org/op#s1) and [w](https://en.wikipedia.org/wiki/X_(y)).\n"
+
+    def retained(self, md1, allowed=()):
+        return jh.check_links_retained(self.BASE, md1, allowed)
+
+    def test_links_retained_same_text_and_host_case_pass(self):
+        self.assertEqual(self.retained(self.BASE)["missing"], [])
+        self.assertEqual(self.retained(self.BASE.replace("Example.com", "example.COM"))["missing"], [])  # host is case-insensitive
+        self.assertEqual(self.retained(self.BASE.replace("/op#s1", "/op/#s1"))["missing"], [])  # a trailing slash is not a difference
+
+    def test_links_retained_hidden_in_a_comment_fence_or_code_span_is_missing(self):
+        gone = "[r](https://Example.com/Reg?id=ABC)"
+        for hide in ("<!-- https://Example.com/Reg?id=ABC -->", "\n```\n" + gone + "\n```\n", "`https://Example.com/Reg?id=ABC`",
+                     "\n~~~\nhttps://Example.com/Reg?id=ABC\n~~~\n"):
+            res = self.retained(self.BASE.replace(gone, "") + hide + "\n")
+            self.assertEqual([m["reason"] for m in res["missing"]], ["hidden"], hide)
+
+    def test_links_retained_bare_url_after_a_markdown_link_is_not_clickable(self):
+        res = self.retained(self.BASE.replace("[r](https://Example.com/Reg?id=ABC)", "https://Example.com/Reg?id=ABC"))
+        self.assertEqual([(m["url"], m["reason"]) for m in res["missing"]], [("https://Example.com/Reg?id=ABC", "not_clickable")])
+        bare0 = "see https://one.example/a here\n"
+        self.assertEqual(jh.check_links_retained(bare0, bare0)["missing"], [])  # a bare URL that stays bare is fine
+        self.assertEqual(jh.check_links_retained(bare0, "see [a](https://one.example/a) here\n")["missing"], [])  # upgraded
+
+    def test_links_retained_path_query_and_fragment_are_case_and_value_sensitive(self):
+        for new in (self.BASE.replace("id=ABC", "id=abc"), self.BASE.replace("/Reg", "/reg"), self.BASE.replace("#s1", "#other")):
+            res = self.retained(new)
+            self.assertEqual(len(res["missing"]), 1, new)
+            self.assertEqual(len(res["added"]), 1, new)  # the changed URL is a new link too
+
+    def test_links_retained_added_links_are_listed_unless_the_package_lists_them(self):
+        new = self.BASE + "See [more](https://new.example/x) and https://bare.example/y.\n"
+        res = self.retained(new)
+        self.assertEqual([(a["url"], a["kind"]) for a in res["added"]], [("https://new.example/x", "markdown"), ("https://bare.example/y", "bare")])
+        self.assertEqual(self.retained(new, ["https://NEW.example/x", "https://bare.example/y"])["added"], [])
+        self.assertEqual(self.retained(self.BASE + "<!-- https://c.example/z -->\n")["added"], [])  # hidden text is not a link a reader sees
+
+    def test_links_retained_tracks_the_target_of_a_linked_image_not_the_image(self):
+        md0 = "Intro [![chart](https://img.example/c.png)](https://target.example/t) end.\n"
+        self.assertEqual([x["url"] for x in jh.visible_links(md0)], ["https://target.example/t"])
+        self.assertEqual(jh.check_links_retained(md0, md0)["missing"], [])
+        dropped = jh.check_links_retained(md0, "Intro [![chart](https://img.example/c.png)] end.\n")
+        self.assertEqual([m["url"] for m in dropped["missing"]], ["https://target.example/t"])
+        unlinked = jh.check_links_retained(md0, "Intro ![chart](https://img.example/c.png) end.\n")  # image kept, link gone
+        self.assertEqual([(m["url"], m["reason"]) for m in unlinked["missing"]], [("https://target.example/t", "removed")])
+        self.assertEqual(unlinked["added"], [])  # the image URL is not reported as an added link either
+        hidden = jh.check_links_retained(md0, "Intro ![chart](https://img.example/c.png) <!-- https://target.example/t -->\n")
+        self.assertEqual([m["reason"] for m in hidden["missing"]], ["hidden"])
+
+    def test_links_retained_images_and_old_check_are_not_confused(self):
+        md = "![hero](https://img.example/h.png)\nA [r](https://one.example/a).\n"
+        self.assertEqual([x["url"] for x in jh.visible_links(md)], ["https://one.example/a"])
+        old = "A [first](https://one.example/a?Q=1) end.\n"
+        self.assertEqual(jh.check_links_kept(old, old.replace("Q=1", "q=1"), [])["count"], 0)  # old behaviour kept for old run data
+        self.assertEqual(len(jh.check_links_retained(old, old.replace("Q=1", "q=1"))["missing"]), 1)
+
     def test_run_gates_flags_failures(self):
         md = "# T\n\n### S\n\nFares rose 12 percent. It was — odd.\n"
         rep = jh.run_gates(md, None, None, lambda u: 200, None, check_net=False)

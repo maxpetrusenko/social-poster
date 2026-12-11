@@ -423,12 +423,17 @@ def build_report(summary: Dict[str, Any], pilot3: Optional[Dict[str, Any]], out_
     L.append(f"- judges agree on the winner in {ja['agree']} of {ja['both_decisive']} pairs where both are decisive ({ja['share_of_decisive']}); same outcome (including ties) in {ja['agree_all']} of {ja['all_pairs']} ({ja['share_of_all']})")
     if pilot3:
         L.append("\n## Pilot 3 fixed-minus-new gain order, beside the tournament (same_family left out)")
+        # a revise-only from-run summary (defects_harness revise) has no `judges` key and no judged gains: nothing to compare
+        p3_judges = pilot3.get("judges") or {}
+        p3_arms = pilot3.get("arms") or []
         for dn in summary["per"]:
-            for j in pilot3["judges"]:
-                pairs = [(a["judges"][j]["compare"]["gain"], a["feedback"]) for a in pilot3["arms"] if a["draft"] == dn and "judges" in a
+            for j in p3_judges:
+                pairs = [(a["judges"][j]["compare"]["gain"], a["feedback"]) for a in p3_arms if a["draft"] == dn and "judges" in a
                          and j in a["judges"] and "compare" in a["judges"][j] and not a["judges"][j]["same_family"]]
                 L.append(f"- {dn} / {j}: " + " > ".join(f"{n}({g})" for g, n in sorted(pairs, key=lambda p: (-p[0], p[1]))))
-        pf = [f"{a['draft']} {a['feedback']}: {','.join(a['hard_fail'])}" for a in pilot3["arms"] if a.get("hard_fail")]
+        if not p3_judges:
+            L.append("- the from-run summary carries no judged gains (revise-only run); only the removed-link failures below come from it")
+        pf = [f"{a['draft']} {a['feedback']}: {','.join(a['hard_fail'])}" for a in p3_arms if a.get("hard_fail")]
         L.append("- removed-link hard failures carried from pilot 3: " + ("; ".join(pf) or "none"))
     rows = [json.loads(l) for l in (out_dir / "results.jsonl").read_text().splitlines() if l.strip()]
     calls = [r for r in rows if r.get("kind") == "model_call"]

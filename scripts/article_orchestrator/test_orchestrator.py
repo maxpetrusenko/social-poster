@@ -78,18 +78,22 @@ class GraphValidation(unittest.TestCase):
         g = default_graph()
         runner.validate_graph(g, model_call.load_roles())
         self.assertEqual(list(g["stages"]), ["pick", "intake", "research", "hero_brief", "strategy_brief", "write_v1",
-                                             "pre_review_gate", "gate_fix", "judge", "hero_image", "hero_gate",
-                                             "revise", "verify_score", "package_gate", "preview"])
+                                             "pre_review_gate", "gate_fix", "hero_image", "hero_gate", "rubric_before",
+                                             "feedback", "revise", "links_retained", "link_fix", "judge", "pairwise_ab",
+                                             "pairwise_ba", "judge_round", "verify_score", "package_gate", "preview"])
         st = g["stages"]
         for sid in ("intake", "research"):
             self.assertEqual(st[sid]["needs"], ["pick"])
         self.assertEqual(st["hero_brief"]["needs"], ["write_v1"])  # the brief and caption come from the article
         self.assertEqual(st["hero_gate"]["needs"], ["hero_image"])
-        self.assertIn("hero_gate", st["judge"]["needs"])  # no model review before the hero gate
+        for sid in ("rubric_before", "feedback"):  # no model review before both gates; the two do not depend on each other
+            self.assertEqual(st[sid]["needs"], ["pre_review_gate", "hero_gate"])
+        self.assertEqual(st["revise"]["needs"], ["feedback", "rubric_before"])
+        self.assertEqual(st["revise"]["regate"], ["links_retained", "pre_review_gate", "hero_gate"])
+        for sid in ("judge", "pairwise_ab", "pairwise_ba"):
+            self.assertEqual(st[sid]["needs"], ["revise"])
         self.assertIn("hero_gate", st["package_gate"]["needs"])
         self.assertEqual(st["hero_image"]["regate"], "pre_review_gate")  # the article gains the image and caption
-        self.assertIn("hero_gate", st["revise"]["regate"])
-        self.assertIn("pre_review_gate", st["judge"]["needs"])
         self.assertIn("pre_review_gate", st["hero_image"]["needs"])
 
     def test_cycle_unknown_dependency_missing_timeout_are_hard_errors(self):
@@ -251,7 +255,7 @@ class GateRule(TmpCase):
     def test_only_judge_without_a_gate_row_is_refused_and_stale_hash_is_refused(self):
         with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
             fh.write("text\n")
-        r = self.dry(only="judge")
+        r = self.dry(only="feedback")
         self.assertEqual(r.run()["status"], "failed")
         self.assertIn("review_blocked_by_gate", log_rows(self.pkg)[-1]["reason"])
         # a passing gate for the old text does not cover edited text
@@ -263,15 +267,15 @@ class GateRule(TmpCase):
         hero.write_hero(self.pkg, hero.ok("dry_run", raw, "none", "dry"), {"image_prompt": "p", "headline": "H", "caption": "c"})
         os.remove(raw)
         # the hero gate row is a second precondition: a passing pre_review_gate alone is not enough
-        r2b = self.dry(only="judge")
+        r2b = self.dry(only="feedback")
         self.assertEqual(r2b.run()["status"], "failed")
         self.assertIn("hero_gate", log_rows(self.pkg)[-1]["reason"])
         self.assertEqual(self.dry(only="hero_gate").run()["status"], "ok")
-        r3 = self.dry(only="judge")
+        r3 = self.dry(only="feedback")
         self.assertEqual(r3.run()["status"], "ok")
         with open(os.path.join(self.pkg, "article-v1.md"), "a") as fh:
             fh.write("edited after the gate\n")
-        r4 = self.dry(only="judge")
+        r4 = self.dry(only="feedback")
         self.assertEqual(r4.run()["status"], "failed")
 
     def test_cap_survives_a_new_runner_instance(self):
@@ -332,14 +336,17 @@ class Independence(TmpCase):
         self.assertEqual(rows[0]["status"], "failed")
 
     def test_degraded_flag_records_independence_and_reason(self):
-        r = self.dry(roles=self.same_family_roles(), allow_degraded=True)
+        roles = self.same_family_roles()
+        roles["roles"]["judge"] = ["claude_opus", "hermes_deepseek"]  # the round judge never uses the writer's family
+        roles["roles"]["verifier"] = ["claude_opus"]
+        r = self.dry(roles=roles, allow_degraded=True)
         summary = r.run()
-        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["status"], "ok", summary)
         rows = log_rows(self.pkg)
         self.assertEqual(rows[0]["stage"], "_independence")
         self.assertIn("degraded", rows[0]["reason"])
         self.assertTrue(all(x["independence"] == "degraded" for x in rows))
-        self.assertTrue(all("writer family claude equals judge family" in x["independence_reason"] for x in rows))
+        self.assertTrue(all("writer family claude equals verifier family" in x["independence_reason"] for x in rows))
 
     def test_default_roles_have_full_independence_and_unproven_routes_are_disabled(self):
         roles = model_call.load_roles()
@@ -402,6 +409,24 @@ class ModelCalls(TmpCase):
             roles["providers"]["c"]["env"] = {"STUB_ERR": "1"}
             with self.assertRaises(model_call.AllProvidersFailed):
                 self.call(roles)
+
+    def test_claude_call_loads_no_user_settings_hooks_or_memory(self):
+        stub = os.path.join(self.root, "claude-argv")
+        argv_file = os.path.join(self.root, "argv.txt")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\ncat >/dev/null\nfor a in \"$@\"; do printf '%s\\n' \"[$a]\" >> \"" + argv_file + "\"; done\n"
+                     "echo '{\"result\":\"the answer\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n")
+        os.chmod(stub, 0o755)
+        roles = {"providers": {"c": {"kind": "claude_cli", "model": "sonnet", "family": "claude", "enabled": True,
+                                     "billing": "subscription", "billing_evidence": "t"}},
+                 "roles": {"writer": ["c"]}}
+        with mock.patch.dict(os.environ, {"ORCH_CLAUDE_BIN": stub}):
+            self.call(roles)
+        with open(argv_file) as fh:
+            argv = fh.read().split("\n")
+        i = argv.index("[--setting-sources]")
+        self.assertEqual(argv[i + 1], "[]")  # an empty source list: no hooks, CLAUDE.md or memory reach the call
+        self.assertIn("[--tools]", argv)
 
     def test_exec_usage_file_is_read(self):
         script = "cat >/dev/null; echo '{\"input_tokens\": 4, \"output_tokens\": 2}' > {usage_file}; echo ok"
@@ -467,7 +492,8 @@ class LogAndDryRun(TmpCase):
                 self.assertEqual(set(x["usage"]), {"input", "output", "cache_read", "cache_creation"})
         ran = {x["stage"] for x in rows}
         self.assertEqual(ran, {"pick", "intake", "research", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
-                               "judge", "hero_image", "hero_gate", "revise", "verify_score", "package_gate"})
+                               "rubric_before", "feedback", "revise", "links_retained", "judge", "pairwise_ab", "pairwise_ba",
+                               "judge_round", "hero_image", "hero_gate", "verify_score", "package_gate"})
         model_rows = [x for x in rows if x["stage"] in ("write_v1", "judge", "verify_score")]
         self.assertTrue(all(x["provider"].startswith("fake/") and x["family"] for x in model_rows))
         fam = {x["stage"]: x["family"] for x in model_rows}
@@ -651,8 +677,9 @@ class TimeoutHardening(TmpCase):
         g = {"stages": {"slow": stage(timeout=0.5)}}
         t0 = time.monotonic()
         r = runner.Runner(self.pkg, graph=g, body_overrides={"slow": lambda ctx: time.sleep(30)})
-        self.assertEqual(r.run()["status"], "failed")
-        self.assertLess(time.monotonic() - t0, 0.5 + runner.STAGE_GRACE_S + 1.5)
+        with mock.patch.object(runner, "STAGE_GRACE_S", 0.3):  # the abandon grace is a constant; 2 s of it only slows the test
+            self.assertEqual(r.run()["status"], "failed")
+        self.assertLess(time.monotonic() - t0, 0.5 + 0.3 + 1.5)
         self.assertEqual([x["status"] for x in log_rows(self.pkg)], ["timeout"])
 
     def test_python_body_that_returns_late_but_within_grace_is_still_a_timeout(self):
@@ -1060,6 +1087,22 @@ class StageReportUsesStageLog(TmpCase):
         md = mod.render_markdown(rep)
         self.assertIn("stage_log", md)
         self.assertIsNotNone(rep["totals"]["wall_s"])
+
+    def test_feedback_rounds_show_up_in_the_report(self):
+        self.dry().run()
+        mod = load_stage_report()
+        rep = mod.build_report(self.pkg, None, None)
+        self.assertEqual(len(rep["rounds"]), 1)
+        r = rep["rounds"][0]
+        self.assertEqual((r["round"], r["pairwise_verdict"], r["independent"]), (1, "v1_wins", True))
+        self.assertIsNotNone(r["rubric_before"])
+        self.assertIsNotNone(r["rubric_after"])
+        self.assertIsNotNone(r["minutes"])
+        md = mod.render_markdown(rep)
+        self.assertIn("## Feedback rounds", md)
+        by = {x["id"]: x for x in rep["stages"]}
+        for sid in ("rubric_before", "feedback", "revise", "links_retained", "judge", "pairwise_ab", "pairwise_ba", "judge_round"):
+            self.assertIn(sid, by)
 
     def test_tokens_are_summed_from_log_rows(self):
         os.makedirs(os.path.join(self.pkg, "evals"))

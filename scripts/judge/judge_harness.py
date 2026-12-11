@@ -498,6 +498,110 @@ def check_links_kept(md0: str, md1: str, defects: Sequence[Dict[str, Any]]) -> D
     return {"removed": removed, "count": len(uncited)}
 
 
+# --- reader-visible links (article_orchestrator links_retained gate) -------------------------------------------------
+# check_links_kept above is the 8-draft run's check and stays as it was for old run data (set semantics, lower-cased
+# URLs, links in comments or code fences count). The strict functions below compare what a reader can see and click.
+
+_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]{0,3}\1[`~]*[ \t]*$|\Z)", re.M | re.S)
+_COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
+_INLINE_CODE_RE = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
+_IMG_IN_LINK = r"!\[[^\]]*\]\([^)\s]*\)"  # a linked image: [![alt](img)](target); the image URL is not a source link
+_MD_LINK_RE = re.compile(r"(?<!!)\[((?:[^\[\]]|" + _IMG_IN_LINK + r")*)\]\((https?://(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\)")
+_AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
+_BARE_RE = re.compile(r"https?://[^\s<>\"'`\[\]]+")
+
+
+def visible_text(md: str) -> str:
+    """Markdown with HTML comments, fenced code blocks and inline code removed: what a reader can see as prose."""
+    t = md.replace("\r\n", "\n")
+    t = _COMMENT_RE.sub("", t)
+    t = _FENCE_RE.sub("", t)
+    t = _INLINE_CODE_RE.sub("", t)
+    return t
+
+
+def norm_link_url(u: str) -> str:
+    """Scheme and host are case-insensitive, everything else (path, query, fragment) is case-sensitive. A trailing
+    slash on the path is not a difference (same tolerance as _norm_url)."""
+    u = u.strip().rstrip(".,;:!?")
+    parts = urllib.parse.urlsplit(u)
+    host = (parts.hostname or "").lower()
+    netloc = host + ((":%d" % parts.port) if parts.port else "")
+    path = parts.path.rstrip("/")
+    return urllib.parse.urlunsplit((parts.scheme.lower(), netloc, path, parts.query, parts.fragment))
+
+
+def visible_links(md: str) -> List[Dict[str, Any]]:
+    """Links a reader sees: [{url, key, anchor, kind}] in order. kind is "markdown" (inline link or <autolink>, clickable)
+    or "bare" (a URL typed into the prose, not a link). Images are not source links."""
+    t = visible_text(md)
+    out: List[Dict[str, Any]] = []
+    spans: List[Any] = []
+    for m in _MD_LINK_RE.finditer(t):
+        anchor = re.sub(r"!\[([^\]]*)\]\([^)\s]*\)", r"\1", m.group(1)).strip()
+        out.append({"pos": m.start(), "url": m.group(2), "anchor": anchor, "kind": "markdown"})
+        spans.append((m.start(), m.end()))
+    for m in _AUTOLINK_RE.finditer(t):
+        out.append({"pos": m.start(), "url": m.group(1), "anchor": "", "kind": "markdown"})
+        spans.append((m.start(), m.end()))
+    for m in _BARE_RE.finditer(t):
+        if any(a <= m.start() < b for a, b in spans):
+            continue
+        if t[max(0, m.start() - 2):m.start()] == "](":  # an image target or a link the pattern above did not take
+            continue
+        out.append({"pos": m.start(), "url": m.group(0).rstrip(".,;:!?)"), "anchor": "", "kind": "bare"})
+    out.sort(key=lambda x: x["pos"])
+    for x in out:
+        x["key"] = norm_link_url(x["url"])
+        del x["pos"]
+    return out
+
+
+def check_links_retained(md0: str, md1: str, allowed_new: Sequence[str] = ()) -> Dict[str, Any]:
+    """Strict, reader-visible link check of a revision.
+
+    missing: a link visible in md0 that is not visible in md1 (reason removed | hidden | url_changed), or that was a
+             clickable markdown link and is now a bare URL (reason not_clickable).
+    added:   a visible link of md1 that md0 did not show and that is not in allowed_new (the package's source list).
+    Links in HTML comments, code fences and inline code count on neither side; host is case-insensitive, path, query
+    and fragment are case-sensitive."""
+    before, after = visible_links(md0), visible_links(md1)
+    raw1 = {norm_link_url(m.group(0).rstrip(").")) for m in _BARE_RE.finditer(md1)}  # anywhere in the file, comments and code too
+    loose1 = {k.lower() for k in raw1}
+    after_keys = {x["key"] for x in after}
+    after_clickable = {x["key"] for x in after if x["kind"] == "markdown"}
+    after_loose = {x["key"].lower() for x in after}
+    missing: List[Dict[str, Any]] = []
+    seen = set()
+    for x in before:
+        k = x["key"]
+        if k in seen:
+            continue
+        seen.add(k)
+        if k in after_keys:
+            if x["kind"] == "markdown" and k not in after_clickable:
+                missing.append({"url": x["url"], "anchor": x["anchor"], "reason": "not_clickable"})
+            continue
+        if k.lower() in after_loose:
+            reason = "url_changed"
+        elif k in raw1 or k.lower() in loose1:
+            reason = "hidden"  # still in the file, but inside a comment or a code span
+        else:
+            reason = "removed"
+        missing.append({"url": x["url"], "anchor": x["anchor"], "reason": reason})
+    before_keys = {x["key"] for x in before}
+    allowed = {norm_link_url(u) for u in allowed_new}
+    added: List[Dict[str, Any]] = []
+    seen = set()
+    for x in after:
+        k = x["key"]
+        if k in seen or k in before_keys or k in allowed:
+            continue
+        seen.add(k)
+        added.append({"url": x["url"], "anchor": x["anchor"], "kind": x["kind"]})
+    return {"missing": missing, "added": added, "before": len(before_keys), "after": len(after_keys)}
+
+
 def run_v6_checker(path: Path, checker: Optional[Path] = DEFAULT_V6_CHECKER) -> Dict[str, Any]:
     if checker is None or not Path(checker).exists():
         return {"available": False, "ok": None, "errors": []}

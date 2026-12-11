@@ -200,6 +200,31 @@ class ExecAdapter(unittest.TestCase):
         r = self.adapter([self.script("exit 0"), "{out}"]).generate(BRIEF, self.tmp, 10)
         self.assertEqual(r.status, "error")
 
+    def test_a_stale_output_is_deleted_and_never_credited_to_a_command_that_wrote_nothing(self):
+        out_dir = os.path.join(self.tmp, "stale")
+        os.makedirs(out_dir)
+        stale = os.path.join(out_dir, "hero-raw.png")
+        hero.write_png(stale, 1600, 900)  # a crashed earlier attempt left a perfectly valid image behind
+        r = self.adapter([self.script("exit 0"), "{out}"]).generate(BRIEF, out_dir, 10)
+        self.assertEqual(r.status, "error")
+        self.assertFalse(os.path.exists(stale), "the stale file must be removed before the command runs")
+
+    def test_a_command_that_does_write_is_credited_and_the_stale_file_is_replaced(self):
+        out_dir = os.path.join(self.tmp, "stale2")
+        os.makedirs(out_dir)
+        hero.write_png(os.path.join(out_dir, "hero-raw.png"), 100, 100)
+        png = os.path.join(self.tmp, "new.png")
+        hero.write_png(png, 1376, 768)
+        r = self.adapter([self.script('cp "%s" "$1"' % png), "{out}"]).generate(BRIEF, out_dir, 10)
+        self.assertEqual((r.status, r.width, r.height), ("ok", 1376, 768))
+
+    def test_a_stale_output_that_is_a_directory_is_refused_not_followed(self):
+        out_dir = os.path.join(self.tmp, "stale3")
+        os.makedirs(os.path.join(out_dir, "hero-raw.png"))
+        r = self.adapter([self.script("exit 0"), "{out}"]).generate(BRIEF, out_dir, 10)
+        self.assertEqual(r.status, "error")
+        self.assertIn("not a file", r.detail)
+
     def test_success_reads_the_real_file_for_size_and_c2pa(self):
         png = os.path.join(self.tmp, "src.png")
         hero.write_png(png, 1376, 768)
@@ -357,10 +382,10 @@ class Timeouts(unittest.TestCase):
         pidfile = os.path.join(self.tmp, "child.pid")
         cli = self.script("slow", 'sleep 60 &\necho $! > "%s"\nsleep 60\n' % pidfile)
         t0 = time.monotonic()
-        r = self.adapter("gpt_codex_imagegen", [cli, "{out}"]).generate(BRIEF, os.path.join(self.tmp, "o"), 1.5)
+        r = self.adapter("gpt_codex_imagegen", [cli, "{out}"]).generate(BRIEF, os.path.join(self.tmp, "o"), 0.6)
         self.assertEqual(r.status, "error")
         self.assertIn("timeout", r.detail)
-        self.assertLess(time.monotonic() - t0, 6)
+        self.assertLess(time.monotonic() - t0, 4)
         with open(pidfile) as fh:
             pid = int(fh.read().strip())
         self.assertFalse(self.alive(pid), "the provider's child process survived the timeout")
@@ -377,14 +402,78 @@ class Timeouts(unittest.TestCase):
                 seen.append(deadline_s)
                 return hero.error(self.name, "spy")
         t0 = time.monotonic()
-        res, attempts = hero.run_chain({"providers": []}, BRIEF, os.path.join(self.tmp, "o"), 2.5,
+        res, attempts = hero.run_chain({"providers": []}, BRIEF, os.path.join(self.tmp, "o"), 1.2,
                                        adapters=pairs(a, Spy()))
         self.assertIsNone(res)
-        self.assertLess(time.monotonic() - t0, 2.5 + 3.5)  # budget plus one kill grace, never two full deadlines
+        self.assertLess(time.monotonic() - t0, 1.2 + 3.5)  # budget plus one kill grace, never two full deadlines
         self.assertEqual(attempts[0]["status"], "error")
-        self.assertTrue(not seen or seen[0] < 1.5, "second provider was given a fresh full deadline: %s" % seen)
+        self.assertTrue(not seen or seen[0] < 0.8, "second provider was given a fresh full deadline: %s" % seen)
         if not seen:
             self.assertIn("deadline", attempts[1]["detail"])
+
+    def _stage_pkg(self, name):
+        pkg = os.path.join(self.tmp, name)
+        os.makedirs(os.path.join(pkg, "assets"))
+        with open(os.path.join(pkg, "article-v1.md"), "w") as fh:
+            fh.write("# T\n\nBody.\n")
+        with open(os.path.join(pkg, "assets", "hero-brief.json"), "w") as fh:
+            json.dump(BRIEF, fh)
+        return pkg
+
+    def _run_stage(self, pkg, adapters):
+        with clean_env():
+            r = runner.Runner(pkg, graph=copy.deepcopy(runner.load_graph()), dry_run=True, shadow=True, only="hero_image",
+                              hero_adapters=lambda cfg: adapters, body_overrides={"hero_image": bodies.hero_image})
+            return r.run()
+
+    def test_the_work_dir_is_cleared_at_stage_start_so_a_stale_image_cannot_pass(self):
+        pkg = self._stage_pkg("pkg-stale")
+        work = os.path.join(pkg, "assets", ".hero-work")
+        os.makedirs(work)
+        hero.write_png(os.path.join(work, "hero-raw.png"), 1600, 900)  # left by a crashed run
+        with open(os.path.join(work, "leftover.tmp"), "w") as fh:
+            fh.write("x")
+        seen = {}
+
+        class Lazy(object):
+            name = "gpt_codex_imagegen"
+
+            def generate(self, brief, out_dir, deadline_s):
+                seen["entries"] = sorted(os.listdir(out_dir)) if os.path.isdir(out_dir) else None
+                return hero.error(self.name, "the command wrote nothing")
+        summary = self._run_stage(pkg, pairs(Lazy()))
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn(seen["entries"], (None, []), "the adapter must start in an empty (or absent) work dir")
+        self.assertFalse(os.path.exists(os.path.join(pkg, "assets", "hero.png")))
+
+    def test_real_exec_adapter_in_the_stage_does_not_pass_on_a_stale_image(self):
+        pkg = self._stage_pkg("pkg-stale2")
+        work = os.path.join(pkg, "assets", ".hero-work")
+        os.makedirs(work)
+        hero.write_png(os.path.join(work, "hero-raw.png"), 1600, 900)
+        sh = os.path.join(self.tmp, "noop-cli")
+        with open(sh, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(sh, 0o755)
+        ad = hero.ExecImageAdapter({"name": "gpt_codex_imagegen", "cmd": [sh, "{out}"]}, "gpt_codex_imagegen", "m", "r")
+        summary = self._run_stage(pkg, pairs(ad))
+        self.assertEqual(summary["status"], "failed")
+        self.assertFalse(os.path.exists(os.path.join(pkg, "assets", "hero.png")))
+        self.assertFalse(os.path.exists(os.path.join(pkg, "assets", "hero.json")))
+        self.assertEqual([x["status"] for x in log_rows(pkg) if x["stage"] == "hero_image"][-1], "failed")
+
+    def test_a_symlinked_work_dir_is_refused_and_its_target_left_alone(self):
+        pkg = self._stage_pkg("pkg-link")
+        target = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(target)
+        with open(os.path.join(target, "keep.txt"), "w") as fh:
+            fh.write("keep")
+        os.symlink(target, os.path.join(pkg, "assets", ".hero-work"))
+        summary = self._run_stage(pkg, pairs(FakeAdapter("claude_post_media")))
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("hero_work_dir_is_symlink", log_rows(pkg)[-1]["reason"])
+        self.assertTrue(os.path.exists(os.path.join(target, "keep.txt")))
+        self.assertFalse(os.path.exists(os.path.join(pkg, "assets", "hero.png")))
 
     def test_a_timed_out_attempt_leaves_an_earlier_good_hero_untouched(self):
         pkg = os.path.join(self.tmp, "pkg2")
@@ -404,10 +493,10 @@ class Timeouts(unittest.TestCase):
 
         class Late(FakeAdapter):
             def generate(self, brief, out_dir, deadline_s):
-                time.sleep(2.5)
+                time.sleep(0.9)
                 return FakeAdapter.generate(self, brief, out_dir, deadline_s)
         g = copy.deepcopy(runner.load_graph())
-        g["stages"]["hero_image"]["timeout_s"] = 2
+        g["stages"]["hero_image"]["timeout_s"] = 0.5
         with clean_env(), mock.patch.object(bodies, "HERO_WRITE_RESERVE_S", 0.0):
             runner.Runner(pkg, graph=g, dry_run=True, shadow=True, only="hero_image",
                           hero_adapters=lambda cfg: pairs(Late("claude_post_media", size=(1800, 1000))),
@@ -430,10 +519,10 @@ class Timeouts(unittest.TestCase):
 
         class Late(FakeAdapter):
             def generate(self, brief, out_dir, deadline_s):
-                time.sleep(2.5)  # ignores its budget and answers ok after the stage deadline
+                time.sleep(0.9)  # ignores its budget and answers ok after the stage deadline
                 return FakeAdapter.generate(self, brief, out_dir, deadline_s)
         g = copy.deepcopy(runner.load_graph())
-        g["stages"]["hero_image"]["timeout_s"] = 2
+        g["stages"]["hero_image"]["timeout_s"] = 0.5
         with clean_env(), mock.patch.object(bodies, "HERO_WRITE_RESERVE_S", 0.0):
             r = runner.Runner(pkg, graph=g, dry_run=True, shadow=True, only="hero_image",
                               hero_adapters=lambda cfg: pairs(Late("claude_post_media")),
@@ -583,9 +672,10 @@ class BindingRule(StageWiring):
         g = copy.deepcopy(runner.load_graph())
         for sid in ("hero_gate", "hero_image", "hero_brief"):
             del g["stages"][sid]
-        g["stages"]["judge"]["needs"] = ["pre_review_gate"]
+        for sid in ("rubric_before", "feedback"):
+            g["stages"][sid]["needs"] = ["pre_review_gate"]
         g["stages"]["package_gate"]["needs"] = ["verify_score"]
-        g["stages"]["revise"]["regate"] = ["pre_review_gate"]
+        g["stages"]["revise"]["regate"] = ["links_retained", "pre_review_gate"]
         return g
 
     def test_a_graph_without_hero_gate_cannot_reach_judge_when_a_hero_is_present(self):
@@ -606,12 +696,20 @@ class BindingRule(StageWiring):
         with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
             fh.write("text\n")
         g = self.graph_without_hero_gate()
-        for only in ("pre_review_gate", "judge"):
+        for only in ("pre_review_gate", "feedback"):
             self.assertEqual(runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only=only).run()["status"], "ok")
 
     def test_a_dry_run_hero_gate_row_does_not_satisfy_a_real_runner(self):
         self.full_run()
         real = runner.Runner(self.pkg, dry_run=False, shadow=True)
+        self.refused(real, "pre_review_gate")  # a dry-run pre_review_gate row is no bypass either
+        path = os.path.join(self.pkg, "evals", "stage-log.jsonl")
+        rows = log_rows(self.pkg)
+        with open(path, "w") as fh:
+            for x in rows:
+                if x["stage"] == "pre_review_gate":
+                    x["dry_run"] = False  # only the hero gate rows stay stamped dry
+                fh.write(json.dumps(x) + "\n")
         self.refused(real, "hero_gate")
 
 

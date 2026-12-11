@@ -307,5 +307,45 @@ class NullAndUsageTests(Base):
         self.assertIn("| review_v3 | null | null | null | null |", md)
 
 
+class RoundsFromStageLog(unittest.TestCase):
+    def row(self, stage, rnd, **extra):
+        return {"stage": stage, "status": "ok", "start": "2026-12-11T10:00:00.000Z", "end": "2026-12-11T10:01:00.000Z",
+                "extra": dict({"round": rnd}, **extra), "usage": None, "usage_reason": "x", "provider": None}
+
+    def test_rounds_table_and_markdown(self):
+        ex = {"minutes": 2.5, "tokens": {"input": 900, "output": 120}, "cost_usd_est": 0.0004, "providers": ["hermes_gemini"],
+              "judge": {"provider": "hermes_deepseek", "route_kind": "fallback"},
+              "feedback": {"provider": "hermes_gemini", "family": "gemini", "writer_family": "claude", "independent": True},
+              "rubric": {"before": 6.1, "after": 7.4, "delta_total10": 1.3}, "pairwise": {"verdict": "v1_wins"}, "blocked": False}
+        rows = [self.row("judge_round", 1, **ex), self.row("judge_round_r2", 2, **dict(ex, rubric={"before": 7.4, "after": 7.4, "delta_total10": 0.0}))]
+        rounds = sr.rounds_from_log(rows)
+        self.assertEqual([r["round"] for r in rounds], [1, 2])
+        r1 = rounds[0]
+        self.assertEqual((r1["minutes"], r1["input_tokens"], r1["output_tokens"], r1["rubric_before"], r1["rubric_after"], r1["pairwise_verdict"]),
+                         (2.5, 900, 120, 6.1, 7.4, "v1_wins"))
+        self.assertEqual((r1["feedback_provider"], r1["independent"], r1["judge"], r1["judge_route_kind"]),
+                         ("hermes_gemini", True, "hermes_deepseek", "fallback"))
+        with tempfile.TemporaryDirectory() as t:
+            os.makedirs(os.path.join(t, "evals"))
+            with open(os.path.join(t, "evals", "stage-log.jsonl"), "w") as fh:
+                for r in rows:
+                    fh.write(json.dumps(r) + "\n")
+            rep = sr.build_report(t, None, None)
+            md = sr.render_markdown(rep)
+        self.assertEqual(len(rep["rounds"]), 2)
+        self.assertIn("## Feedback rounds", md)
+        self.assertIn("v1_wins", md)
+        self.assertIn("hermes_deepseek (fallback)", md)
+
+    def test_a_log_without_rounds_has_an_empty_rounds_list_and_no_section(self):
+        self.assertEqual(sr.rounds_from_log([{"stage": "write_v1", "status": "ok"}]), [])
+        with tempfile.TemporaryDirectory() as t:
+            os.makedirs(os.path.join(t, "evals"))
+            with open(os.path.join(t, "evals", "stage-log.jsonl"), "w") as fh:
+                fh.write(json.dumps({"stage": "write_v1", "status": "ok", "start": "2026-12-11T10:00:00.000Z",
+                                     "end": "2026-12-11T10:00:10.000Z", "usage": None, "usage_reason": "x"}) + "\n")
+            self.assertNotIn("Feedback rounds", sr.render_markdown(sr.build_report(t, None, None)))
+
+
 if __name__ == "__main__":
     unittest.main()

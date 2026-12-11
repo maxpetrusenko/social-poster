@@ -224,25 +224,40 @@ def role_providers(roles, role, only=None, exclude=()):
 
 
 def check_independence(roles, allow_degraded=False, gated=("judge", "verifier")):
-    """Writer family must differ from judge and verifier family (first enabled provider of each)."""
-    def family(role):
+    """Config-time check, scoped to what call time can enforce.
+
+    A judge or verifier role needs at least one enabled provider outside the first enabled writer provider's family and
+    outside every enabled reviser family (a judge is never the reviser's family). "full" means such a route exists. It
+    does NOT mean the first route of the role is independent: call time skips the families that wrote or revised the text
+    and, in the feedback round, the feedback family, but only for authors the stage log knows. When the writer family
+    is not in the stage log (a package written outside the orchestrator) the writer part is unchecked, and the result
+    says so in `notes`. The feedback family is unknown until the round runs and is checked per call (rounds.py)."""
+    def families(role):
         ps = role_providers(roles, role) if role in roles["roles"] else []
-        return ps[0]["family"] if ps else None
-    writer = family("writer")
-    clashes = []
+        return [p["family"] for p in ps]
+    wf = families("writer")
+    writer = wf[0] if wf else None
+    revisers = set(families("reviser"))
+    clashes, notes = [], []
     if writer is None:
         clashes.append("writer has no enabled provider")
     for r in gated:
-        f = family(r)
-        if f is None:
+        fs = families(r)
+        if not fs:
             clashes.append("%s has no enabled provider" % r)
-        elif f == writer:
+            continue
+        if all(f == writer for f in fs):
             clashes.append("writer family %s equals %s family" % (writer, r))
+        elif all(f == writer or f in revisers for f in fs):
+            clashes.append("writer family %s or reviser family %s equals every %s family" % (writer, ",".join(sorted(revisers)), r))
+        elif fs[0] == writer or fs[0] in revisers:
+            notes.append("first %s route is family %s (writer or reviser): skipped at call time, only when the writer family "
+                         "is known from the stage log" % (r, fs[0]))
     if not clashes:
-        return {"independence": "full", "reason": None}
+        return {"independence": "full", "reason": None, "notes": notes}
     reason = "; ".join(clashes)
     if allow_degraded:
-        return {"independence": "degraded", "reason": reason}
+        return {"independence": "degraded", "reason": reason, "notes": notes}
     raise IndependenceError("independence check failed: " + reason)
 
 
@@ -310,7 +325,7 @@ def _read_usage_file(path):
         return None, "usage file unreadable", {}
     if not isinstance(d, dict):
         return None, "usage file not an object", {}
-    reported = {"provider": d.get("provider"), "model": d.get("model")}
+    reported = {"provider": d.get("provider"), "model": d.get("model"), "cost_usd_est": d.get("estimated_cost_usd")}
     usage, reason = _usage_from(d, (("input", "input_tokens", "prompt_tokens"), ("output", "output_tokens", "completion_tokens"),
                            ("cache_read", "cache_read_tokens", "cache_read_input_tokens"),
                            ("cache_creation", "cache_write_tokens", "cache_creation_input_tokens")))
@@ -351,8 +366,11 @@ def _fail(provider, rc, out, err, patterns, structured=""):
 def run_claude_cli(provider, prompt, timeout, env, cwd, patterns):
     exe = os.environ.get("ORCH_CLAUDE_BIN") or provider.get("bin") or shutil.which("claude") \
         or os.path.expanduser("~/.local/bin/claude")
+    # --setting-sources "" keeps the user's hooks, CLAUDE.md and memory out of the call (found on the mini: a Stop hook
+    # replaced the revised article with its own status text), the same flag the judge harness uses
     argv = [exe, "-p", "--output-format", "json", "--model", provider["model"], "--tools", "",
-            "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"] + list(provider.get("extra_args", []))
+            "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config",
+            "--setting-sources", ""] + list(provider.get("extra_args", []))
     scratch = tempfile.mkdtemp(prefix="orch-call-")
     try:
         try:
@@ -455,7 +473,8 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
                "billing": "fake" if fake else p.get("billing"), "start": now_iso(w0),
                "requested_provider": "claude" if p.get("kind") == "claude_cli" else p.get("expect_provider"),
                "requested_model": p.get("model"), "reported_provider": None, "reported_model": None,
-               "provider_verified": None,
+               "provider_verified": None, "cost_usd_est": None,
+               "route_kind": "fallback" if p.get("billing") == "api_backup" else "primary",
                "usage": None, "usage_reason": None, "exit_code": None, "stderr": "", "reason": None}
 
         def finish(status, **kw):
@@ -484,6 +503,7 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
                     raise ProviderFailed("unknown provider kind %s" % p.get("kind"), p["name"])
                 if reported is not None:
                     row["reported_provider"], row["reported_model"] = reported.get("provider"), reported.get("model")
+                    row["cost_usd_est"] = reported.get("cost_usd_est")
                     row["usage"], row["usage_reason"] = usage, ureason  # tokens were spent even if the reply is discarded
                     row["provider_verified"] = verify_served(p, reported, role) == "verified"
         except (QuotaExceeded, AuthRequired, ProviderUnavailable, ProviderMismatch) as ex:

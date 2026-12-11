@@ -74,6 +74,9 @@ python3 scripts/judge/defects_harness.py smoke --out DIR --draft israel=PATH --j
 python3 scripts/judge/defects_harness.py run --out DIR --draft israel=PATH --draft panera=PATH --judge ... --feedback opus=claude:opus,degraded \
   --feedback sonnetF=claude:sonnet,degraded --feedback gemini=hermes:google-ai-ultra:gemini-4-hydrogen --feedback self=SELF --outside outside.json
 python3 scripts/judge/defects_harness.py report DIR
+# revise only: feedback, revise, gates and link retention per draft and arm, no defect judging and no judge calls;
+# the output directory is a valid `tournament.py run --from-run` input (its summary.json has no `judges` key, which the tournament report now handles)
+python3 scripts/judge/defects_harness.py revise --out DIR --draft panera=PATH --reviser sonnet=claude:sonnet --feedback opus=claude:opus,degraded --feedback gemini=hermes:google-ai-ultra:gemini-4-hydrogen --feedback self=SELF
 ```
 
 ## Tournament (`tournament.py`)

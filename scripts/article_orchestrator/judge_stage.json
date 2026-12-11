@@ -1,0 +1,11 @@
+{
+  "_doc": "Feedback round and judge settings. feedback_rounds: 1 or 2 (each round = feedback, revise, links_retained, pre-review gate, judge). judge_blocks_publish: false = the judge result (rubric before/after, pairwise) is recorded in evals/ and the stage log only; true = judge_round fails the run when the pairwise says v0_wins, tie or inconclusive (including position disagreement), the rubric total fell, or the judge result is incomplete, and a judge outage in a measurement stage is fatal too (table in README.md). Whether scores gate publishing is an open owner decision, so the default is false. rubric_runs: scoring calls per text (the harness uses 3; the pipeline default is 1 to keep a round short). writer_family: null, or the family that wrote a package written outside the orchestrator (recorded as writer_family_source config; without it an unknown writer blocks when judge_blocks_publish is true). rubrics: article category (brief.yaml category:) -> rubric file under scripts/judge; default is used when the category is absent or unmapped.",
+  "feedback_rounds": 1,
+  "judge_blocks_publish": false,
+  "rubric_runs": 1,
+  "seed": "judge-stage-v1",
+  "rubrics": {
+    "default": "rubric.v2.json"
+  },
+  "writer_family": null
+}
