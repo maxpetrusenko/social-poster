@@ -347,6 +347,116 @@ export function checkFrameworkSha(pkg, options = {}) {
   return result("framework_sha256", recorded === expected, recorded === expected ? "matches FRAMEWORK.md" : `recorded ${recorded.slice(0, 12)}..., FRAMEWORK.md is ${expected.slice(0, 12)}...`);
 }
 
+// ------------------------------------------------------------ hero image
+
+// Medium renders the article column about 700 px wide; 1200 px keeps a sharp image on a 1.7x screen and lets
+// the proven Gemini output (1376x768) pass. Medium's help pages recommend large, high-resolution images; this
+// exact floor is a repo choice, not a quoted Medium number. The Claude/post-media still is 1600x900.
+export const HERO_MIN_WIDTH = 1200;
+export const HERO_MIN_HEIGHT = 600;
+export const HERO_CAPTION_MAX = 200; // keep in step with CAPTION_MAX in scripts/article_orchestrator/hero.py
+export const HERO_SIDECAR = "assets/hero.json";
+export const HERO_PROVIDER_ALLOWLIST = ["gemini_antigravity", "gpt_codex_imagegen", "claude_post_media"];
+// A third-party image is only allowed with one of these licence values on the sidecar.
+export const HERO_LICENSE_ALLOWLIST = ["cc0", "cc-by-4.0", "cc-by-sa-4.0", "public-domain", "own-work"];
+const HERO_REQUIRED_FIELDS = ["file", "provider", "model", "route", "prompt", "created_at", "sha256", "width", "height", "caption", "ai_generated", "rights_basis", "c2pa"];
+const HERO_ORIGIN_FIELDS = ["source_url", "source", "origin", "third_party"];
+const HERO_FILE = /^assets\/[A-Za-z0-9._-]+\.(png|jpe?g)$/i;
+// Medium policy (updated 2026-12-02): AI-generated images need a caption that says they are AI-made.
+const AI_DISCLOSURE = /\b(?:made|generated|created|produced|rendered|drawn)\s+(?:with|by|using)\s+(?:an?\s+)?(?:AI|artificial intelligence)\b|\bAI[- ](?:made|generated|created|produced)\b/i;
+
+export function imageSize(buf) {
+  if (buf.length >= 24 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i += 1; continue; }
+      const marker = buf[i + 1];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
+      const seg = buf.readUInt16BE(i + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+        return { width: buf.readUInt16BE(i + 7), height: buf.readUInt16BE(i + 5) };
+      }
+      i += 2 + seg;
+    }
+  }
+  return null;
+}
+
+const stripEmphasis = (s) => s.replace(/[*_]/g, "").replace(/\s+/g, " ").trim();
+
+/**
+ * hero_caption_rights: the hero image, its sidecar and the article agree, and the rights and caption rules hold.
+ * Returns { id, ok, detail, reasons } where reasons are stable machine-readable codes. With no sidecar the check does
+ * not apply unless options.requireHero is set (the orchestrator's hero phase sets it).
+ */
+export function checkHeroCaptionRights(pkg, options = {}) {
+  const id = "hero_caption_rights";
+  const sidecarPath = pkg.packageDir ? path.join(pkg.packageDir, HERO_SIDECAR) : "";
+  const present = sidecarPath && existsSync(sidecarPath);
+  // No hero in this package and none required: the check does not apply (runChecks drops it, no skip row).
+  if (!present && !options.requireHero) return { id, notApplicable: true };
+  const reasons = [];
+  const fail = (code) => { if (!reasons.includes(code)) reasons.push(code); };
+  const done = () => ({ ...result(id, reasons.length === 0, reasons.length ? reasons.join(", ") : "image, caption and rights hold"), reasons });
+  if (!present) { fail("sidecar_missing"); return done(); }
+  let side;
+  try {
+    side = JSON.parse(readFileSync(sidecarPath, "utf8"));
+  } catch {
+    fail("sidecar_invalid");
+    return done();
+  }
+  if (!side || typeof side !== "object" || Array.isArray(side)) { fail("sidecar_invalid"); return done(); }
+  const missing = HERO_REQUIRED_FIELDS.filter((k) => side[k] === undefined || side[k] === null || side[k] === "");
+  if (missing.length) fail(`sidecar_incomplete:${missing.join("+")}`);
+
+  // image file and hash
+  let buf = null;
+  if (typeof side.file !== "string" || !HERO_FILE.test(side.file) || side.file.includes("..")) {
+    fail("image_path_invalid");
+  } else if (!existsSync(path.join(pkg.packageDir, side.file))) {
+    fail("image_missing");
+  } else {
+    buf = readFileSync(path.join(pkg.packageDir, side.file));
+    if (sha256(buf) !== side.sha256) fail("sha256_mismatch");
+    const dims = imageSize(buf);
+    if (!dims) fail("image_unreadable");
+    else {
+      if (dims.width !== side.width || dims.height !== side.height) fail("dimensions_mismatch");
+      if (dims.width < HERO_MIN_WIDTH || dims.height < HERO_MIN_HEIGHT) fail("dimensions_too_small");
+    }
+  }
+
+  if (!HERO_PROVIDER_ALLOWLIST.includes(side.provider)) fail("provider_not_allowed");
+  if (side.ai_generated !== true) fail("ai_generated_not_true");
+  if (typeof side.rights_basis !== "string" || !side.rights_basis.trim()) fail("rights_basis_missing");
+  if (!(side.c2pa === true || side.c2pa === false || side.c2pa === "unknown")) fail("c2pa_invalid");
+
+  const caption = typeof side.caption === "string" ? side.caption.trim() : "";
+  if (!caption) fail("caption_empty");
+  else {
+    if (caption.length > HERO_CAPTION_MAX) fail("caption_too_long");
+    if (!AI_DISCLOSURE.test(caption)) fail("caption_no_ai_disclosure");
+  }
+
+  const origin = HERO_ORIGIN_FIELDS.filter((k) => side[k] !== undefined && side[k] !== null && side[k] !== "" && side[k] !== false);
+  if (origin.length && !HERO_LICENSE_ALLOWLIST.includes(String(side.license ?? "").toLowerCase())) fail("third_party_origin_without_license");
+
+  // the article shows the image with its caption under it
+  const text = latestText(pkg);
+  const lines = text.split(/\r?\n/);
+  const at = typeof side.file === "string" ? lines.findIndex((l) => l.trim().replace(/^!\[[^\]]*\]\(([^)\s]+)\)$/, "$1") === side.file) : -1;
+  if (at < 0) fail("article_missing_hero_reference");
+  else if (caption) {
+    const next = lines.slice(at + 1).find((l) => l.trim());
+    if (!next || !stripEmphasis(next).includes(stripEmphasis(caption))) fail("article_missing_caption");
+  }
+  return done();
+}
+
 // ------------------------------------------------------------------ runner
 
 export const CHECKS = [
@@ -363,6 +473,7 @@ export const CHECKS = [
   checkWriterModelRecorded,
   checkReviewerDiffersFromWriter,
   checkFrameworkSha,
+  checkHeroCaptionRights,
 ];
 
 // Checks that need the article text alone (no review records, workflow or framework hash).
@@ -376,8 +487,11 @@ export const PRE_REVIEW_CHECKS = [
   checkV6Format,
 ];
 
+// The hero phase: runs after hero_image and before any model review stage that follows it.
+export const HERO_CHECKS = [checkHeroCaptionRights];
+
 export function runChecks(pkg, options = {}) {
-  const outcomes = (options.checks || CHECKS).map((check) => check(pkg, options));
+  const outcomes = (options.checks || CHECKS).map((check) => check(pkg, options)).filter((c) => !c.notApplicable);
   const checks = outcomes.filter((c) => !c.skipped);
   return {
     ok: checks.every((c) => c.ok),

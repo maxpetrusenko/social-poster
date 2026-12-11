@@ -4,7 +4,7 @@ read_when: running or extending the personal Medium article stage runner (slice 
 
 Stage runner for the personal Medium create path. Python 3.9, standard library only. The agent no longer decides the stage order: `stages.json` does. Independent stages run in parallel, every stage has a hard timeout, and `evals/stage-log.jsonl` records one row per attempt, with tokens.
 
-Slice 1 fills `pick`, `pre_review_gate`, `package_gate`, `preview`, `write_v1`, `strategy_brief` and `gate_fix`. `intake`, `research`, `hero_brief`, `hero_image`, `judge`, `revise` and `verify_score` fail with `not_configured` in a real run; later slices fill them. Nothing here touches the live cron, `~/.hermes` or a mini checkout.
+Slice 1 fills `pick`, `pre_review_gate`, `package_gate`, `preview`, `write_v1`, `strategy_brief`, `gate_fix`, `hero_brief`, `hero_image` and `hero_gate`. `intake`, `research`, `judge`, `revise` and `verify_score` fail with `not_configured` in a real run; later slices fill them. Nothing here touches the live cron, `~/.hermes` or a mini checkout.
 
 ## Run
 
@@ -36,6 +36,22 @@ Exit 0 ok, 1 failed, 3 `needs_human` (the gate still failed after 2 `gate_fix` r
 - Provider text is redacted (sk-, ghp_, xox, AKIA, Bearer, private keys, `*_KEY=`/`*_TOKEN=`) before it reaches the stage log, stderr tails, `orchestrator-run.json` or an exception.
 - Failure classification looks only at provider stderr, at stdout when it is 300 chars or less, and at the claude `is_error` field, with line-anchored patterns, so article text never classifies. A provider that exits 0 with an error as its whole output is treated as that error. `min_chars` in `stages.json` fails a stage whose model text is too short.
 - `QuotaExceeded`, `AuthRequired` or a missing binary moves to the next provider and logs `fallback_used`. `Timeout`, `Malformed` and an unclassified non-zero exit stop the call. Nothing retries the same provider.
+
+## Hero image stage
+
+`hero_brief` (writer role, runs after `write_v1`) asks for one JSON object: headline, sub, image_prompt, caption (`prompts/hero_brief.txt`, output `assets/hero-brief.json`). `hero_image` then runs the provider chain from `hero_providers.json`, in file order:
+
+| order | provider | state today | why |
+|---|---|---|---|
+| 1 | `gemini_antigravity` | disabled until 2026-12-15 | Antigravity image generation is reachable only through Orca on the pro machine (no CLI), and its quota is out. Proven once by hand (1376x768 JPEG, C2PA intact). Not wired to the pipeline host; set `cmd` once an Orca invocation path exists. |
+| 2 | `gpt_codex_imagegen` | disabled until 2027-01-09 | Codex is usage-limited and the image route through the Codex CLI was never verified. The Hermes `openai-codex` route falls back to DeepSeek silently and is not used as GPT. |
+| 3 | `claude_post_media` | enabled | `claude -p` writes the brief, `post-media` (HyperFrames) renders a 1600x900 PNG still. This is a typographic card from the brief headline, not a generative image model. |
+
+Each adapter returns a typed result: `ok`, `unavailable` (reason `quota`, `not_installed`, `not_reachable_from_host` or `disabled`) or `error`. The chain moves on after unavailable and after error, writes one stage-log row per provider tried (provider, status, reason), and records the provider that really produced the file. An adapter that reports a different provider name than its config entry becomes an error, so one provider's name never stands in for another. A config-disabled entry is never invoked; it logs `unavailable:disabled` with its reason and re-enable date. No paid image API and no API key is used; the child env is allowlisted like the model providers.
+
+Output beside the article: `assets/hero.png` (or `.jpg`) and the sidecar `assets/hero.json` (file, provider, model, route, prompt, headline, created_at, sha256, width, height, caption, `ai_generated: true`, rights_basis, c2pa true/false/unknown). The caption is the model's sentence plus a code-owned suffix, `Image made with AI (<provider label>).`, which Medium's policy of 2026-12-02 asks for. `hero_image` inserts `![alt](assets/hero.png)` and the italic caption under the title and subtitle, so it regates `pre_review_gate`.
+
+`hero_gate` runs `node scripts/verify-article-package.mjs --phase hero` (check `hero_caption_rights`, report `evals/hero-gate.json` with machine-readable `reasons`). The runner refuses any gated model stage (judge, verifier) unless the newest `hero_gate` row for the current article hash is ok, in addition to `pre_review_gate`; `judge` and `package_gate` also depend on it in the graph, and `revise` regates both. The same check runs inside the full package gate whenever a sidecar exists.
 
 ## Stage log row
 

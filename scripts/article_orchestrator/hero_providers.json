@@ -1,0 +1,30 @@
+{
+  "_doc": "Hero image provider chain, tried in this order. adapter picks the code in hero.py. A disabled entry is never invoked: it is logged as unavailable(disabled) with its reason and reenable_after date. Route probe 2026-12-11. No paid image API is allowed here; every route is a subscription or a local tool.",
+  "providers": [
+    {
+      "name": "gemini_antigravity",
+      "adapter": "gemini_antigravity",
+      "enabled": false,
+      "disabled_reason": "not_reachable_from_host: Antigravity image generation runs only through Orca on the pro machine (no CLI), and its quota is out",
+      "reenable_after": "2026-12-15",
+      "billing": "subscription",
+      "note": "proven once by hand: 1376x768 JPEG, about 26 s, C2PA intact. Needs an Orca invocation path from the pipeline host before enabling (set cmd)."
+    },
+    {
+      "name": "gpt_codex_imagegen",
+      "adapter": "gpt_codex_imagegen",
+      "enabled": false,
+      "disabled_reason": "quota: Codex is usage-limited, and the image route through the Codex CLI has not been verified",
+      "reenable_after": "2027-01-09",
+      "billing": "subscription",
+      "note": "set cmd (placeholders {prompt_file}, {out}) only after a real Codex imagegen call is proven; the Hermes openai-codex route silently falls back to DeepSeek and must never stand in for GPT."
+    },
+    {
+      "name": "claude_post_media",
+      "adapter": "claude_post_media",
+      "enabled": true,
+      "billing": "subscription",
+      "note": "claude -p writes the brief in hero_brief; post-media (HyperFrames) renders the 1600x900 PNG. A typographic card, not a generative image."
+    }
+  ]
+}

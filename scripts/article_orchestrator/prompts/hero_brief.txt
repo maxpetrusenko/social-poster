@@ -1,0 +1,12 @@
+You write the hero image brief for one Medium article. Reply with one JSON object and nothing else, no code fence.
+
+Keys:
+- "headline": the article's central claim as one plain line, at most 70 characters. It is printed on the image, so no quotes, no colons, no dashes.
+- "sub": one short supporting line, at most 90 characters, or "" for none.
+- "image_prompt": two or three sentences describing a calm, light-background editorial image for a generative image model. Concrete subject, no text in the image, no logos, no real people, no brand marks.
+- "caption": one plain sentence, at most 140 characters, saying what the picture shows in relation to the article. Do not claim it is a photograph or a real place. The pipeline adds the AI-made disclosure itself, so do not write one.
+
+Rules: no em dashes or en dashes anywhere. Plain words, no hype. Base everything on the article below; invent no facts.
+
+ARTICLE:
+{{article}}

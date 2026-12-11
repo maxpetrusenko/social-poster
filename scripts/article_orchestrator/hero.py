@@ -1,0 +1,395 @@
+"""Hero image stage: provider chain, typed adapter results, sidecar writer.
+
+Chain order comes from hero_providers.json (gemini via Antigravity, then GPT via Codex imagegen, then the Claude
+route: claude -p writes the brief, post-media/HyperFrames renders the PNG). Every adapter returns a HeroResult
+whose status is ok, unavailable (reason: quota, not_installed, not_reachable_from_host, disabled) or error.
+Unavailable and error results go to the stage log and the chain moves on. The chain never substitutes one
+provider's name for another: the sidecar records the provider that produced the file, and an adapter that
+reports a different name than the config entry it ran under is turned into an error.
+
+Standard library only. No paid API keys: adapters run subscription CLIs or local tools with an allowlisted env.
+"""
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+OK, UNAVAILABLE, ERROR = "ok", "unavailable", "error"
+UNAVAILABLE_REASONS = ("quota", "not_installed", "not_reachable_from_host", "disabled")
+AI_DISCLOSURE = "Image made with AI"
+CAPTION_MAX = 200  # keep in step with HERO_CAPTION_MAX in scripts/lib/article-package-gate.mjs
+HERO_REL_DIR = "assets"
+SIDECAR_REL = "assets/hero.json"
+BRIEF_REL = "assets/hero-brief.json"
+PROVIDER_LABELS = {"gemini_antigravity": "Gemini", "gpt_codex_imagegen": "GPT", "claude_post_media": "Claude and HyperFrames",
+                   "dry_run": "dry run placeholder"}
+
+
+class HeroResult(object):
+    """Typed adapter result. For status ok: path, provider, model, route, width, height, c2pa are set."""
+
+    def __init__(self, status, provider, reason=None, detail="", path=None, model=None, route=None, width=None,
+                 height=None, c2pa="unknown", seconds=None):
+        if status not in (OK, UNAVAILABLE, ERROR):
+            raise ValueError("bad hero status %s" % status)
+        if status == UNAVAILABLE and reason not in UNAVAILABLE_REASONS:
+            raise ValueError("bad unavailable reason %s" % reason)
+        self.status, self.provider, self.reason, self.detail = status, provider, reason, detail
+        self.path, self.model, self.route = path, model, route
+        self.width, self.height, self.c2pa, self.seconds = width, height, c2pa, seconds
+
+
+def ok(provider, path, model, route, c2pa="unknown", detail=""):
+    w, h = image_size(path)
+    return HeroResult(OK, provider, path=path, model=model, route=route, width=w, height=h, c2pa=c2pa, detail=detail)
+
+
+def unavailable(provider, reason, detail=""):
+    return HeroResult(UNAVAILABLE, provider, reason=reason, detail=detail)
+
+
+def error(provider, detail):
+    return HeroResult(ERROR, provider, reason="error", detail=detail)
+
+
+# ---------------------------------------------------------------- image helpers
+
+def image_size(path):
+    """(width, height) read from the PNG or JPEG header; (None, None) when it is neither."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return struct.unpack(">II", data[16:24])
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            seg = struct.unpack(">H", data[i + 2:i + 4])[0]
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                return w, h
+            i += 2 + seg
+    return None, None
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def has_c2pa(path):
+    """True when a C2PA/JUMBF marker is in the file, False when not. Rendered PNGs carry none."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    return b"c2pa" in data or b"jumb" in data
+
+
+def write_png(path, width, height, rgb=(240, 236, 226)):
+    """Plain solid PNG, stdlib only. Used by the dry run and tests, never as a real hero."""
+    row = b"\x00" + bytes(rgb) * width
+    raw = row * height
+
+    def chunk(tag, body):
+        c = struct.pack(">I", len(body)) + tag + body
+        return c + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF)
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
+
+
+# ---------------------------------------------------------------- brief and caption
+
+class BriefError(Exception):
+    pass
+
+
+def parse_brief(text):
+    """The hero_brief model reply: one JSON object with headline, sub, image_prompt, caption."""
+    t = (text or "").strip()
+    m = re.match(r"^```[a-zA-Z]*\n(.*)\n```$", t, re.S)
+    if m:
+        t = m.group(1).strip()
+    try:
+        data = json.loads(t)
+    except ValueError:
+        raise BriefError("hero brief is not valid JSON")
+    if not isinstance(data, dict):
+        raise BriefError("hero brief must be a JSON object")
+    out = {}
+    for key in ("headline", "image_prompt", "caption"):
+        v = str(data.get(key) or "").strip()
+        if not v:
+            raise BriefError("hero brief lacks %s" % key)
+        out[key] = v
+    out["sub"] = str(data.get("sub") or "").strip()
+    for key in list(out):
+        out[key] = out[key].replace("—", ", ").replace("–", ", ")
+    if len(out["headline"]) > 90:
+        raise BriefError("headline is %d chars, limit is 90" % len(out["headline"]))
+    return out
+
+
+def final_caption(brief_caption, provider):
+    """Model caption plus the code-owned AI disclosure naming the provider that really made the file."""
+    suffix = " %s (%s)." % (AI_DISCLOSURE, PROVIDER_LABELS.get(provider, provider))
+    base = re.sub(r"\s+", " ", brief_caption).strip().rstrip(".")
+    room = CAPTION_MAX - len(suffix) - 1
+    if len(base) > room:
+        base = base[:room].rstrip(" ,;:")
+    return (base + "." + suffix) if base else suffix.strip()
+
+
+# ---------------------------------------------------------------- adapters
+
+class Adapter(object):
+    name = ""
+    model = ""
+    route = ""
+
+    """Subclasses define generate(brief, out_dir, deadline_s) -> HeroResult."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+
+def _run(argv, timeout, env, cwd=None, input_text=None):
+    p = subprocess.run(argv, input=input_text, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _base_env(extra=()):
+    keep = ("PATH", "HOME", "LANG", "TMPDIR") + tuple(extra)
+    return {k: os.environ[k] for k in keep if k in os.environ}
+
+
+QUOTA_RE = re.compile(r"(quota|usage limit|rate limit|limit reached|exhausted|resets? (at|on|in))", re.I)
+
+
+class ExecImageAdapter(Adapter):
+    """Runs a configured subscription CLI that writes one image file.
+
+    cmd placeholders: {prompt_file}, {out}. With no cmd configured the route cannot be invoked from this host
+    (the Gemini route exists only through Orca on the pro machine, so it ships with no cmd)."""
+
+    def __init__(self, cfg, name, model, route, binary=None):
+        Adapter.__init__(self, cfg)
+        self.name, self.model, self.route, self.binary = name, model, route, binary
+
+    def generate(self, brief, out_dir, deadline_s):
+        cmd = self.cfg.get("cmd")
+        if not cmd:
+            return unavailable(self.name, "not_reachable_from_host",
+                               "no command for this route on the pipeline host (%s)" % self.cfg.get("note", self.route))
+        exe = cmd[0]
+        if not shutil.which(exe):
+            return unavailable(self.name, "not_installed", "%s not on PATH" % exe)
+        os.makedirs(out_dir, exist_ok=True)
+        out = os.path.join(out_dir, "hero-raw.png")
+        pf = os.path.join(out_dir, "hero-prompt.txt")
+        with open(pf, "w") as fh:
+            fh.write(brief["image_prompt"])
+        argv = [a.replace("{prompt_file}", pf).replace("{out}", out) for a in cmd]
+        try:
+            rc, so, se = _run(argv, deadline_s, _base_env(self.cfg.get("allow_env", ())))
+        except subprocess.TimeoutExpired:
+            return error(self.name, "timeout after %ss" % deadline_s)
+        tail = (se or "")[-400:] + (so or "")[-200:] if rc else ""
+        if rc != 0:
+            if QUOTA_RE.search(tail):
+                return unavailable(self.name, "quota", tail.strip()[-200:])
+            return error(self.name, "exit %s: %s" % (rc, tail.strip()[-200:]))
+        if not os.path.isfile(out) or image_size(out) == (None, None):
+            return error(self.name, "command exited 0 but wrote no readable PNG or JPEG")
+        return ok(self.name, out, self.model, self.route, c2pa=has_c2pa(out))
+
+
+class ClaudePostMediaAdapter(Adapter):
+    """claude -p wrote the brief (hero_brief stage); post-media renders the 1600x900 PNG still from it."""
+    name = "claude_post_media"
+    model = "claude (brief) + hyperframes (render)"
+    route = "claude -p brief, post-media stills still-wide"
+
+    def generate(self, brief, out_dir, deadline_s):
+        pm = shutil.which("post-media")
+        if not pm:
+            return unavailable(self.name, "not_installed", "post-media not on PATH")
+        home = tempfile.mkdtemp(prefix="hero-pm-")
+        try:
+            slug = "hero-" + hashlib.sha256(brief["headline"].encode()).hexdigest()[:8]
+            proj = os.path.join(home, slug)
+            os.makedirs(proj)
+            post = {"hook": brief["headline"], "hookSub": brief.get("sub") or None,
+                    "beats": [{"text": brief["headline"], "sub": brief.get("sub") or None}],
+                    "end": {"name": "Max Petrusenko", "url": "medium.com/@maxpetrusenko"},
+                    "still": {"headline": brief["headline"], "footer": brief.get("footer") or "medium.com/@maxpetrusenko"},
+                    "formats": ["1600x900"]}
+            post = json.loads(json.dumps(post), object_pairs_hook=lambda p: {k: v for k, v in p if v is not None})
+            with open(os.path.join(proj, "post.json"), "w") as fh:
+                json.dump(post, fh, indent=2)
+            env = _base_env(("POST_MEDIA_HOME",))
+            env["POST_MEDIA_HOME"] = home
+            try:
+                rc, so, se = _run([pm, "stills", slug, "--formats", "still-wide"], deadline_s, env)
+            except subprocess.TimeoutExpired:
+                return error(self.name, "post-media timeout after %ss" % deadline_s)
+            if rc != 0:
+                return error(self.name, "post-media exit %s: %s" % (rc, (se or so)[-300:].strip()))
+            made = os.path.join(proj, "stills", "%s-1600x900.png" % slug)
+            if not os.path.isfile(made):
+                return error(self.name, "post-media wrote no still at the expected path")
+            os.makedirs(out_dir, exist_ok=True)
+            dest = os.path.join(out_dir, "hero-raw.png")
+            shutil.copyfile(made, dest)
+            return ok(self.name, dest, self.model, self.route, c2pa=False,
+                      detail="typographic card from the brief headline; no generative image model")
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+
+def build_adapters(cfg):
+    """Adapters in config order. Config-disabled entries still appear so the chain logs why they were skipped."""
+    out = []
+    for entry in cfg["providers"]:
+        kind = entry["adapter"]
+        if kind == "gemini_antigravity":
+            a = ExecImageAdapter(entry, entry["name"], "gemini image (Antigravity)", "antigravity via Orca on pro")
+        elif kind == "gpt_codex_imagegen":
+            a = ExecImageAdapter(entry, entry["name"], "gpt image (Codex imagegen)", "codex cli imagegen")
+        elif kind == "claude_post_media":
+            a = ClaudePostMediaAdapter(entry)
+        else:
+            raise ValueError("unknown hero adapter %s" % kind)
+        a.name = entry["name"]
+        out.append((entry, a))
+    return out
+
+
+def load_config(path=None):
+    with open(path or os.path.join(HERE, "hero_providers.json")) as fh:
+        cfg = json.load(fh)
+    names = [p["name"] for p in cfg["providers"]]
+    if len(set(names)) != len(names):
+        raise ValueError("duplicate hero provider names")
+    for p in cfg["providers"]:
+        if not p.get("enabled", True) and not (p.get("disabled_reason") and p.get("reenable_after")):
+            raise ValueError("disabled provider %s needs disabled_reason and reenable_after" % p["name"])
+    return cfg
+
+
+# ---------------------------------------------------------------- chain
+
+def run_chain(cfg, brief, out_dir, deadline_s, adapters=None, on_attempt=None):
+    """Try providers in config order. Returns (result or None, attempts).
+
+    attempts: one dict per provider tried (provider, status, reason, detail). The winning result carries the
+    provider name of the adapter that produced the file; a mismatch with the config entry is an error."""
+    attempts = []
+    pairs = adapters if adapters is not None else build_adapters(cfg)
+    for entry, adapter in pairs:
+        if not entry.get("enabled", True):
+            res = unavailable(entry["name"], "disabled", "%s; re-enable after %s" % (
+                entry.get("disabled_reason"), entry.get("reenable_after")))
+        else:
+            try:
+                res = adapter.generate(brief, out_dir, deadline_s)
+            except Exception as ex:  # an adapter bug must not stop the chain
+                res = error(entry["name"], "adapter raised %s" % ex)
+            if res.status == OK and res.provider != entry["name"]:
+                res = error(entry["name"], "adapter reported provider %s under config entry %s" % (res.provider, entry["name"]))
+        rec = {"provider": entry["name"], "status": res.status, "reason": res.reason, "detail": res.detail}
+        attempts.append(rec)
+        if on_attempt:
+            on_attempt(rec)
+        if res.status == OK:
+            return res, attempts
+    return None, attempts
+
+
+def write_hero(pkg, res, brief, rights_basis=None, now=None):
+    """Move the image to assets/hero.<ext>, write the sidecar. Returns the sidecar dict."""
+    with open(res.path, "rb") as fh:
+        ext = ".jpg" if fh.read(2) == b"\xff\xd8" else ".png"
+    rel = "%s/hero%s" % (HERO_REL_DIR, ext)
+    dest = os.path.join(pkg, rel)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.copyfile(res.path, dest)
+    w, h = image_size(dest)
+    side = {
+        "file": rel,
+        "provider": res.provider,
+        "model": res.model,
+        "route": res.route,
+        "prompt": brief["image_prompt"],
+        "headline": brief["headline"],
+        "created_at": (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sha256": sha256_file(dest),
+        "width": w,
+        "height": h,
+        "caption": final_caption(brief["caption"], res.provider),
+        "ai_generated": True,
+        "rights_basis": rights_basis or "ai_generated_by_author_subscription_account",
+        "c2pa": res.c2pa,
+    }
+    with open(os.path.join(pkg, SIDECAR_REL), "w") as fh:
+        json.dump(side, fh, indent=2)
+        fh.write("\n")
+    return side
+
+
+# ---------------------------------------------------------------- article insertion
+
+def strip_hero(markdown):
+    """The article without its hero block (image line for assets/hero.* plus the italic caption after it)."""
+    lines = markdown.split("\n")
+    cleaned, i = [], 0
+    while i < len(lines):
+        if re.match(r"^!\[[^\]]*\]\(assets/hero\.(png|jpg)\)\s*$", lines[i].strip()):
+            i += 1
+            while i < len(lines) and not lines[i].strip():
+                i += 1
+            if i < len(lines) and lines[i].strip().startswith("*") and lines[i].strip().endswith("*"):
+                i += 1
+            while i < len(lines) and not lines[i].strip() and cleaned and not cleaned[-1].strip():
+                i += 1
+            continue
+        cleaned.append(lines[i])
+        i += 1
+    return "\n".join(cleaned)
+
+
+def insert_hero(markdown, side, alt=None):
+    """Put the image and its caption under the title (and subtitle). Replaces an earlier hero block."""
+    img = "![%s](%s)" % (alt or side["headline"], side["file"])
+    cap = "*%s*" % side["caption"]
+    lines = strip_hero(markdown).split("\n")
+    at = 0
+    for idx, ln in enumerate(lines):
+        if ln.startswith("# "):
+            at = idx + 1
+            j = at
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines) and re.match(r"^#{2,3}\s", lines[j]):
+                at = j + 1
+            break
+    block = ["", img, "", cap]
+    new = lines[:at] + block + ([""] if at < len(lines) and lines[at].strip() else []) + lines[at:]
+    return "\n".join(new)

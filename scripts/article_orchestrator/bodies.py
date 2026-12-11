@@ -8,6 +8,14 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import time
+
+try:
+    from . import hero, model_call
+except ImportError:  # pragma: no cover
+    import hero
+    import model_call
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -189,9 +197,63 @@ def raise_malformed(msg):
     raise model_call.Malformed(msg)
 
 
+def hero_brief(ctx):
+    name, _ = current_article(ctx.pkg)
+    if not name:
+        return {"ok": False, "reason": "no_article_for_hero_brief"}
+    prompt = fill(prompt_for(ctx), article=read(ctx, name))
+    res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("hero_brief", FAKE_HERO_BRIEF))
+    try:
+        brief = hero.parse_brief(res.text)
+    except hero.BriefError as ex:
+        raise_malformed(str(ex))
+    write(ctx, hero.BRIEF_REL, json.dumps(brief, indent=2) + "\n")
+    return {"model": res}
+
+
+def hero_image(ctx):
+    """Provider chain (hero_providers.json order), sidecar, hero block in the article. The article hash changes,
+    so stages.json sets regate: pre_review_gate on this stage."""
+    try:
+        brief = json.loads(read(ctx, hero.BRIEF_REL))
+        cfg = hero.load_config(ctx.runner.hero_config)
+    except (ValueError, OSError) as ex:
+        return {"ok": False, "reason": "hero_config_or_brief_unreadable: %s" % ex}
+    t0 = time.monotonic()
+    log_state = {"n": 0}
+
+    def on_attempt(rec):
+        log_state["n"] += 1
+        st = "ok" if rec["status"] == "ok" else "failed"
+        ctx.rows.append(st)
+        ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(), seconds=0.0,
+                           status=st, provider=rec["provider"],
+                           reason=None if st == "ok" else ("%s:%s %s" % (rec["status"], rec["reason"], rec["detail"]))[:300],
+                           input_hash=getattr(ctx, "input_hash", None))
+    adapters = ctx.runner.hero_adapters(cfg)
+    work = os.path.join(ctx.pkg, "assets", ".hero-work")
+    res, attempts = hero.run_chain(cfg, brief, work, max(5.0, ctx.deadline - time.monotonic() - 5), adapters=adapters,
+                                   on_attempt=on_attempt)
+    if res is None:
+        return {"ok": False, "reason": "hero_no_provider: " + "; ".join(
+            "%s=%s:%s" % (a["provider"], a["status"], a["reason"]) for a in attempts)}
+    side = hero.write_hero(ctx.pkg, res, brief)
+    shutil.rmtree(work, ignore_errors=True)
+    name, _ = current_article(ctx.pkg)
+    if not name:
+        return {"ok": False, "reason": "no_article_to_attach_hero"}
+    write(ctx, name, hero.insert_hero(read(ctx, name), side))
+    return {"hero_provider": side["provider"], "seconds": round(time.monotonic() - t0, 1)}
+
+
+def hero_gate(ctx):
+    return _node_gate(ctx, ["--phase", "hero"], "evals/hero-gate.json")
+
+
 REAL = {"pick": pick, "pre_review_gate": pre_review_gate, "package_gate": package_gate, "preview": preview,
-        "write_v1": write_v1, "strategy_brief": strategy_brief, "gate_fix": gate_fix}
-NOT_CONFIGURED = ("intake", "research", "hero_brief", "hero_image", "judge", "revise", "verify_score")
+        "write_v1": write_v1, "strategy_brief": strategy_brief, "gate_fix": gate_fix, "hero_brief": hero_brief,
+        "hero_image": hero_image, "hero_gate": hero_gate}
+NOT_CONFIGURED = ("intake", "research", "judge", "revise", "verify_score")
 
 
 # ------------------------------------------------------------- dry run
@@ -202,6 +264,11 @@ FAKE_ARTICLE = ("# A Fake Title For The Dry Run\n\nThe city kept its ledgers in 
 FAKE_STRATEGY = ("=== brief.yaml ===\nreader: operators\nstance: fake thesis for the dry run, not a real stance\n"
                  "outline: [open on the drawer, the turning point, the practical rule]\n=== claim-ledger.yaml ===\n"
                  "- id: c1\n  claim: fake claim for the dry run\n  status: verified\n  support: https://example.invalid/c1\n")
+
+
+FAKE_HERO_BRIEF = json.dumps({"headline": "Who holds the pen when the figure changes", "sub": "A rule for reading any ledger",
+                              "image_prompt": "A quiet desk with a closed ledger and a single pen, soft daylight, no text.",
+                              "caption": "A closed ledger and a pen on a desk, drawn for this article."})
 
 
 def fake_fixed(article):
@@ -246,6 +313,29 @@ def dry_generic(ctx):
     return {"dry_placeholder": True}
 
 
+def dry_hero_image(ctx):
+    """Offline: a solid PNG under the provider name dry_run, plus the sidecar and the article block."""
+    brief = json.loads(read(ctx, hero.BRIEF_REL) or json.dumps(json.loads(FAKE_HERO_BRIEF)))
+    work = os.path.join(ctx.pkg, "assets", ".hero-work")
+    os.makedirs(work, exist_ok=True)
+    raw = os.path.join(work, "hero-raw.png")
+    hero.write_png(raw, 1600, 900)
+    res = hero.ok("dry_run", raw, "none", "dry run placeholder", c2pa=False)
+    side = hero.write_hero(ctx.pkg, res, brief)
+    shutil.rmtree(work, ignore_errors=True)
+    name, _ = current_article(ctx.pkg)
+    if name:
+        write(ctx, name, hero.insert_hero(read(ctx, name), side))
+    return {"dry_placeholder": True}
+
+
+def dry_hero_gate(ctx):
+    name, h = current_article(ctx.pkg)
+    write(ctx, "evals/hero-gate.json", json.dumps({"phase": "hero", "ok": True, "articleFile": name, "articleHash": h,
+                                                    "dryRun": True, "failed": [], "checks": []}, indent=2) + "\n")
+    return {"article_hash": h}
+
+
 DRY = dict(REAL)
 DRY.update({"pick": dry_pick, "pre_review_gate": dry_gate, "package_gate": dry_package_gate,
-            "preview": dry_generic})
+            "preview": dry_generic, "hero_image": dry_hero_image, "hero_gate": dry_hero_gate})
