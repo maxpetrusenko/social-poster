@@ -17,6 +17,7 @@ import type {
   XHistoryEntry,
   XPostInput,
   XPostKind,
+  XRuleEval,
 } from "./types";
 
 const DAY_MS = 86_400_000;
@@ -56,6 +57,8 @@ export type EvaluateOptions = {
   /** epoch ms */
   now: number;
   lints?: Record<string, LintFn>;
+  /** Telemetry sink: one entry per rule, appended in rule order. Never changes the verdict. */
+  trace?: XRuleEval[];
 };
 
 const KNOWN_TYPES = new Set([
@@ -93,7 +96,14 @@ export function evaluateXPost(input: XPostInput, options: EvaluateOptions): XGat
   const { config, now } = options;
   const lints = options.lints ?? DEFAULT_LINTS;
   const phase = input.phase ?? "publish";
-  if (!appliesToAccount(config, input)) return { verdict: "pass", failures: [], warnings: [] };
+  const trace = options.trace;
+  const note = (rule_id: string, outcome: XRuleEval["outcome"], reason?: XRuleEval["reason"]) => {
+    if (trace) trace.push(reason ? { rule_id, outcome, reason } : { rule_id, outcome });
+  };
+  if (!appliesToAccount(config, input)) {
+    for (const rule of config.rules) note(rule.id, "skipped", "account");
+    return { verdict: "pass", failures: [], warnings: [] };
+  }
   const scheduled = input.scheduledAt ? Date.parse(input.scheduledAt) : NaN;
   // Schedule phase judges the slot. Publish phase judges the real publish time, except quiet_hours (see below).
   const at = phase === "schedule" && Number.isFinite(scheduled) ? scheduled : now;
@@ -103,16 +113,32 @@ export function evaluateXPost(input: XPostInput, options: EvaluateOptions): XGat
   const warnings: XGateIssue[] = [];
 
   for (const rule of config.rules) {
-    if (rule.runtimes && !rule.runtimes.includes("ts")) continue;
-    if (rule.kinds && !rule.kinds.includes(input.kind)) continue;
-    if (rule.phases && !rule.phases.includes(phase)) continue;
-    if (Array.isArray(rule.lanes) && !(input.lane && (rule.lanes as string[]).includes(input.lane))) continue;
+    if (rule.runtimes && !rule.runtimes.includes("ts")) {
+      note(rule.id, "skipped", "runtime");
+      continue;
+    }
+    if (rule.kinds && !rule.kinds.includes(input.kind)) {
+      note(rule.id, "skipped", "kind");
+      continue;
+    }
+    if (rule.phases && !rule.phases.includes(phase)) {
+      note(rule.id, "skipped", "phase");
+      continue;
+    }
+    if (Array.isArray(rule.lanes) && !(input.lane && (rule.lanes as string[]).includes(input.lane))) {
+      note(rule.id, "skipped", "lane");
+      continue;
+    }
 
     if (!KNOWN_TYPES.has(rule.type)) {
       warnings.push({ rule_id: "gate_error", detail: `rule ${rule.id}: unknown rule type "${rule.type}", skipped` });
+      note(rule.id, "skipped", "unknown_type");
       continue;
     }
-    if (rule.type === "quiet_hours" && phase === "publish" && input.slotApproved) continue;
+    if (rule.type === "quiet_hours" && phase === "publish" && input.slotApproved) {
+      note(rule.id, "skipped", "slot_approved");
+      continue;
+    }
 
     let details: string[];
     try {
@@ -124,10 +150,13 @@ export function evaluateXPost(input: XPostInput, options: EvaluateOptions): XGat
         rule_id: "gate_error",
         detail: `rule ${rule.id}: ${error instanceof Error ? error.message : String(error)}, skipped`,
       });
+      note(rule.id, "skipped", "error");
       continue;
     }
-    const sink = rule.severity === "warn" ? warnings : failures;
+    const warnOnly = rule.severity === "warn";
+    const sink = warnOnly ? warnings : failures;
     for (const detail of details) sink.push({ rule_id: rule.id, detail });
+    note(rule.id, details.length === 0 ? "pass" : warnOnly ? "warn" : "block");
   }
 
   return { verdict: failures.length > 0 ? "block" : "pass", failures, warnings };

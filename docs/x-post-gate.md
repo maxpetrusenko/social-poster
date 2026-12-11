@@ -43,3 +43,21 @@ History comes from the SMM SQLite (`--db`, `SMM_DB_PATH`) and the Hermes ledger 
 ## Keeping the two engines in sync
 
 `scripts/sync-x-post-rules.sh` copies the rules and `config/x-post-gate-vectors.json` to `~/.hermes/config/` on the mini and checks the hashes. The vectors run in vitest and in `test_x_post_gate.py`; both engines must give the same pass or block and the same rule ids.
+
+## Rule telemetry
+
+`decisions.jsonl` only holds blocks and warns, so a rule that always passes looks the same as one that never runs. Every gate run now also appends one row to `rule_evals.jsonl` (next to `decisions.jsonl` on the mini; for the app set `X_POST_GATE_EVALS=/path/rule_evals.jsonl`, unset means off):
+
+    {"ts":"2026-12-11T18:00:00+00:00","kind":"reply","phase":"publish","mode":"enforce","verdict":"pass",
+     "rules":[["near_duplicate","pass"],["style_lowercase","skipped","kind"],["reply_hourly_cap","block"]]}
+
+Outcomes: `pass`, `warn`, `block` (the rule ran) and `skipped` with a reason (`runtime`, `kind`, `phase`, `lane`, `account`, `unknown_type`, `slot_approved`, `error`). Rule ids and outcomes only, no post text. Telemetry is best effort and never changes a verdict; the `decisions.jsonl` format is unchanged.
+
+Report (evaluations = pass + warn + block; skipped is shown separately; rules in the rules file that never appear show 0):
+
+    python3 x_post_gate_evals.py report [--days 30] [--json] [--file PATH] [--rules PATH]     # mini
+    npm run x-post-gate-report -- --file PATH [--days 30] [--json] [--rules PATH]             # app
+
+Pruning hint: `evals > 0, warns = 0, blocks = 0` over a long window = runs and always passes; `evals = 0` = never runs (check its `kinds`, `phases`, `lanes`).
+
+The Python gate is not in git on the mini. The patched `x_post_gate.py`, the new `x_post_gate_evals.py` and their tests live in `scripts/hermes-mirror/` with `x_post_gate.py.diff` against the file on the mini as of 2026-12-11; copy them to `~/.hermes/scripts/` to deploy.

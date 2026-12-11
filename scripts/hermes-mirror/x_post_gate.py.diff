@@ -1,0 +1,112 @@
+--- a/.hermes/scripts/x_post_gate.py	2026-12-11 14:20:57
++++ b/.hermes/scripts/x_post_gate.py	2026-12-11 14:21:15
+@@ -342,10 +342,19 @@
+     return target in [own] + [_handle(a) for a in aliases if isinstance(a, str)]
+ 
+ 
+-def evaluate(inp: dict, config: dict, history: list, now_ms: float, lints: Optional[dict] = None) -> dict:
++def _note(trace: Optional[list], rule_id: str, outcome: str, reason: Optional[str] = None) -> None:
++    """Per-rule telemetry: append (rule_id, outcome, reason) to the caller's trace list. Never alters a verdict."""
++    if trace is not None:
++        trace.append((rule_id, outcome, reason))
++
++
++def evaluate(inp: dict, config: dict, history: list, now_ms: float, lints: Optional[dict] = None,
++             trace: Optional[list] = None) -> dict:
+     lints = DEFAULT_LINTS if lints is None else lints
+     phase = inp.get("phase") or "publish"
+     if not applies_to_account(config, inp):
++        for rule in config["rules"]:
++            _note(trace, rule["id"], "skipped", "account")
+         return {"verdict": "pass", "failures": [], "warnings": []}
+     scheduled = parse_iso_ms(inp["scheduledAt"]) if inp.get("scheduledAt") else None
+     # Schedule phase judges the slot; publish judges the real time, except quiet_hours (slot_at, skipped when slotApproved).
+@@ -356,27 +365,36 @@
+     failures, warnings = [], []
+     for rule in config["rules"]:
+         if rule.get("runtimes") and "py" not in rule["runtimes"]:
++            _note(trace, rule["id"], "skipped", "runtime")
+             continue
+         if rule.get("kinds") and inp["kind"] not in rule["kinds"]:
++            _note(trace, rule["id"], "skipped", "kind")
+             continue
+         if rule.get("phases") and phase not in rule["phases"]:
++            _note(trace, rule["id"], "skipped", "phase")
+             continue
+         if isinstance(rule.get("lanes"), list) and not (inp.get("lane") and inp["lane"] in rule["lanes"]):
++            _note(trace, rule["id"], "skipped", "lane")
+             continue
+         if rule.get("type") not in KNOWN_TYPES:
+             warnings.append({"rule_id": "gate_error", "detail": f'rule {rule["id"]}: unknown rule type "{rule.get("type")}", skipped'})
++            _note(trace, rule["id"], "skipped", "unknown_type")
+             continue
+         if rule["type"] == "quiet_hours" and phase == "publish" and inp.get("slotApproved"):
++            _note(trace, rule["id"], "skipped", "slot_approved")
+             continue
+         rule_ctx = dict(ctx, at=slot_at) if rule["type"] == "quiet_hours" else ctx
+         try:
+             details = _run_rule(rule, inp, rule_ctx)
+         except Exception as exc:  # noqa: BLE001 - a broken rule is a config problem: warn, never block
+             warnings.append({"rule_id": "gate_error", "detail": f'rule {rule["id"]}: {exc}, skipped'})
++            _note(trace, rule["id"], "skipped", "error")
+             continue
+-        sink = warnings if rule.get("severity") == "warn" else failures
++        warn_only = rule.get("severity") == "warn"
++        sink = warnings if warn_only else failures
+         for detail in details:
+             sink.append({"rule_id": rule["id"], "detail": detail})
++        _note(trace, rule["id"], ("warn" if warn_only else "block") if details else "pass")
+     return {"verdict": "block" if failures else "pass", "failures": failures, "warnings": warnings}
+ 
+ 
+@@ -561,7 +579,7 @@
+ 
+ 
+ def check(inp: dict, now_ms: Optional[float] = None, config: Optional[dict] = None, smm: bool = False,
+-          ledger_path: Optional[Path] = None) -> dict:
++          ledger_path: Optional[Path] = None, trace: Optional[list] = None) -> dict:
+     errors: list = []
+     if config is None:
+         cfg, errors = load_config_safe()
+@@ -571,7 +589,7 @@
+     history = read_ledger(ledger_path, now - history_window_ms(cfg))
+     if smm:
+         history += read_smm_history(int(history_window_ms(cfg) / 3_600_000))
+-    verdict = evaluate(inp, cfg, history, now)
++    verdict = evaluate(inp, cfg, history, now, trace=trace)
+     for detail in errors:
+         verdict["warnings"].append({"rule_id": "gate_error", "detail": detail})
+     return verdict
+@@ -589,12 +607,14 @@
+     if mode == "off":
+         return {"verdict": "pass", "failures": [], "warnings": [], "mode": "off"}
+     inp = {"kind": kind, "text": text, "media": media, "lane": lane or None, "author": author or None, "phase": "publish"}
++    trace: list = []
+     try:
+-        verdict = check(inp, smm=smm)
++        verdict = check(inp, smm=smm, trace=trace)
+     except Exception as exc:  # noqa: BLE001 - infra failure: fail open, loudly
+         print(f"x-post-gate: gate error, failing open: {exc}", file=sys.stderr)
+         verdict = {"verdict": "pass", "failures": [], "warnings": [{"rule_id": "gate_error", "detail": str(exc)[:200]}]}
+     verdict["mode"] = mode
++    _record_evals(inp, verdict, mode, trace)
+     if verdict["verdict"] == "block":
+         _log_decision(inp, verdict)
+         if mode == "enforce":
+@@ -602,6 +622,16 @@
+     return verdict
+ 
+ 
++def _record_evals(inp: dict, verdict: dict, mode: str, trace: list) -> None:
++    """Append one rule_evals.jsonl row (rule ids and outcomes only, no post text). Best effort: never raises, never
++    changes the verdict. Lives next to decisions.jsonl; tests that repoint DECISIONS repoint this too."""
++    try:
++        import x_post_gate_evals as E
++        E.append_row(DECISIONS.with_name(E.FILENAME), inp, verdict["verdict"], mode, trace)
++    except Exception:  # noqa: BLE001 - telemetry must not break publishing
++        pass
++
++
+ def _log_decision(inp: dict, verdict: dict) -> None:
+     try:
+         DECISIONS.parent.mkdir(parents=True, exist_ok=True)
