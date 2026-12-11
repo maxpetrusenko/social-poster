@@ -192,7 +192,10 @@ class F2Origin(unittest.TestCase):
         self.assertTrue(rep["ok"], rep)
         self.assertEqual(rep["counts"]["usable_by_origin"], {"route_output:reddit": 2, "web_fetch": 2})
         rep = self.gate(route + [web_src(0)], dict(REAL, min_sources=4, min_domains=1, max_route_output_share=1.0))
-        self.assertTrue(rep["ok"], rep)
+        self.assertFalse(rep["ok"], rep)  # a share above the code ceiling is clamped: route output cannot fill the gate alone
+        self.assertEqual(rep["counts"]["max_route_output_share"], research.MAX_ROUTE_OUTPUT_SHARE)
+        rep = self.gate(route + [web_src(0)], dict(REAL, min_sources=4, min_domains=1, max_route_output_share=0.25))
+        self.assertEqual(rep["counts"]["route_output_cap"], 1)  # lowering is allowed
 
     def test_one_platform_cannot_satisfy_the_gate_alone(self):
         rep = self.gate([route_src(i, "reddit") for i in range(30)], dict(REAL, min_sources=20, min_domains=1))
@@ -209,6 +212,37 @@ class F2Origin(unittest.TestCase):
         self.assertEqual(rep["counts"]["usable_by_origin"], {"route_output:reddit": 2, "web_fetch": 2})
         with open(os.path.join(d, research.SOURCES_REL)) as fh:
             self.assertEqual([x["snapshot_origin"] for x in json.load(fh)["sources"]], ["route_output:reddit"] * 2 + ["web_fetch"] * 2)
+
+    def test_load_config_clamps_a_share_above_the_ceiling_and_says_so(self):
+        cfg = config()
+        cfg["gate"]["max_route_output_share"] = 1
+        p = tempfile.mktemp(suffix=".json")
+        put(p, json.dumps(cfg))
+        self.addCleanup(os.unlink, p)
+        with self.assertLogs("article_orchestrator.research", "WARNING"):
+            out = research.load_config(p)
+        self.assertEqual(out["gate"]["max_route_output_share"], research.MAX_ROUTE_OUTPUT_SHARE)
+        self.assertTrue(any("clamped" in n for n in out["config_notes"]))
+        self.assertLess(research.MAX_ROUTE_OUTPUT_SHARE, 1)
+
+    def test_a_dry_run_origin_never_passes_a_real_gate(self):
+        s = web_src(0)
+        s["snapshot_origin"] = "dry_run"
+        s["snapshot"]["method"] = "dry_run"
+        self.assertIn("snapshot_origin_dry_run_not_allowed", research.validate_source(s, 20, None, None, 6))
+        self.assertEqual(research.validate_source(s, 20, None, None, 6, allow_dry=True), [])
+        d = tempfile.mkdtemp(prefix="dry-")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        research.write_sources(d, {"schema": research.SCHEMA, "partial": False,
+                                  "sources": research.number_sources([dict(s, url=s["url"].replace("0", str(i)), requested_url=s["url"].replace("0", str(i)),
+                                                                           redirect_chain=[s["url"].replace("0", str(i))]) for i in range(4)])})
+        with open(os.path.join(d, research.SOURCES_REL)) as fh:
+            stored = json.load(fh)["sources"]
+        for x in stored:
+            self.assertEqual(x["snapshot_origin"], "dry_run")
+        gate = {"gate": dict(REAL, min_quote_chars=20, min_quote_words=6, min_sources=4, min_domains=1)}
+        self.assertFalse(research.gate_package(d, gate)["ok"])
+        self.assertTrue(research.gate_package(d, gate, allow_dry=True)["ok"])
 
     def test_the_shipped_config_carries_the_share_and_rejects_nonsense(self):
         self.assertEqual(research.load_config()["gate"]["max_route_output_share"], 0.5)
@@ -440,29 +474,52 @@ class G4G5G6Deep(unittest.TestCase):
         res, _ = self.run_deep({"signed_in": True, "consent": False})
         self.assertNotEqual(res.reason, "consent_required")  # an explicit false still goes on
 
-    def test_g6_the_lease_is_released_when_acquire_times_out(self):
+    def timing_out(self, acquire_out="", status=None, status_rc=0):
         class TimingOut(LeaseScript):
+            workers = []
+
             def __call__(self, argv, t, env=None, **kw):
                 if os.path.basename(argv[0]) == "research-lease" and argv[1] == "acquire":
                     self.calls.append(("research-lease", list(argv[1:]), t))
-                    raise procutil.ProcTimeout("timeout", json.dumps({"ok": True, "lease_id": "leaseTO1"}), "", 20.0)
+                    TimingOut.workers.append(argv[argv.index("--worker") + 1])
+                    raise procutil.ProcTimeout("timeout", acquire_out, "", 20.0)
                 if os.path.basename(argv[0]) == "research-lease" and argv[1] == "status":
                     self.calls.append(("research-lease", list(argv[1:]), t))
-                    return 0, json.dumps({"leases": [{"worker": "medium-deep-research", "lease_id": "leaseSTATUS"}, {"worker": "other", "lease_id": "x"}]}), ""
+                    if isinstance(status, Exception):
+                        raise status
+                    return status_rc, (status(TimingOut.workers[-1]) if callable(status) else status or ""), ""
                 return LeaseScript.__call__(self, argv, t, env, **kw)
-        res, sc = self.run_deep(SIGNED_IN, TimingOut)
+        return TimingOut
+
+    def test_g6_the_lease_is_released_when_acquire_times_out(self):
+        res, sc = self.run_deep(SIGNED_IN, self.timing_out(json.dumps({"ok": True, "lease_id": "leaseTO1"})))
         self.assertEqual(res.status, research.TIMEOUT)
         self.assertIn(["release", "leaseTO1"], [c[1] for c in sc.calls])  # the id in the killed command's output
-        # no id in the output: ask status, release only this worker's lease
-        class NoId(TimingOut):
-            def __call__(self, argv, t, env=None, **kw):
-                if os.path.basename(argv[0]) == "research-lease" and argv[1] == "acquire":
-                    self.calls.append(("research-lease", list(argv[1:]), t))
-                    raise procutil.ProcTimeout("timeout", "", "", 20.0)
-                return TimingOut.__call__(self, argv, t, env, **kw)
-        res, sc = self.run_deep(SIGNED_IN, NoId)
-        rel = [c[1] for c in sc.calls if c[1][0] == "release"]
-        self.assertEqual(rel, [["release", "leaseSTATUS"]])
+
+    def test_g6_with_no_id_only_this_runs_lease_is_released(self):
+        mine = lambda w: json.dumps({"leases": [{"worker": w, "lease_id": "leaseMINE"},  # noqa: E731
+                                               {"worker": "medium-deep-research", "lease_id": "leaseOLD"},
+                                               {"worker": w + "x", "lease_id": "leaseOTHER"}]})
+        res, sc = self.run_deep(SIGNED_IN, self.timing_out("", mine))
+        self.assertEqual([c[1] for c in sc.calls if c[1][0] == "release"], [["release", "leaseMINE"]])
+        self.assertNotIn("lease_state_unknown", res.extra)
+        workers = []
+        for _ in range(2):
+            cls = self.timing_out("", mine)
+            self.run_deep(SIGNED_IN, cls)
+            workers.append(cls.workers[-1])
+        self.assertNotEqual(workers[0], workers[1])  # the worker name is unique per run
+        self.assertTrue(all(w.startswith("medium-deep-research-") for w in workers))
+
+    def test_g6_an_unreadable_status_is_recorded_not_silent(self):
+        for kind in ("garbage", "shape", "rc", "raise"):
+            cls = {"garbage": self.timing_out("", "not json"), "shape": self.timing_out("", json.dumps({"x": 1})),
+                   "rc": self.timing_out("", json.dumps({"leases": []}), 3), "raise": self.timing_out("", OSError("boom"))}[kind]
+            with self.assertLogs("article_orchestrator.research", "WARNING"):
+                res, sc = self.run_deep(SIGNED_IN, cls)
+            self.assertIs(res.extra.get("lease_state_unknown"), True, kind)
+            self.assertIn("lease_state_unknown", res.detail, kind)
+            self.assertEqual([c for c in sc.calls if c[1][0] == "release"], [], kind)
 
 
 class CodeOptIn(unittest.TestCase):

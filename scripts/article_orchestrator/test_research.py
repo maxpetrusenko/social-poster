@@ -939,7 +939,7 @@ class StageWiring(TmpCase):
 
     def test_dry_run_default_graph_passes_through_both_gates(self):
         self.assertEqual(self.dry().run()["status"], "ok")
-        rep = research.gate_package(self.pkg, research.load_config())
+        rep = research.gate_package(self.pkg, research.load_config(), allow_dry=True)  # a dry-run package
         self.assertTrue(rep["ok"], rep)
 
 

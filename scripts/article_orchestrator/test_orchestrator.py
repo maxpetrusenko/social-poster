@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime
@@ -781,14 +782,24 @@ class ErrorClassification(TmpCase):
         self.assertIn("min_chars", json.dumps(g["stages"]["write_v1"]))
 
     def test_a_slow_sibling_logging_after_the_failing_stage_does_not_hide_its_row(self):
-        """Regression for a CI flake: with hero_brief finishing after write_v1 failed, the log's last row is hero_brief's."""
+        """Regression for a CI flake: with hero_brief logging after write_v1 failed, the log's last row is hero_brief's. The
+        order is forced by an Event set when write_v1's failure row is written (no sleep, no timing)."""
         g = default_graph()
         real = bodies.DRY["hero_brief"]
+        failed_logged = threading.Event()
 
-        def slow_hero(ctx):
-            time.sleep(0.4)
+        def hero_after_failure(ctx):
+            self.assertTrue(failed_logged.wait(10))
             return real(ctx)
-        r = self.dry(g, fake_texts={"write_v1": "Sure, here is your article."}, body_overrides={"hero_brief": slow_hero})
+        r = self.dry(g, fake_texts={"write_v1": "Sure, here is your article."}, body_overrides={"hero_brief": hero_after_failure})
+        orig = r.log_row
+
+        def log_row(sid, invocation, **f):
+            out = orig(sid, invocation, **f)
+            if sid == "write_v1" and f.get("status") == "failed":
+                failed_logged.set()
+            return out
+        r.log_row = log_row
         self.assertEqual(r.run()["status"], "failed")
         rows = log_rows(self.pkg)
         self.assertEqual(rows[-1]["stage"], "hero_brief")  # the old assertion would have read this row

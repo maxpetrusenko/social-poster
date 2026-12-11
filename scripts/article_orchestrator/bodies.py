@@ -204,7 +204,7 @@ def research_gate(ctx):
         cfg = research_mod.load_config(ctx.runner.research_config)
     except (OSError, ValueError, research_mod.ResearchConfigError) as ex:
         return {"ok": False, "reason": "research_config_unreadable: %s" % ex}
-    rep = research_mod.gate_package(ctx.pkg, cfg)
+    rep = research_mod.gate_package(ctx.pkg, cfg, allow_dry=bool(ctx.runner.dry_run))
     extra = {"sources_sha256": rep["sourcesSha256"], "snapshots_sha256": rep.get("snapshotsSha256"), "reasons": rep["reasons"],
              "counts": rep.get("counts"),
              "partial": rep.get("partial")}

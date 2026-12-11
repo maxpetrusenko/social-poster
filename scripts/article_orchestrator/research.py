@@ -27,6 +27,7 @@ import shutil
 import threading
 import time
 import urllib.parse
+import uuid
 
 try:
     from . import procutil, urlpolicy, web_fetch
@@ -65,6 +66,7 @@ GEMINI_APP_URL = "https://gemini.google.com/app"
 # while this constant is False, so `--research-config` cannot turn the provider on.
 GEMINI_CODE_OPT_IN = False
 GEMINI_OPT_IN_REASON = "config_enable_ignored_no_code_opt_in"
+MAX_ROUTE_OUTPUT_SHARE = 0.5  # ceiling for gate.max_route_output_share: config can lower it, never raise it, so route output cannot fill the gate alone
 GATE_DEFAULTS = {"min_quote_words": 12, "max_route_output_share": 0.5}  # repo choices, see README
 log = logging.getLogger("article_orchestrator.research")
 
@@ -113,6 +115,11 @@ def load_config(path=None):
     sh = g.get("max_route_output_share")
     if not isinstance(sh, (int, float)) or isinstance(sh, bool) or not (0 <= sh <= 1):
         raise ResearchConfigError("gate.max_route_output_share must be a number in [0, 1]")
+    if sh > MAX_ROUTE_OUTPUT_SHARE:
+        msg = "gate.max_route_output_share %s is above the code ceiling %s and is clamped" % (sh, MAX_ROUTE_OUTPUT_SHARE)
+        log.warning(msg)
+        cfg.setdefault("config_notes", []).append(msg)
+        g["max_route_output_share"] = MAX_ROUTE_OUTPUT_SHARE
     names = [p["name"] for p in cfg.get("providers", [])]
     if not names or len(set(names)) != len(names):
         raise ResearchConfigError("providers missing or duplicate names")
@@ -413,7 +420,7 @@ def snapshot_problems(s, pkg=None):
     return out
 
 
-def origin_problems(s, text):
+def origin_problems(s, text, allow_dry=False):
     """Problems of the snapshot_origin evidence rule. `snapshot_origin` is written by code only: `web_fetch` (the page was
     fetched by web_fetch.fetch_page) or `route_output:<route>` (the text is what a fleet route returned; NOT an independent
     re-fetch, see the README). For route_output the URL must be an item URL of the platform's pattern and the quote a proper
@@ -425,7 +432,9 @@ def origin_problems(s, text):
     q = norm_ws(s.get("quote") if isinstance(s.get("quote"), str) else "")
     if not isinstance(origin, str) or not origin:
         return ["snapshot_origin_missing"]
-    if origin == "dry_run":
+    if origin == "dry_run":  # only a dry-run runner's gate accepts it; a real run never does
+        if not allow_dry:
+            return ["snapshot_origin_dry_run_not_allowed"]
         return [] if method == "dry_run" else ["snapshot_origin_mismatch"]
     if origin.startswith("route_output:"):
         platform = origin.split(":", 1)[1]
@@ -463,7 +472,7 @@ def origin_problems(s, text):
     return out
 
 
-def validate_source(s, min_quote_chars=20, now=None, pkg=None, min_quote_words=None):
+def validate_source(s, min_quote_chars=20, now=None, pkg=None, min_quote_words=None, allow_dry=False):
     """Problem codes for one source dict (empty list = usable). Evidence: see snapshot_problems; `pkg` None checks an adapter
     result whose snapshot is still in memory, a package dir checks the stored snapshot file."""
     bad = []
@@ -504,21 +513,21 @@ def validate_source(s, min_quote_chars=20, now=None, pkg=None, min_quote_words=N
     bad.extend(snap_bad)
     if not snap_bad or snap_bad == ["quote_not_in_snapshot"]:
         text, _ = snapshot_text(s, pkg)
-        bad.extend(origin_problems(s, text))
+        bad.extend(origin_problems(s, text, allow_dry))
         if isinstance(q, str) and q.strip() and text is not None and web_fetch.quote_is_boilerplate(q, text):
             bad.append("quote_boilerplate")
     else:
-        bad.extend(origin_problems(s, None))
+        bad.extend(origin_problems(s, None, allow_dry))
     return bad
 
 
 def gate_params(gate_cfg):
     """(min quote chars, min quote words, max share of the source minimum that route-output sources may fill)."""
     return (gate_cfg["min_quote_chars"], gate_cfg.get("min_quote_words", GATE_DEFAULTS["min_quote_words"]),
-            gate_cfg.get("max_route_output_share", GATE_DEFAULTS["max_route_output_share"]))
+            min(float(gate_cfg.get("max_route_output_share", GATE_DEFAULTS["max_route_output_share"])), MAX_ROUTE_OUTPUT_SHARE))
 
 
-def check_sources(doc, gate_cfg, now=None, pkg=None):
+def check_sources(doc, gate_cfg, now=None, pkg=None, allow_dry=False):
     """The research_sources gate over a parsed sources document. Returns {ok, reasons[], failures{reason: [source ids]},
     counts{}}. Reason codes: sources_not_a_list, too_few_sources, too_few_domains, duplicate_canonical_url and every
     code of validate_source. Only a source with no problem counts toward the minimums, so one without a verified snapshot
@@ -535,7 +544,7 @@ def check_sources(doc, gate_cfg, now=None, pkg=None):
     seen, web_domains, route_domains, by_origin, web_usable, route_usable = {}, set(), [], {}, 0, 0
     for i, s in enumerate(srcs):
         sid = (s.get("id") if isinstance(s, dict) else None) or "#%d" % (i + 1)
-        probs = validate_source(s, mq_chars, now, pkg, mq_words)
+        probs = validate_source(s, mq_chars, now, pkg, mq_words, allow_dry)
         key = canonical_url(s.get("url")) if isinstance(s, dict) and isinstance(s.get("url"), str) else ""
         if key and key in seen:
             probs.append("duplicate_canonical_url")
@@ -833,7 +842,7 @@ def snapshots_digest(pkg, doc):
     return hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()
 
 
-def gate_package(pkg, cfg, now=None):
+def gate_package(pkg, cfg, now=None, allow_dry=False):
     """Run the research_sources gate on pkg/research/sources.json, write evals/research-sources-gate.json bound to the
     sha256 of the file and of the snapshot files, return the report."""
     path = os.path.join(pkg, SOURCES_REL)
@@ -853,7 +862,7 @@ def gate_package(pkg, cfg, now=None):
     except ValueError as ex:
         report.update(ok=False, reasons=["sources_file_unreadable"], failures={}, counts={}, detail=str(ex))
     if doc is not None:
-        report.update(check_sources(doc, cfg["gate"], now=None, pkg=pkg))
+        report.update(check_sources(doc, cfg["gate"], now=None, pkg=pkg, allow_dry=allow_dry))
         report["snapshotsSha256"] = snapshots_digest(pkg, doc)
         report["partial"] = bool(doc.get("partial"))
     write_atomic(os.path.join(pkg, GATE_REL), json.dumps(report, indent=2) + "\n")
@@ -1418,19 +1427,19 @@ def parse_json_obj(out):
         return {}
 
 
-LEASE_WORKER = "medium-deep-research"
+LEASE_WORKER = "medium-deep-research"  # prefix; each run appends its own token, see GeminiDeepResearchAdapter.run
 
 
 def held_leases(status_out, worker):
-    """Lease ids held by `worker` in a `research-lease status --json` answer: a list (or {"leases": [...]}) of objects with
-    `worker` and `lease_id` (or `id`). Anything else yields no ids. UNVERIFIED against the real wrapper's output shape."""
+    """Lease ids held by exactly `worker` in a `research-lease status --json` answer ({"leases": [{"lease_id", "worker", ...}]}),
+    [] when it holds none, None when the answer is not that shape (the caller records lease_state_unknown)."""
     try:
         v = json.loads((status_out or "").strip() or "null")
     except ValueError:
-        return []
-    items = v.get("leases") if isinstance(v, dict) else v
-    return [str(x.get("lease_id") or x.get("id")) for x in (items if isinstance(items, list) else [])
-            if isinstance(x, dict) and x.get("worker") == worker and (x.get("lease_id") or x.get("id"))]
+        return None
+    if not isinstance(v, dict) or not isinstance(v.get("leases"), list):
+        return None
+    return [str(x["lease_id"]) for x in v["leases"] if isinstance(x, dict) and x.get("worker") == worker and x.get("lease_id")]
 
 
 def report_candidates(links):
@@ -1473,7 +1482,8 @@ class GeminiDeepResearchAdapter(object):
             return unavailable(name, "not_installed", "research-lease not found on this host")
         env = base_env()
         cmd_cap = float(entry.get("command_timeout_seconds", 45))
-        state = {"lease": None}
+        worker = "%s-%s" % (LEASE_WORKER, uuid.uuid4().hex[:10])  # per run: cleanup after a timeout matches only this run's lease
+        state = {"lease": None, "res": None}
 
         def wrapper(args, cap=None):
             t = min(t_end - clock(), cap or cmd_cap)
@@ -1494,7 +1504,7 @@ class GeminiDeepResearchAdapter(object):
             if not (re.search(r"reserved\s*[=:]\s*false", out or "", re.I) or re.search(r'"reserved"\s*:\s*false', out or "")):
                 return unavailable(name, "desktop_reserved", "desktop-reserve output not understood, adapter fails closed")
             try:
-                rc, out, err = wrapper(["acquire", "--lane", GEMINI_LANE, "--worker", LEASE_WORKER, "--ttl",
+                rc, out, err = wrapper(["acquire", "--lane", GEMINI_LANE, "--worker", worker, "--ttl",
                                         str(int(budget_s + 60)), "--json"], 20)
             except procutil.ProcTimeout as ex:
                 # the wrapper may have taken the lease before it was killed: use its output if it has an id, else ask `status`
@@ -1547,15 +1557,23 @@ class GeminiDeepResearchAdapter(object):
                 return error(name, "no cited page survived the fetch; %s" % json.dumps(stats["dropped"], sort_keys=True))
             return ok(name, srcs, detail="%d cited pages fetched of %d citations" % (len(srcs), len(cands)), extra={"fetch": stats})
         except procutil.ProcTimeout:
-            return timeout(name, "Deep Research stopped at its %.0fs sub-budget; process group killed" % budget_s)
+            state["res"] = timeout(name, "Deep Research stopped at its %.0fs sub-budget; process group killed" % budget_s)
+            return state["res"]
         finally:
             ids = [state["lease"]] if state["lease"] else []
             if state.get("stale") and not ids:  # acquire timed out with no id: release whatever lease this worker holds
+                ids = None
                 try:
-                    _, so, _ = self.proc([lease_tool, "status", "--json"], 5, env=env)
-                    ids = held_leases(so, LEASE_WORKER)
+                    rc_s, so, _ = self.proc([lease_tool, "status", "--json"], 5, env=env)
+                    ids = held_leases(so, worker) if rc_s == 0 else None
                 except Exception:
+                    ids = None
+                if ids is None:  # release was needed but the holder could not be determined: say so, never stay silent
                     ids = []
+                    log.warning("%s: research-lease status failed or gave an unexpected shape; lease_state_unknown", name)
+                    if state["res"] is not None:
+                        state["res"].extra["lease_state_unknown"] = True
+                        state["res"].detail += "; lease_state_unknown: the lease may still be held until its TTL"
             for lid in ids:  # the wrapper's release closes every tab this lease opened, then frees the lane
                 try:
                     self.proc([lease_tool, "release", lid], 5, env=env)
