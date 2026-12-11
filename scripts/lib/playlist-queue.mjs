@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -18,6 +18,7 @@ export function defaultPackageSearchRoots(workspaceRoot) {
 export async function fetchPlaylist(url) {
   const output = execFileSync("yt-dlp", ["--flat-playlist", "--dump-json", url], {
     encoding: "utf8",
+    env: { ...process.env, PATH: `${process.env.PATH || ""}:/opt/homebrew/bin:/usr/local/bin` },
     maxBuffer: 20 * 1024 * 1024,
   });
   const lines = output.split(/\r?\n/).filter(Boolean);
@@ -41,38 +42,10 @@ export async function fetchPlaylist(url) {
 export async function findArticleRecords(videoIds, { workspaceRoot, packageSearchRoots }) {
   const records = new Map();
   if (!videoIds.length || !packageSearchRoots.length) return records;
-  const pattern = videoIds.map(escapeRegExp).join("|");
-  let files = [];
-  try {
-    const output = execFileSync(
-      "rg",
-      [
-        "-l",
-        pattern,
-        ...packageSearchRoots,
-        "--glob",
-        "version.json",
-        "--glob",
-        "workflow.json",
-        "--glob",
-        "import-manifest.json",
-        "--glob",
-        "overview.md",
-        "--glob",
-        "article*.md",
-        "--glob",
-        "!node_modules/**",
-        "--glob",
-        "!.git/**",
-        "--glob",
-        "!.next/**",
-      ],
-      { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }
-    );
-    files = output.split(/\r?\n/).filter(Boolean);
-  } catch (error) {
-    if (error.status !== 1) throw error;
-  }
+  const pattern = new RegExp(videoIds.map(escapeRegExp).join("|"));
+  const files = walkFiles(packageSearchRoots, (name) =>
+    /^(version|workflow|import-manifest)\.json$/.test(name) || name === "overview.md" || /^article.*\.md$/.test(name)
+  ).filter((file) => pattern.test(readTextSafe(file)));
 
   const packageDirs = new Set(files.map(inferPackageDirectory).filter(Boolean));
   for (const packageDir of await findHistoricalYouTubePackageDirs(workspaceRoot)) {
@@ -92,32 +65,42 @@ export async function findArticleRecords(videoIds, { workspaceRoot, packageSearc
 async function findHistoricalYouTubePackageDirs(workspaceRoot) {
   const articlesRoot = path.join(workspaceRoot, "articles");
   if (!existsSync(articlesRoot)) return [];
+  return walkFiles([articlesRoot], (name) => /^(version|workflow|import-manifest)\.json$/.test(name))
+    .filter((file) => /youtube|youtu\.be|medium.com/.test(readTextSafe(file)))
+    .map(inferPackageDirectory)
+    .filter(Boolean);
+}
+
+const SKIP_DIRS = new Set(["node_modules", ".git", ".next", "assets", "sources", "research", "images", "raw"]);
+
+/** Plain node walk (no rg dependency). Bounded depth; skips heavy directories. */
+export function walkFiles(roots, nameFilter, maxDepth = 4) {
+  const out = [];
+  const visit = (dir, depth) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < maxDepth && !SKIP_DIRS.has(entry.name)) visit(full, depth + 1);
+      } else if (nameFilter(entry.name)) {
+        out.push(full);
+      }
+    }
+  };
+  for (const root of roots) visit(root, 0);
+  return out;
+}
+
+function readTextSafe(file) {
   try {
-    const output = execFileSync(
-      "rg",
-      [
-        "-l",
-        "youtube|youtu\\.be|medium.com",
-        articlesRoot,
-        "--glob",
-        "version.json",
-        "--glob",
-        "workflow.json",
-        "--glob",
-        "import-manifest.json",
-        "--glob",
-        "!node_modules/**",
-        "--glob",
-        "!.git/**",
-        "--glob",
-        "!.next/**",
-      ],
-      { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }
-    );
-    return output.split(/\r?\n/).filter(Boolean).map(inferPackageDirectory).filter(Boolean);
-  } catch (error) {
-    if (error.status === 1) return [];
-    throw error;
+    return readFileSync(file, "utf8");
+  } catch {
+    return "";
   }
 }
 
@@ -189,14 +172,10 @@ export function inferPackageDirectory(filePath) {
 
 export function findLatestRootArticle(packageDir) {
   try {
-    const output = execFileSync("find", [packageDir, "-maxdepth", "1", "-type", "f", "-name", "article*.md"], {
-      encoding: "utf8",
-      maxBuffer: 1024 * 1024,
-    });
-    return output
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: "base" }))[0];
+    return readdirSync(packageDir)
+      .filter((name) => /^article.*\.md$/i.test(name))
+      .map((name) => path.join(packageDir, name))
+      .sort((x, y) => y.localeCompare(x, undefined, { numeric: true, sensitivity: "base" }))[0] || "";
   } catch {
     return "";
   }
@@ -332,16 +311,49 @@ export function describeReason(item) {
   return parts.join(", ");
 }
 
+const FAILED_PHASE = /research_insufficient|blocked|needs_human|failed/i;
+const ARTICLE_FILE = /^article.*\.md$/i;
+
 /**
- * Video ids that already have a package directory, matched on the directory
- * name (case-insensitive). Catches packages whose files do not carry the id
- * in version.json/workflow.json, which the content search misses.
+ * Package directories whose name carries a video id (case-insensitive). Returns
+ * Map(videoId -> { dir, phase, stalled }). A directory is stalled when it has
+ * no article file or its recorded phase is a failed one; stalled videos are
+ * not re-offered but are reported with their phase.
  */
-export function videoIdsWithPackageDir(workspaceRoot, videoIds) {
+export function packageDirsByVideoId(workspaceRoot, videoIds) {
   const articlesRoot = path.join(workspaceRoot, "articles");
-  if (!existsSync(articlesRoot)) return new Set();
-  const names = readdirSync(articlesRoot).map((name) => name.toLowerCase());
-  return new Set(videoIds.filter((id) => names.some((name) => name.endsWith(`-${id.toLowerCase()}`))));
+  const found = new Map();
+  if (!existsSync(articlesRoot)) return found;
+  const dirs = readdirSync(articlesRoot).filter((name) => {
+    try {
+      return statSync(path.join(articlesRoot, name)).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  for (const id of videoIds) {
+    const dir = dirs.find((name) => name.toLowerCase().endsWith(`-${id.toLowerCase()}`));
+    if (!dir) continue;
+    const full = path.join(articlesRoot, dir);
+    const hasArticle = readdirSync(full).some((name) => ARTICLE_FILE.test(name));
+    let phase = "";
+    for (const file of ["workflow.json", "state.json"]) {
+      try {
+        const data = JSON.parse(readFileSync(path.join(full, file), "utf8"));
+        phase = [data.phase, data.terminalState, data.status].find((v) => typeof v === "string" && v) || phase;
+        if (phase) break;
+      } catch {
+        // missing or unreadable: keep looking
+      }
+    }
+    const stalled = !hasArticle || FAILED_PHASE.test(phase);
+    found.set(id, { dir, phase: phase || (hasArticle ? "" : "no_article_file"), stalled });
+  }
+  return found;
+}
+
+export function videoIdsWithPackageDir(workspaceRoot, videoIds) {
+  return new Set(packageDirsByVideoId(workspaceRoot, videoIds).keys());
 }
 
 export function hasPackage(videoId, records, dirIds) {
@@ -351,14 +363,67 @@ export function hasPackage(videoId, records, dirIds) {
 /**
  * Single source of truth for "which playlist items still need a package".
  * Used by the picker and the sync script so both report the same set.
+ * `stalled` lists id-named directories that are stubs or sit in a failed phase.
  */
 export async function findPendingVideos(items, { workspaceRoot, packageSearchRoots }) {
   const ids = items.map((item) => item.videoId);
   const records = await findArticleRecords(ids, { workspaceRoot, packageSearchRoots });
-  const dirIds = videoIdsWithPackageDir(workspaceRoot, ids);
+  const dirs = packageDirsByVideoId(workspaceRoot, ids);
+  const dirIds = new Set(dirs.keys());
+  const stalled = [...dirs.entries()]
+    .filter(([, info]) => info.stalled)
+    .map(([videoId, info]) => ({ videoId, dir: info.dir, phase: info.phase }));
   return {
     records,
     dirIds,
+    stalled,
     pending: items.filter((item) => !hasPackage(item.videoId, records, dirIds)),
+  };
+}
+
+// ---------------------------------------------------------------- run state
+
+export const MAX_ATTEMPTS = 2;
+
+function readState(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Applies the attempts cap and the one-pick-per-day marker.
+ * `attempts` maps videoId -> count of earlier picks that never produced a
+ * package directory; at MAX_ATTEMPTS the video becomes needs_human and is not
+ * offered again. `marker` is { date, videoId } from today's earlier pick.
+ */
+export function applyRunState(queue, { attempts = {}, marker = null, today }) {
+  const needsHuman = queue.filter((v) => (attempts[v.videoId] || 0) >= MAX_ATTEMPTS).map((v) => v.videoId);
+  const eligible = queue.filter((v) => !needsHuman.includes(v.videoId));
+  if (marker && marker.date === today) {
+    const same = queue.find((v) => v.videoId === marker.videoId);
+    if (same) return { chosen: same, alreadyPicked: true, needsHuman, eligible };
+  }
+  return { chosen: eligible[0] ?? null, alreadyPicked: false, needsHuman, eligible };
+}
+
+/** Records the pick: bumps attempts and writes today's marker. */
+export function recordPick(workspaceRoot, videoId, today) {
+  const attemptsFile = path.join(workspaceRoot, "playlist-attempts.json");
+  const markerFile = path.join(workspaceRoot, "playlist-picked.json");
+  const attempts = readState(attemptsFile);
+  attempts[videoId] = (attempts[videoId] || 0) + 1;
+  mkdirSync(workspaceRoot, { recursive: true });
+  writeFileSync(attemptsFile, `${JSON.stringify(attempts, null, 2)}\n`);
+  writeFileSync(markerFile, `${JSON.stringify({ date: today, videoId }, null, 2)}\n`);
+  return attempts[videoId];
+}
+
+export function loadRunState(workspaceRoot) {
+  return {
+    attempts: readState(path.join(workspaceRoot, "playlist-attempts.json")),
+    marker: readState(path.join(workspaceRoot, "playlist-picked.json")),
   };
 }

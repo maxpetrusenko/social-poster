@@ -14,7 +14,8 @@ function usage() {
     [--site-root /Users/maxpetrusenko/Desktop/Projects/maxpetrusenko.com/nextjs] \\
     [--public-base-url https://www.maxpetrusenko.com] \\
     [--publish] \\
-    [--allow-low-rating]`);
+    [--allow-low-rating] \\
+    [--skip-gate]`);
 }
 
 function parseArgs(argv) {
@@ -37,6 +38,8 @@ function parseArgs(argv) {
     } else if (arg === "--public-base-url") {
       args.publicBaseUrl = argv[i + 1] ?? "";
       i += 1;
+    } else if (arg === "--skip-gate") {
+      args.skipGate = true;
     } else if (arg === "--allow-low-rating") {
       args.allowLowRating = true;
     } else if (arg === "--publish") {
@@ -329,6 +332,25 @@ function assertPrepublishGate({ packageDir, articleFile, articleHash }) {
   }
 }
 
+// Refuse to export unless verify-article-package.mjs passed for exactly these bytes.
+function assertPackageGatePass({ packageDir, articleFile, articleHash, skipGate }) {
+  if (skipGate) {
+    const line = `${new Date().toISOString()} --skip-gate used for ${articleFile} (${articleHash})`;
+    console.warn(`WARNING: ${line}`);
+    fs.mkdirSync(path.join(packageDir, "evals"), { recursive: true });
+    fs.appendFileSync(path.join(packageDir, "evals", "gate-skips.log"), `${line}\n`);
+    return;
+  }
+  const passPath = path.join(packageDir, "evals", "gate-pass.json");
+  if (!fs.existsSync(passPath)) {
+    throw new Error(`Refusing to export ${articleFile}: evals/gate-pass.json missing. Run node scripts/verify-article-package.mjs ${packageDir} first.`);
+  }
+  const pass = readJson(passPath);
+  if (pass.ok !== true || pass.articleHash !== articleHash) {
+    throw new Error(`Refusing to export ${articleFile}: gate-pass.json is not a passing result for the current article hash. Rerun scripts/verify-article-package.mjs.`);
+  }
+}
+
 function assertPreviewGate({ packageDir, articleFile, articleHash, allowLowRating }) {
   if (allowLowRating) return;
 
@@ -517,6 +539,7 @@ try {
   }
   const articleBytes = fs.readFileSync(articlePath);
   const articleHash = createHash("sha256").update(articleBytes).digest("hex");
+  assertPackageGatePass({ packageDir, articleFile, articleHash, skipGate: args.skipGate });
   assertPreviewGate({ packageDir, articleFile, articleHash, allowLowRating: args.allowLowRating });
   const markdown = articleBytes.toString("utf8");
   assertMaxVoiceAntiFormulaGate(markdown, articleFile);

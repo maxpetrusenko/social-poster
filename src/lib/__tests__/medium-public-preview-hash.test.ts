@@ -66,6 +66,7 @@ describe("Medium public preview article hash binding", () => {
       exporter,
       "--package", fixture.packageDir,
       "--site-root", fixture.siteRoot,
+      "--skip-gate",
     ]);
 
     const outputDir = join(fixture.siteRoot, "public", "medium", "hash-test");
@@ -73,6 +74,30 @@ describe("Medium public preview article hash binding", () => {
     const manifest = JSON.parse(readFileSync(join(outputDir, "preview-manifest.json"), "utf8"));
     expect(html).toContain(`<meta name="source-article-sha256" content="${fixture.hash}">`);
     expect(manifest.articleHash).toBe(fixture.hash);
+  });
+
+  it("refuses to export without a passing gate-pass.json for the current article", async () => {
+    const fixture = makePackage();
+    const args = [exporter, "--package", fixture.packageDir, "--site-root", fixture.siteRoot];
+    await expect(execFileAsync(process.execPath, args)).rejects.toMatchObject({
+      stderr: expect.stringContaining("gate-pass.json missing"),
+    });
+
+    const passPath = join(fixture.packageDir, "evals", "gate-pass.json");
+    writeFileSync(passPath, JSON.stringify({ ok: true, articleHash: "0".repeat(64) }));
+    await expect(execFileAsync(process.execPath, args)).rejects.toMatchObject({
+      stderr: expect.stringContaining("not a passing result"),
+    });
+
+    writeFileSync(passPath, JSON.stringify({ ok: true, articleHash: fixture.hash }));
+    await execFileAsync(process.execPath, args);
+    expect(readFileSync(join(fixture.siteRoot, "public", "medium", "hash-test", "index.html"), "utf8")).toContain(fixture.hash);
+  });
+
+  it("logs --skip-gate use in evals/gate-skips.log", async () => {
+    const fixture = makePackage();
+    await execFileAsync(process.execPath, [exporter, "--package", fixture.packageDir, "--site-root", fixture.siteRoot, "--skip-gate"]);
+    expect(readFileSync(join(fixture.packageDir, "evals", "gate-skips.log"), "utf8")).toContain("--skip-gate used");
   });
 
   it("accepts an exact fetched hash and rejects a missing or wrong hash", async () => {

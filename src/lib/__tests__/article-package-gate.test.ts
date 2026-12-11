@@ -1,26 +1,30 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   checkApprovalBeforeMutation,
-  checkArticleHashBinding,
   checkDisclaimerHeadings,
+  checkEmDash,
+  checkFrameworkSha,
   checkLabelDefinitionFragments,
-  checkRatingThreshold,
   checkRecapNarration,
+  checkReviewBlockers,
+  checkReviewRecordBound,
   checkReviewerDiffersFromWriter,
-  checkSourceClassMix,
-  checkSourceCount,
   checkTimestampLinks,
-  checkTitleThreshold,
+  checkV6Format,
   checkVersionCount,
   checkWriterModelRecorded,
   countLabelDefinitionFragments,
+  latestArticleFile,
   loadPackage,
+  modelFamily,
+  parseReviewRecord,
   runChecks,
   sha256,
+  stripCodeFences,
 } from "../../../scripts/lib/article-package-gate.mjs";
 
 const FIXTURE = join(process.cwd(), "src/lib/__tests__/fixtures/article-package/youtube-apple-ai-race-KSRsR7eSu7A");
@@ -30,236 +34,328 @@ afterEach(() => {
   while (cleanup.length) rmSync(cleanup.pop() as string, { recursive: true, force: true });
 });
 
+function tmp(prefix: string) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanup.push(dir);
+  return dir;
+}
+
+function stubVerifier(exitCode: number, body = '{"ok":false,"errors":[{"code":"title_missing"}]}') {
+  const dir = tmp("v6-stub-");
+  const file = join(dir, "verify.py");
+  writeFileSync(file, `import sys\nprint('${body}')\nsys.exit(${exitCode})\n`);
+  chmodSync(file, 0o755);
+  return file;
+}
+
+const OK_V6 = () => stubVerifier(0, '{"ok":true}');
+const CLEAN = "# Title\n\n### Subtitle\n\nA clean paragraph with a [link](https://example.com).\n";
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Pkg = any;
-
-function manifest(entries: Array<{ cls: string; challenges?: boolean }>) {
-  return entries
-    .map(
-      (e, i) =>
-        `  - id: S${i}\n    url: https://example.com/${i}\n    class: ${e.cls}\n    challenges_thesis: ${e.challenges ? "true" : "false"}\n`
-    )
-    .join("");
+function pkgWith(files: Record<string, string>, extra: Record<string, unknown> = {}): Pkg {
+  return { articleFiles: Object.keys(files), articles: files, reviewRecords: [], ...extra };
 }
 
-function pkgWithArticle(text: string): Pkg {
-  return { articleFiles: ["article-v1.md"], articles: { "article-v1.md": text } };
+/** Materialise a package directory from the shape of a real package. */
+function writePackage(files: Record<string, string>) {
+  const dir = tmp("pkg-shape-");
+  for (const [name, content] of Object.entries(files)) {
+    const full = join(dir, name);
+    mkdirSync(join(full, ".."), { recursive: true });
+    writeFileSync(full, content);
+  }
+  return dir;
 }
 
-function goodMix() {
-  return [
-    ...Array(2).fill({ cls: "x" }),
-    ...Array(2).fill({ cls: "reddit" }),
-    ...Array(2).fill({ cls: "linkedin" }),
-    ...Array(4).fill({ cls: "specialist_forum" }),
-    ...Array(5).fill({ cls: "official_primary" }),
-    ...Array(5).fill({ cls: "independent" }),
-    { cls: "independent", challenges: true },
-    { cls: "independent", challenges: true },
-    { cls: "independent", challenges: true },
-  ];
+function run(dir: string, env: Record<string, string> = {}) {
+  const res = spawnSync("node", [GATE, dir, "--no-write"], {
+    encoding: "utf8",
+    env: { ...process.env, MEDIUM_V6_VERIFIER: OK_V6(), ...env },
+  });
+  return { status: res.status, out: res.stdout ? JSON.parse(res.stdout) : null };
 }
 
-describe("fixture package (real shape)", () => {
-  it("passes every check", () => {
-    const report = runChecks(loadPackage(FIXTURE));
+describe("shape 1: apple (json rating record, v1 package, version-controlled fixture)", () => {
+  it("passes every applicable check and reports v2-only checks as skipped, not passed", () => {
+    const report = runChecks(loadPackage(FIXTURE), { verifier: OK_V6() });
     expect(report.failed).toEqual([]);
-    expect(report.ok).toBe(true);
+    expect(report.skipped.map((s: { id: string }) => s.id).sort()).toEqual(["framework_sha256", "reviewer_model_differs", "writer_model_missing"]);
+    expect(report.checks.map((c: { id: string }) => c.id)).not.toContain("framework_sha256");
   });
 
-  it("CLI exits 0 on the fixture and prints a failed list", () => {
-    const out = JSON.parse(execFileSync("node", [GATE, FIXTURE], { encoding: "utf8" }));
-    expect(out.ok).toBe(true);
-    expect(out.failed).toEqual([]);
-  });
-
-  it("CLI exits 1 and lists failed ids when the article changes after review", () => {
-    const dir = mkdtempSync(join(tmpdir(), "pkg-gate-"));
-    cleanup.push(dir);
+  it("CLI writes evals/gate-pass.json with the article hash and exits 0", () => {
+    const dir = tmp("apple-copy-");
     cpSync(FIXTURE, dir, { recursive: true });
-    const file = join(dir, "article-v3.md");
-    writeFileSync(file, `${readFileSync(file, "utf8")}\nMic says this is true.\n`);
-    const run = spawnSync("node", [GATE, dir], { encoding: "utf8" });
-    expect(run.status).toBe(1);
-    const out = JSON.parse(run.stdout);
-    expect(out.failed).toEqual(expect.arrayContaining(["article_hash_binding", "recap_narration"]));
+    const res = spawnSync("node", [GATE, dir], { encoding: "utf8", env: { ...process.env, MEDIUM_V6_VERIFIER: OK_V6() } });
+    expect(res.status).toBe(0);
+    const pass = JSON.parse(readFileSync(join(dir, "evals", "gate-pass.json"), "utf8"));
+    expect(pass.ok).toBe(true);
+    expect(pass.articleHash).toBe(sha256(readFileSync(join(dir, "article-v3.md"))));
+    expect(pass.skipped).toContain("framework_sha256");
   });
 
-  it("CLI exits 2 on a missing directory", () => {
-    const run = spawnSync("node", [GATE, join(tmpdir(), "does-not-exist-pkg")], { encoding: "utf8" });
-    expect(run.status).toBe(2);
-  });
-});
-
-describe("source checks", () => {
-  it("counts unique source urls", () => {
-    expect(checkSourceCount({ sourceManifest: manifest(goodMix()) }).ok).toBe(true);
-    expect(checkSourceCount({ sourceManifest: manifest(goodMix().slice(0, 10)) }).ok).toBe(false);
-    expect(checkSourceCount({ sourceManifest: "" }).ok).toBe(false);
-  });
-
-  it("accepts the required class mix and challenge count", () => {
-    expect(checkSourceClassMix({ sourceManifest: manifest(goodMix()) }).ok).toBe(true);
-  });
-
-  it("fails when a class is short and names it", () => {
-    const mix = goodMix().filter((e) => e.cls !== "reddit");
-    const res = checkSourceClassMix({ sourceManifest: manifest(mix) });
-    expect(res.ok).toBe(false);
-    expect(res.detail).toContain("reddit 0/2");
-  });
-
-  it("fails when too few sources challenge the thesis", () => {
-    const mix = goodMix().map((e) => ({ ...e, challenges: false }));
-    const res = checkSourceClassMix({ sourceManifest: manifest(mix) });
-    expect(res.ok).toBe(false);
-    expect(res.detail).toContain("challenging 0/3");
+  it("changing the article after review breaks the hash binding", () => {
+    const dir = tmp("apple-edit-");
+    cpSync(FIXTURE, dir, { recursive: true });
+    writeFileSync(join(dir, "article-v3.md"), `${readFileSync(join(dir, "article-v3.md"), "utf8")}\nMic says this.\n`);
+    const { status, out } = run(dir);
+    expect(status).toBe(1);
+    expect(out.failed).toEqual(expect.arrayContaining(["review_record_bound", "review_blockers_open", "recap_narration"]));
   });
 });
 
-describe("version count", () => {
-  it("allows three versions and rejects a fourth", () => {
-    expect(checkVersionCount({ articleFiles: ["article-v1.md", "article-v2.md", "article-v3.md"] }).ok).toBe(true);
-    expect(checkVersionCount({ articleFiles: ["article-v1.md", "article-v2.md", "article-v3.md", "article-v4.md"] }).ok).toBe(false);
+describe("shape 2: china/new-scams (sha256 + open blockers in the bound record)", () => {
+  const article = `${CLEAN}\nBody two.\n`;
+  const hash = sha256(article);
+
+  it("fails review_blockers_open when a hash-bound record lists blockers", () => {
+    const dir = writePackage({
+      "article-v3.md": article,
+      "evals/rating-v3.json": JSON.stringify({ articleFile: "article-v3.md", sha256: hash, articleHash: hash, score: 7.8, blockers: ["B1 weak citation class"] }),
+    });
+    const { status, out } = run(dir);
+    expect(status).toBe(1);
+    expect(out.failed).toEqual(["review_blockers_open"]);
+  });
+
+  it("reads yaml review records keyed by articleHash and yaml sha256", () => {
+    const withYaml = parseReviewRecord("evals/review-v1.yaml", `review: review-v1\narticle: article-v3.md\nsha256: ${hash}\nverdict: revise\nblockers:\n  - one\n  - two\n`);
+    expect(withYaml.hash).toBe(hash);
+    expect(withYaml.blockers).toHaveLength(2);
+  });
+
+  it("a numeric rating below any target is not a failure by itself", () => {
+    const dir = writePackage({
+      "article-v3.md": article,
+      "evals/rating-v3.json": JSON.stringify({ articleHash: hash, score: 3, requiredTarget: 9.5, blockers: [] }),
+    });
+    expect(run(dir).out.failed).toEqual([]);
   });
 });
 
-describe("title and rating thresholds", () => {
-  const chosen = { title: "T", subtitle: "S" };
-  it("reads chosen candidate scores", () => {
-    const pass = { titleEval: { chosen, candidates: [{ title: "T", titleScore: 9.5, subtitleScore: 9.3 }] } };
-    const fail = { titleEval: { chosen, candidates: [{ title: "T", titleScore: 9.5, subtitleScore: 9.1 }] } };
-    expect(checkTitleThreshold(pass).ok).toBe(true);
-    expect(checkTitleThreshold(fail).ok).toBe(false);
+describe("shape 3: ai-aliens (article-vN-packaged.md ships, record bound to the plain file)", () => {
+  const plain = `${CLEAN}\nPlain body.\n`;
+  const packaged = `${CLEAN}\nPackaged body with a different byte stream.\n`;
+
+  it("picks the packaged file and fails when the review is bound to the plain article", () => {
+    const dir = writePackage({
+      "article-v3.md": plain,
+      "article-v3-packaged.md": packaged,
+      "evals/review-v2.yaml": `article_sha256: ${sha256(plain)}\nverdict: pass\nblockers: []\n`,
+    });
+    const { status, out } = run(dir);
+    expect(status).toBe(1);
+    expect(out.failed).toContain("review_record_bound");
+    expect(out.checks.find((c: { id: string }) => c.id === "review_record_bound").detail).toContain("article-v3-packaged.md");
   });
 
-  it("falls back to gate scores and fails with no scores", () => {
-    expect(checkTitleThreshold({ titleEval: { chosen, candidates: [], gate: { titleScore: 9.4, subtitleScore: 9.4 } } }).ok).toBe(true);
-    expect(checkTitleThreshold({ titleEval: null }).ok).toBe(false);
+  it("passes when the record is bound to the packaged file (yaml article_sha256, blockers: [])", () => {
+    const dir = writePackage({
+      "article-v3.md": plain,
+      "article-v3-packaged.md": packaged,
+      "evals/review-v2.yaml": `article_sha256: ${sha256(packaged)}\nverdict: pass\nblockers: []\n`,
+    });
+    expect(run(dir).out.failed).toEqual([]);
   });
 
-  it("passes at target, passes the labeled cap, fails below", () => {
-    expect(checkRatingThreshold({ ratingEval: { score: 9.5, requiredTarget: 9.5 } }).ok).toBe(true);
-    expect(checkRatingThreshold({ ratingEval: { score: 9.0, requiredTarget: 9.5, blockers: [], verdict: "reviewable_at_cap" } }).ok).toBe(true);
-    expect(checkRatingThreshold({ ratingEval: { score: 9.0, requiredTarget: 9.5, blockers: [] } }).ok).toBe(false);
-    expect(checkRatingThreshold({ ratingEval: { score: 8.5, requiredTarget: 9.5, blockers: [], verdict: "reviewable_at_cap" } }).ok).toBe(false);
-    expect(checkRatingThreshold({ ratingEval: { score: 9.0, requiredTarget: 9.5, blockers: ["x"], verdict: "reviewable_at_cap" } }).ok).toBe(false);
-    expect(checkRatingThreshold({ ratingEval: null }).ok).toBe(false);
-  });
-});
-
-describe("article hash binding", () => {
-  const body = "# Title\n\nBody.\n";
-  const bound = (hash: string) => ({
-    articleFiles: ["article-v1.md", "article-v2.md"],
-    articles: { "article-v1.md": "old", "article-v2.md": body },
-    titleEval: { articleFile: "article-v2.md", articleHash: hash },
-    ratingEval: { articleFile: "article-v2.md", articleHash: hash },
-  });
-
-  it("passes when both evals hash the latest article", () => {
-    expect(checkArticleHashBinding(bound(sha256(body))).ok).toBe(true);
-  });
-
-  it("fails on a stale hash or a stale file binding", () => {
-    expect(checkArticleHashBinding(bound(sha256("old"))).ok).toBe(false);
-    const stale = bound(sha256(body));
-    stale.ratingEval.articleFile = "article-v1.md";
-    expect(checkArticleHashBinding(stale).ok).toBe(false);
-  });
-
-  it("fails when an eval is missing", () => {
-    const pkg = bound(sha256(body)) as Pkg;
-    pkg.titleEval = null;
-    expect(checkArticleHashBinding(pkg).ok).toBe(false);
+  it("latest-file rules: declared file wins, else highest version, packaged then medium then plain", () => {
+    expect(latestArticleFile(["article-v1.md", "article-v3.md", "article-v3-packaged.md"])).toBe("article-v3-packaged.md");
+    expect(latestArticleFile(["article-v2.md", "article-medium-v3.md"])).toBe("article-medium-v3.md");
+    expect(latestArticleFile(["article-v3.md", "article-v3-packaged.md"], "article-v3.md")).toBe("article-v3.md");
+    expect(latestArticleFile(["notes.md"])).toBeNull();
   });
 });
 
-describe("standalone voice checks", () => {
-  it("flags timestamp links", () => {
-    expect(checkTimestampLinks(pkgWithArticle("See [09:55] for more.")).ok).toBe(false);
-    expect(checkTimestampLinks(pkgWithArticle("[clip](https://www.youtube.com/watch?v=abc&t=120)")).ok).toBe(false);
-    expect(checkTimestampLinks(pkgWithArticle("A clean paragraph with a [link](https://example.com).")).ok).toBe(true);
-  });
-
-  it("flags recap narration", () => {
-    expect(checkRecapNarration(pkgWithArticle("Mic explains the loop.")).ok).toBe(false);
-    expect(checkRecapNarration(pkgWithArticle("In this video the host argues.")).ok).toBe(false);
-    expect(checkRecapNarration(pkgWithArticle("The loop fails when nobody scores it.")).ok).toBe(true);
-  });
-
-  it("flags disclaimer headings", () => {
-    expect(checkDisclaimerHeadings(pkgWithArticle("## Reality check\n\ntext")).ok).toBe(false);
-    expect(checkDisclaimerHeadings(pkgWithArticle("### Limitations\n\ntext")).ok).toBe(false);
-    expect(checkDisclaimerHeadings(pkgWithArticle("## Practical takeaways\n")).ok).toBe(false);
-    expect(checkDisclaimerHeadings(pkgWithArticle("## The check that failed\n")).ok).toBe(true);
+describe("shape 4: terrifying-line (article-medium-vN.md, no evals)", () => {
+  it("sees the medium file, runs text checks on it, and fails for the missing review", () => {
+    const dir = writePackage({ "article-medium-v3.md": `${CLEAN}\nIn this video the host explains.\n` });
+    const { status, out } = run(dir);
+    expect(status).toBe(1);
+    expect(out.failed).toEqual(expect.arrayContaining(["review_record_bound", "recap_narration"]));
   });
 });
 
-describe("label-definition fragments", () => {
-  const three = "Signal: a thing that moves.\n\nNoise: a thing that does not.\n\n**Drift:** slow change.\n";
+describe("text checks never pass vacuously", () => {
+  const ids = [checkTimestampLinks, checkRecapNarration, checkDisclaimerHeadings, checkEmDash, checkLabelDefinitionFragments];
+  it("fail when there is no article file or the file is empty", () => {
+    for (const check of ids) {
+      expect(check(pkgWith({})).ok).toBe(false);
+      expect(check(pkgWith({ "article-v1.md": "  \n" })).ok).toBe(false);
+    }
+  });
+});
 
-  it("counts unbulleted Label: definition lines", () => {
+describe("text rules", () => {
+  it("timestamp links", () => {
+    expect(checkTimestampLinks(pkgWith({ "article-v1.md": "See [09:55] for more." })).ok).toBe(false);
+    expect(checkTimestampLinks(pkgWith({ "article-v1.md": "[c](https://www.youtube.com/watch?v=abc&t=120)" })).ok).toBe(false);
+    expect(checkTimestampLinks(pkgWith({ "article-v1.md": CLEAN })).ok).toBe(true);
+  });
+
+  it("recap narration, including generic speaker phrases", () => {
+    for (const bad of ["Mic explains the loop.", "In this video the host argues.", "The speaker says it twice."]) {
+      expect(checkRecapNarration(pkgWith({ "article-v1.md": bad })).ok).toBe(false);
+    }
+    expect(checkRecapNarration(pkgWith({ "article-v1.md": CLEAN })).ok).toBe(true);
+  });
+
+  it("disclaimer headings", () => {
+    expect(checkDisclaimerHeadings(pkgWith({ "article-v1.md": "## Reality check\n\nx" })).ok).toBe(false);
+    expect(checkDisclaimerHeadings(pkgWith({ "article-v1.md": "## The check that failed\n" })).ok).toBe(true);
+  });
+
+  it("em dash fails in prose but not inside code fences", () => {
+    expect(checkEmDash(pkgWith({ "article-v1.md": "A line — with a dash." })).ok).toBe(false);
+    expect(checkEmDash(pkgWith({ "article-v1.md": "Prose.\n\n```\nthe — is code\n```\n\nMore." })).ok).toBe(true);
+    expect(stripCodeFences("a\n~~~\n—\n~~~\nb")).not.toContain("—");
+  });
+
+  it("label-definition fragments", () => {
+    const three = "Signal: a thing.\n\nNoise: another.\n\n**Drift:** slow.\n";
     expect(countLabelDefinitionFragments(three)).toBe(3);
-    expect(countLabelDefinitionFragments("- Signal: bullet\n> Quote: here\n## Heading: not\n")).toBe(0);
+    expect(checkLabelDefinitionFragments(pkgWith({ "article-v1.md": three })).ok).toBe(false);
+    expect(checkLabelDefinitionFragments(pkgWith({ "article-v1.md": "His strongest line is last." })).ok).toBe(false);
   });
 
-  it("fails at three fragments or on strongest line", () => {
-    expect(checkLabelDefinitionFragments(pkgWithArticle(three)).ok).toBe(false);
-    expect(checkLabelDefinitionFragments(pkgWithArticle("Signal: one.\n\nNoise: two.\n")).ok).toBe(true);
-    expect(checkLabelDefinitionFragments(pkgWithArticle("His strongest line is the last one.")).ok).toBe(false);
-  });
-});
-
-describe("approval before Medium mutation", () => {
-  it("passes when nothing touched Medium", () => {
-    const pkg = { workflow: { phase: "preview_live_review_pending", mediumDraft: { status: "not_created", mutationAttempted: false }, approval: { status: "not_granted" } } };
-    expect(checkApprovalBeforeMutation(pkg).ok).toBe(true);
-  });
-
-  it("fails when a draft exists without granted approval", () => {
-    const pkg = { workflow: { mediumDraft: { status: "draft_created" }, approval: { status: "not_granted" } } };
-    expect(checkApprovalBeforeMutation(pkg).ok).toBe(false);
-    expect(checkApprovalBeforeMutation({ workflow: { phase: "scheduled", approval: {} } }).ok).toBe(false);
-    expect(checkApprovalBeforeMutation({ workflow: { mediumDraft: { mutationAttempted: true } } }).ok).toBe(false);
-  });
-
-  it("passes when approval is granted", () => {
-    const pkg = { workflow: { mediumDraft: { status: "draft_created" }, approval: { status: "granted" } } };
-    expect(checkApprovalBeforeMutation(pkg).ok).toBe(true);
-  });
-
-  it("does not treat a waiting-for-approval phase as a mutation", () => {
-    expect(checkApprovalBeforeMutation({ workflow: { phase: "preview_deployed_waiting_max_schedule_approval" } }).ok).toBe(true);
+  it("version count counts distinct version numbers", () => {
+    expect(checkVersionCount(pkgWith({ "article-v1.md": "a", "article-v2.md": "b", "article-v3.md": "c", "article-v3-packaged.md": "d" })).ok).toBe(true);
+    expect(checkVersionCount(pkgWith({ "article-v1.md": "a", "article-v2.md": "b", "article-v3.md": "c", "article-v4.md": "d" })).ok).toBe(false);
   });
 });
 
-describe("reviewer differs from writer", () => {
-  it("skips when either model is unrecorded", () => {
-    expect(checkReviewerDiffersFromWriter({ ratingEval: { reviewer: "claude" }, workflow: {} }).ok).toBe(true);
+describe("review record checks", () => {
+  const article = "# T\n\nBody.\n";
+  const hash = sha256(article);
+  const withRecords = (records: Array<{ name: string; raw: string }>) => pkgWith({ "article-v1.md": article }, { reviewRecords: records });
+
+  it("requires a record bound to the latest article hash", () => {
+    expect(checkReviewRecordBound(withRecords([])).ok).toBe(false);
+    expect(checkReviewRecordBound(withRecords([{ name: "evals/rating-v1.json", raw: JSON.stringify({ articleHash: "0".repeat(64) }) }])).ok).toBe(false);
+    expect(checkReviewRecordBound(withRecords([{ name: "evals/rating-v1.json", raw: JSON.stringify({ articleHash: hash, blockers: [] }) }])).ok).toBe(true);
   });
 
-  it("fails when both are the same model family", () => {
-    const pkg = { workflow: { writer: { model: "claude-sonnet-5" } }, ratingEval: { reviewer: "claude" } };
-    expect(checkReviewerDiffersFromWriter(pkg).ok).toBe(false);
-  });
-
-  it("passes when families differ", () => {
-    const pkg = { workflow: { writer: { model: "gpt-5.6-terra" } }, ratingEval: { reviewer: "claude" } };
-    expect(checkReviewerDiffersFromWriter(pkg).ok).toBe(true);
+  it("fails when the bound record omits blockers, lists one, or lists none", () => {
+    const rec = (body: object) => withRecords([{ name: "evals/rating-v1.json", raw: JSON.stringify({ articleHash: hash, ...body }) }]);
+    expect(checkReviewBlockers(rec({})).ok).toBe(false);
+    expect(checkReviewBlockers(rec({ blockers: ["x"] })).ok).toBe(false);
+    expect(checkReviewBlockers(rec({ blockers: [] })).ok).toBe(true);
+    expect(checkReviewBlockers(withRecords([])).ok).toBe(false);
   });
 });
 
-describe("writer model recorded", () => {
-  it("exempts pre-schema-2 packages (the existing 60)", () => {
-    expect(checkWriterModelRecorded({ workflow: {}, version: {} }).ok).toBe(true);
-    expect(checkWriterModelRecorded({ workflow: { schemaVersion: 1 } }).ok).toBe(true);
-  });
-
-  it("fails schemaVersion 2 without writer.model and passes with it", () => {
-    const res = checkWriterModelRecorded({ workflow: { schemaVersion: 2 } });
+describe("v6 verifier delegation", () => {
+  it("maps a nonzero exit to v6_format with the verifier's error codes", () => {
+    const dir = writePackage({ "article-v1.md": CLEAN });
+    const res = checkV6Format(loadPackage(dir), { verifier: stubVerifier(1) });
+    expect(res.id).toBe("v6_format");
     expect(res.ok).toBe(false);
-    expect(res.id).toBe("writer_model_missing");
-    expect(checkWriterModelRecorded({ workflow: { schemaVersion: 2, writer: { model: "gpt-5.6-terra" } } }).ok).toBe(true);
+    expect(res.detail).toContain("title_missing");
+  });
+
+  it("passes on exit 0 and fails with v6_verifier_missing when the file is absent", () => {
+    const dir = writePackage({ "article-v1.md": CLEAN });
+    expect(checkV6Format(loadPackage(dir), { verifier: OK_V6() }).ok).toBe(true);
+    const missing = checkV6Format(loadPackage(dir), { verifier: join(tmpdir(), "nope-verify.py") });
+    expect(missing.id).toBe("v6_verifier_missing");
+    expect(missing.ok).toBe(false);
+  });
+
+  it("honours MEDIUM_V6_VERIFIER from the environment", () => {
+    const dir = writePackage({ "article-v1.md": CLEAN, "evals/rating-v1.json": JSON.stringify({ articleHash: sha256(CLEAN), blockers: [] }) });
+    expect(run(dir, { MEDIUM_V6_VERIFIER: stubVerifier(1) }).out.failed).toEqual(["v6_format"]);
+    expect(run(dir, { MEDIUM_V6_VERIFIER: join(tmpdir(), "absent.py") }).out.failed).toEqual(["v6_verifier_missing"]);
+  });
+});
+
+describe("approval before mutation", () => {
+  it("passes with no mutation, fails with a draft and no granted approval, passes when granted", () => {
+    expect(checkApprovalBeforeMutation({ workflow: { phase: "preview_deployed_waiting_max_schedule_approval" } }).ok).toBe(true);
+    expect(checkApprovalBeforeMutation({ workflow: { mediumDraft: { status: "draft_created" }, approval: { status: "not_granted" } } }).ok).toBe(false);
+    expect(checkApprovalBeforeMutation({ workflow: { phase: "scheduled", approval: {} } }).ok).toBe(false);
+    expect(checkApprovalBeforeMutation({ workflow: { mediumDraft: { status: "draft_created" }, approval: { status: "granted" } } }).ok).toBe(true);
+  });
+});
+
+type Check = (pkg: Pkg, options?: Pkg) => Pkg;
+const writerCheck = checkWriterModelRecorded as Check;
+const reviewerCheck = checkReviewerDiffersFromWriter as Check;
+const frameworkCheck = checkFrameworkSha as Check;
+
+describe("schemaVersion 2 checks", () => {
+  const article = `${CLEAN}\nBody.\n`;
+  const frameworkDir = mkdtempSync(join(tmpdir(), "fw-"));
+  const frameworkPath = join(frameworkDir, "FRAMEWORK.md");
+  writeFileSync(frameworkPath, "# framework v6 stand-in\n");
+  const fwSha = sha256("# framework v6 stand-in\n");
+
+  const v2 = (workflow: Record<string, unknown>, reviewer = "claude") =>
+    pkgWith(
+      { "article-v1.md": article },
+      {
+        workflow: { schemaVersion: 2, ...workflow },
+        reviewRecords: [{ name: "evals/review-v1.json", raw: JSON.stringify({ articleHash: sha256(article), blockers: [], reviewer }) }],
+      }
+    );
+
+  it("model families map to the five providers", () => {
+    expect(modelFamily("claude-sonnet-5")).toBe("anthropic");
+    expect(modelFamily("gpt-5.6-terra")).toBe("openai");
+    expect(modelFamily("gemini-3.8-flash")).toBe("google");
+    expect(modelFamily("deepseek-flash")).toBe("deepseek");
+    expect(modelFamily("grok-5")).toBe("xai");
+    expect(modelFamily("mystery")).toBe("");
+  });
+
+  it("v1 packages skip all v2-only checks (skipped, not passed)", () => {
+    for (const check of [writerCheck, reviewerCheck, frameworkCheck]) {
+      const res = check(pkgWith({ "article-v1.md": article }));
+      expect(res.skipped).toBe(true);
+      expect(res.ok).toBeUndefined();
+    }
+  });
+
+  it("writer_model_missing fails for v2 without writer.model", () => {
+    expect(writerCheck(v2({})).ok).toBe(false);
+    expect(writerCheck(v2({ writer: { model: "gpt-5.6-terra" } })).ok).toBe(true);
+  });
+
+  it("reviewer family must differ from the writer family, and both must be recorded", () => {
+    expect(reviewerCheck(v2({ writer: { model: "gpt-5.6-terra" } }, "claude")).ok).toBe(true);
+    expect(reviewerCheck(v2({ writer: { model: "claude-sonnet-5" } }, "claude-opus")).ok).toBe(false);
+    expect(reviewerCheck(v2({})).ok).toBe(false);
+    expect(reviewerCheck(v2({ writer: { model: "unknown-model" } }, "claude")).ok).toBe(false);
+  });
+
+  it("framework sha must equal sha256 of FRAMEWORK.md at the configured path", () => {
+    const good = v2({ framework: { sha256: fwSha } });
+    expect(frameworkCheck(good, { frameworkPath }).ok).toBe(true);
+    expect(frameworkCheck(v2({ framework: { sha256: "0".repeat(64) } }), { frameworkPath }).ok).toBe(false);
+    expect(frameworkCheck(v2({}), { frameworkPath }).ok).toBe(false);
+    expect(frameworkCheck(good, { frameworkPath: join(frameworkDir, "none.md") }).ok).toBe(false);
+  });
+
+  it("full CLI run on a v2 package", () => {
+    const dir = writePackage({
+      "article-v1.md": article,
+      "workflow.json": JSON.stringify({ schemaVersion: 2, writer: { model: "gpt-5.6-terra" }, framework: { sha256: fwSha } }),
+      "evals/review-v1.json": JSON.stringify({ articleHash: sha256(article), blockers: [], reviewer: "claude" }),
+    });
+    const ok = run(dir, { MEDIUM_FRAMEWORK_PATH: frameworkPath });
+    expect(ok.out.failed).toEqual([]);
+    expect(ok.out.skipped).toEqual([]);
+    expect(run(dir, { MEDIUM_FRAMEWORK_PATH: join(frameworkDir, "other.md") }).out.failed).toEqual(["framework_sha256"]);
+  });
+});
+
+describe("CLI", () => {
+  it("exits 2 on a missing directory", () => {
+    const res = spawnSync("node", [GATE, join(tmpdir(), "does-not-exist-pkg")], { encoding: "utf8" });
+    expect(res.status).toBe(2);
+  });
+
+  it("is runnable with execFileSync on the fixture", () => {
+    const out = JSON.parse(execFileSync("node", [GATE, FIXTURE, "--no-write"], { encoding: "utf8", env: { ...process.env, MEDIUM_V6_VERIFIER: OK_V6() } }));
+    expect(out.ok).toBe(true);
   });
 });
