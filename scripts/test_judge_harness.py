@@ -457,6 +457,19 @@ class ProviderTests(unittest.TestCase):
         self.assertIsNone(res.error)
         self.assertEqual(res.text, "ok")
 
+    def test_hermes_same_provider_other_model_is_an_error(self):
+        res = self._run_hermes({"provider": "openai-codex", "model": "gpt-5.5", "failed": False, "input_tokens": 5, "output_tokens": 1})
+        self.assertIn("served model", res.error)
+        self.assertEqual(res.usage["served_model"], "gpt-5.5")
+
+    def test_claude_served_model_must_match_requested(self):
+        with tempfile.TemporaryDirectory() as d:
+            for served, bad in (("claude-opus-4-8", True), ("claude-sonnet-5-5", False)):
+                run = lambda cmd, **kw: mock.Mock(returncode=0, stdout=json.dumps({"result": "ok", "usage": {}, "modelUsage": {served: {}}}), stderr="")  # noqa: E731
+                with mock.patch.object(jh.subprocess, "run", run):
+                    res = jh.ClaudeCli("sonnet", Path(d)).call("hi")
+                self.assertEqual(res.error is not None, bad, served)
+
     def test_hermes_failed_flag_is_an_error(self):
         res = self._run_hermes({"provider": None, "model": None, "failed": True})
         self.assertIsNotNone(res.error)

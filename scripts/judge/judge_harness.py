@@ -716,6 +716,8 @@ class ClaudeCli(Provider):
             return CallResult(data.get("result") or "", secs, data.get("usage", {}), error=f"rc={r.returncode} {str(data.get('result'))[:300]}", model_id=self.model)
         usage = data.get("usage", {})
         model_id = next(iter(data.get("modelUsage", {}) or {self.model: 1}))
+        if self.model.lower() not in model_id.lower():
+            return CallResult(data.get("result", ""), secs, {"served_provider": "claude"}, error=f"fallback: requested model {self.model}, served model {model_id}", model_id=model_id)
         return CallResult(data.get("result", ""), secs, {
             "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
             "cache_read_tokens": usage.get("cache_read_input_tokens"), "cache_write_tokens": usage.get("cache_creation_input_tokens"),
@@ -755,6 +757,9 @@ class HermesCli(Provider):
             return CallResult(r.stdout, secs, usage, error=f"rc={r.returncode} failed={raw_u.get('failed')} {(r.stderr or r.stdout)[-300:]}", model_id=self.model)
         if served != self.provider:
             return CallResult(r.stdout, secs, usage, error=f"fallback: requested provider {self.provider}, served by {served}", model_id=usage.get("served_model") or self.model)
+        served_model = usage.get("served_model")
+        if served_model != self.model:
+            return CallResult(r.stdout, secs, usage, error=f"fallback: requested model {self.model}, served model {served_model}", model_id=served_model or self.model)
         return CallResult(r.stdout.strip(), secs, usage, None, usage.get("served_model") or self.model)
 
 
