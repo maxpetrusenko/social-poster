@@ -723,7 +723,12 @@ class FleetResearchAdapter(object):
                     for f in [pool.submit(open_job, u) for u in urls]:
                         f.result()
 
-        rows_all = collected + web_rows
+        rows_all, seen_rows = [], set()  # the fleet validator rejects duplicate canonical URLs, and queries overlap
+        for r in collected + web_rows:
+            key = canonical_url(r.get("url"))
+            if key and key not in seen_rows:
+                seen_rows.add(key)
+                rows_all.append(r)
         verified = [r for r in rows_all if r.get("status") == "verified"]
         validate = {"ran": False}
         try:  # the fleet ledger and its own validator (needs report.md next to ledger.jsonl)
