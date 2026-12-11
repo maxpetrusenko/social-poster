@@ -39,12 +39,18 @@ def block(start, end):
     return m.group(1) if m else ""
 mode = plan.get("modes", {}).get(name, {}).get(kind, plan.get("modes", {}).get(name, {}).get("*", "ok"))
 time.sleep(plan.get("sleep", 0))
+cfg = plan.get("sleep_by", {}).get(name + ":" + kind)  # seconds, or a list of seconds by call number of this provider and kind
+if cfg is not None:
+    counter = plan["calls_log"] + ".n." + name + "." + kind
+    idx = len(open(counter).read()) if os.path.exists(counter) else 0
+    open(counter, "a").write("x")
+    time.sleep((cfg[idx] if idx < len(cfg) else 0) if isinstance(cfg, list) else cfg)
 def done(text, rc=0):
     with open(plan["calls_log"], "a") as fh:
         fh.write(json.dumps({"name": name, "kind": kind, "t0": t0, "t1": time.time(), "mode": mode, "prompt": prompt if kind == "link_fix" else ""}) + "\n")
     if rc == 0:
         json.dump({"input_tokens": 100 + len(prompt) // 50, "output_tokens": 20, "provider": prov, "model": model,
-                   "estimated_cost_usd": 0.0002 if prov == "deepseek" else None}, open(usage, "w"))
+                   "estimated_cost_usd": 0.0002 if prov == "deepseek" else plan.get("notional_cost")}, open(usage, "w"))
         print(text)
     sys.exit(rc)
 if mode == "quota":
@@ -64,12 +70,27 @@ if kind == "revise":
         draft = re.sub(r"\[([^\]]+)\]\(" + re.escape(u) + r"\)", r"\1", draft)
     for t in plan.get("drop_text", []):
         draft = draft.replace(t, "")
+    for u in plan.get("hide_links", []):
+        draft = re.sub(r"\[([^\]]+)\]\(" + re.escape(u) + r"\)", lambda m: "<!-- " + m.group(1) + " " + u + " -->", draft)
+    for u in plan.get("bare_links", []):
+        draft = re.sub(r"\[([^\]]+)\]\(" + re.escape(u) + r"\)", u, draft)
+    if plan.get("invent_link"):
+        draft = draft.rstrip() + "\n\nSee also [a new source](%s).\n" % plan["invent_link"]
+    if plan.get("revise_text"):
+        done(plan["revise_text"])
     done(draft.rstrip() + "\n\nRevised.\n")
 if kind == "link_fix":
     revised = block("<<<REVISED", "REVISED>>>")
+    seg = prompt.split("MISSING LINKS")[1]
+    miss_txt, added_txt = seg.split("ADDED LINKS")[0], seg.split("ADDED LINKS")[1].split("ORIGINAL ARTICLE")[0]
+    if plan.get("link_fix_text"):
+        done(plan["link_fix_text"])
     if plan.get("link_fix_restores", True):
-        urls = re.findall(r"^- (\S+)", prompt.split("MISSING LINKS")[1].split("ORIGINAL ARTICLE")[0], re.M)
+        urls = re.findall(r"^- (\S+)", miss_txt, re.M)
         revised = revised.rstrip() + "\n\nSources: " + " ".join("[source](%s)" % u for u in urls) + "\n"
+    if plan.get("link_fix_removes_added", True):
+        for u in re.findall(r"^- (\S+)", added_txt, re.M):
+            revised = re.sub(r"\[([^\]]*)\]\(" + re.escape(u) + r"\)", r"\1", revised)
     done(revised)
 if kind == "rubric":
     rubric, _ = jh.load_rubric(jh.DEFAULT_RUBRIC)
@@ -89,6 +110,10 @@ if kind == "pairwise":
     want = plan.get("pairwise", "v1")
     if want == "tie":
         done(json.dumps({"winner": "tie", "reason": "x"}))
+    if want == "position":  # always answers A: the two orders pick different texts
+        done(json.dumps({"winner": "A", "reason": "x"}))
+    if want == "one_tie":  # a tie when the revised text is shown first, the revised text otherwise
+        done(json.dumps({"winner": "tie" if revised_is_a else "B", "reason": "x"}))
     winner_is_revised = want == "v1"
     done(json.dumps({"winner": "A" if revised_is_a == winner_is_revised else "B", "reason": "x"}))
 done("unhandled prompt")
@@ -277,9 +302,11 @@ class JudgeFamily(RoundCase):
 
     def test_no_judge_outside_the_writer_reviser_and_feedback_families_is_a_hard_stop(self):
         roles = self.roles(judge=["claude_sonnet"])  # the reviser's family only
-        summary = self.make(roles=roles).run()
+        summary = self.make(roles=roles, allow_degraded=True).run()  # (without the flag the config check already refuses it)
         self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["soft_failures"], {})
         self.assertIn("JudgeIndependenceError", self.rows("rubric_before")[-1]["reason"])
+        self.assertNotIn("judge_unavailable", json.dumps(summary))
         self.assertEqual(self.rows("revise"), [])  # soft or not, an independence breach never lets the run go on
         self.assertEqual([c for c in self.calls() if c["kind"] == "rubric"], [])
 
@@ -299,10 +326,10 @@ class JudgeFamily(RoundCase):
         r = self.make()
         orig = rounds.check_judge_family
 
-        def spy(authors, rev, fb, fam):
+        def spy(authors, rev, fb, fam, **kw):
             if fam == "deepseek" and getattr(self, "_flip", False):
                 fam = "claude"  # the provider reported a family the plan excluded
-            return orig(authors, rev, fb, fam)
+            return orig(authors, rev, fb, fam, **kw)
         self._flip = False
         with mock.patch.object(rounds, "check_judge_family", spy):
             self.seed_writer("claude")
@@ -493,6 +520,7 @@ class PublishFlag(RoundCase):
 
     def test_flag_true_stops_the_run_on_a_worse_revision(self):
         self.worse()
+        self.seed_writer("claude")
         r = self.make(judge_config={"judge_blocks_publish": True})
         summary = r.run()
         self.assertEqual(summary["status"], "failed")
@@ -501,6 +529,7 @@ class PublishFlag(RoundCase):
         self.assertEqual(self.rows("judge_round")[-1]["status"], "failed")
 
     def test_flag_true_does_not_block_a_better_revision(self):
+        self.seed_writer("claude")
         self.plan["score_before"], self.plan["score_after"] = 1, 2
         self.write_plan()
         summary = self.make(judge_config={"judge_blocks_publish": True}).run()
@@ -522,6 +551,7 @@ class PublishFlag(RoundCase):
         self.assertIn("judge result incomplete", rj["worse_or_incomplete"])
         shutil.rmtree(os.path.join(self.pkg, "evals"))
         os.makedirs(os.path.join(self.pkg, "evals"))
+        self.seed_writer("claude")
         hard = self.make(judge_config={"judge_blocks_publish": True}).run()
         self.assertEqual(hard["status"], "failed")
         self.assertEqual(self.rows("revise"), [])
@@ -611,6 +641,563 @@ class DryRunAndMisc(RoundCase):
         summary = self.make(graph=g).run()
         self.assertEqual(summary["status"], "failed")
         self.assertIn("revise_dropped_hero", self.rows("revise")[-1]["reason"])
+
+
+def round_graph(**timeouts):
+    """The revision-round graph with shorter stage timeouts for the judge stages (seconds by stage id)."""
+    with open(ROUND_GRAPH) as fh:
+        g = json.load(fh)
+    for sid, t in timeouts.items():
+        g["stages"][sid]["timeout_s"] = t
+    return g
+
+
+def stage_ctx(r, sid, **kw):
+    return runner.StageCtx(r, sid, r.stages[sid], __import__("time").monotonic() + 30, 1, **kw)
+
+
+class JudgeOutageVsIndependence(RoundCase):
+    """A judge route that is down is an outage (soft unless judge_blocks_publish); no eligible family is a config error."""
+
+    def deepseek_times_out(self, seconds=6):
+        self.plan["sleep_by"] = {"hermes_deepseek:rubric": seconds}
+        self.write_plan()
+
+    def test_timeout_of_the_only_eligible_route_is_an_outage_and_the_run_goes_on_when_the_flag_is_false(self):
+        self.seed_writer("claude")  # feedback by Gemini, so DeepSeek is the only eligible judge
+        self.deepseek_times_out()
+        summary = self.make(graph=round_graph(rubric_before=3, judge=3), judge_config={"judge_blocks_publish": False}).run()
+        self.assertEqual(summary["status"], "ok", summary)
+        self.assertNotIn("JudgeIndependenceError", json.dumps(summary) + json.dumps(self.rows()))
+        self.assertEqual(sorted(summary["soft_failures"]), ["judge", "rubric_before"])
+        for reason in summary["soft_failures"].values():
+            self.assertTrue(reason.startswith("judge_unavailable"), reason)
+        verdict = [r for r in self.rows("rubric_before") if r["reason"] and r["reason"].startswith("judge_unavailable")][-1]
+        self.assertEqual((verdict["extra"]["outcome"], verdict["extra"]["kind"]), ("no_verdict", "judge_outage"))
+        calls = [r for r in self.rows("rubric_before") if r["status"] == "timeout"]
+        self.assertEqual(len(calls), 2)  # the same route was tried once more before it counted as down
+        self.assertEqual({r["provider"] for r in calls}, {"hermes_deepseek"})
+        art = self.jload("evals/rubric-r1-before.json")
+        self.assertTrue(art["no_verdict"])
+        self.assertEqual(art["binding"]["round"], 1)
+        rj = self.jload("evals/judge-round-r1.json")
+        self.assertIn("no_verdict", rj["rubric"]["before_no_verdict"])
+        self.assertIn("judge result incomplete", rj["worse_or_incomplete"])
+        self.assertGreater(len(self.rows("revise")), 0)  # revise ran: the outage did not stop the round
+
+    def test_the_same_outage_blocks_when_the_flag_is_true(self):
+        self.seed_writer("claude")
+        self.deepseek_times_out()
+        summary = self.make(graph=round_graph(rubric_before=3, judge=3), judge_config={"judge_blocks_publish": True}).run()
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["soft_failures"], {})
+        self.assertIn("judge_unavailable", summary["detail"])
+        self.assertNotIn("JudgeIndependenceError", summary["detail"])
+        self.assertEqual(self.rows("revise"), [])
+
+    def test_a_timeout_is_retried_once_on_the_same_route_and_can_succeed(self):
+        self.seed_writer("claude")
+        self.plan["sleep_by"] = {"hermes_deepseek:rubric": [6, 0]}  # first call too slow, the retry answers
+        self.write_plan()
+        summary = self.make(graph=round_graph(rubric_before=3, judge=3)).run()
+        self.assertEqual(summary["status"], "ok", summary)
+        self.assertEqual(summary["soft_failures"], {})
+        rows = [(r["provider"], r["status"]) for r in self.rows("rubric_before") if r["provider"]]
+        self.assertEqual([st for _, st in rows][0], "timeout")
+        self.assertEqual({p for p, _ in rows}, {"hermes_deepseek"})
+        self.assertIsNotNone(self.jload("evals/judge-round-r1.json")["rubric"]["before"])
+
+    def test_no_eligible_family_is_always_fatal_and_never_called_an_outage(self):
+        roles = self.roles(judge=["claude_sonnet"])
+        summary = self.make(roles=roles, allow_degraded=True, judge_config={"judge_blocks_publish": False}).run()
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["soft_failures"], {})
+        self.assertTrue(self.rows("rubric_before")[-1]["reason"].startswith("JudgeIndependenceError"))
+
+    def test_plan_separates_no_eligible_family_from_eligible_routes_already_tried(self):
+        self.seed_writer("claude")
+        r = self.make()
+        ctx = stage_ctx(r, "rubric_before", provider_only=["hermes_deepseek"], exclude=["hermes_deepseek"])
+        plan = rounds.judge_plan(ctx, 1)  # the runner's timeout fallback state: the only eligible route was just tried
+        self.assertEqual([p["name"] for p in plan.all], ["hermes_deepseek"])
+        self.assertEqual(plan.now, [])
+        roles = self.roles(judge=["claude_sonnet"])
+        r2 = self.make(roles=roles, allow_degraded=True)
+        with self.assertRaises(rounds.JudgeIndependenceError):
+            rounds.judge_plan(stage_ctx(r2, "rubric_before", provider_only=["claude_sonnet"], exclude=["claude_sonnet"]), 1)
+
+
+class StaleJudgeArtifacts(RoundCase):
+    def test_a_rerun_with_pairwise_down_reports_no_verdict_not_an_old_verdict(self):
+        self.seed_writer("claude")
+        self.assertEqual(self.make().run()["status"], "ok")
+        old_hash = self.jload("evals/pairwise-r1-ab.json")["article_hash"]
+        self.plan["modes"]["hermes_deepseek"] = {"pairwise": "quota"}
+        self.write_plan()
+        summary = self.make().run()  # same package, the article is now the revised one: a new round on a new text
+        self.assertEqual(summary["status"], "ok", summary)
+        self.assertEqual(sorted(summary["soft_failures"]), ["pairwise_ab", "pairwise_ba"])
+        rj = self.jload("evals/judge-round-r1.json")
+        self.assertEqual(rj["pairwise"]["verdict"], "no_verdict")
+        self.assertEqual(rj["pairwise"]["detail"], "no_verdict")
+        self.assertIsNone(rj["pairwise"]["v0_first"])
+        self.assertIn("no_verdict", rj["pairwise"]["no_verdict_reasons"]["ab"])
+        ab = self.jload("evals/pairwise-r1-ab.json")
+        self.assertTrue(ab["no_verdict"])
+        self.assertNotEqual(rj["article_hash"], old_hash)
+        self.assertIn("judge result incomplete", rj["worse_or_incomplete"])
+
+    def test_an_artifact_bound_to_other_texts_is_ignored_by_the_round_summary(self):
+        self.seed_writer("claude")
+        self.assertEqual(self.make().run()["status"], "ok")
+        for rel in ("evals/rubric-r1-after.json", "evals/pairwise-r1-ba.json", "evals/rubric-r1-before.json"):
+            d = self.jload(rel)
+            d["binding"]["after_sha256"] = "0" * 64
+            d["binding"]["before_sha256"] = "1" * 64 if "before" in rel else d["binding"]["before_sha256"]
+            with open(os.path.join(self.pkg, rel), "w") as fh:
+                json.dump(d, fh)
+        self.assertEqual(self.make(only="judge_round").run()["status"], "ok")
+        rj = self.jload("evals/judge-round-r1.json")
+        self.assertIsNone(rj["rubric"]["after"])
+        self.assertIsNone(rj["rubric"]["before"])
+        self.assertTrue(rj["rubric"]["after_no_verdict"].startswith("ignored"))
+        self.assertTrue(rj["rubric"]["before_no_verdict"].startswith("ignored"))
+        self.assertEqual(rj["pairwise"]["verdict"], "no_verdict")
+        self.assertEqual(rj["pairwise"]["v0_first"], "B")  # the still-valid ab file is read, the stale ba one is not
+        self.assertIsNone(rj["pairwise"]["v1_first"])
+
+    def test_every_artifact_carries_the_round_and_both_text_hashes(self):
+        self.seed_writer("claude")
+        self.assertEqual(self.make().run()["status"], "ok")
+        pre = bodies.sha256_bytes(open(os.path.join(self.pkg, "evals", "rounds", "r1-before.md"), "rb").read())
+        post = bodies.sha256_bytes(open(os.path.join(self.pkg, "article-v2.md"), "rb").read())
+        for rel in ("evals/rubric-r1-after.json", "evals/pairwise-r1-ab.json", "evals/pairwise-r1-ba.json", "evals/judge-round-r1.json"):
+            self.assertEqual(self.jload(rel)["binding"], {"round": 1, "before_sha256": pre, "after_sha256": post}, rel)
+        b = self.jload("evals/rubric-r1-before.json")["binding"]
+        self.assertEqual((b["round"], b["before_sha256"], b["after_sha256"]), (1, pre, None))
+
+    def test_judge_stage_resume_inputs_include_the_article_texts(self):
+        self.seed_writer("claude")
+        r = self.make()
+        self.assertEqual(r.run()["status"], "ok")
+        before = {s: r.input_hash(s) for s in ("rubric_before", "judge", "pairwise_ab", "pairwise_ba", "judge_round")}
+        with open(os.path.join(self.pkg, "article-v2.md"), "a") as fh:
+            fh.write("A human edit after the round.\n")
+        after = {s: r.input_hash(s) for s in before}
+        for s in ("judge", "pairwise_ab", "pairwise_ba", "judge_round"):
+            self.assertNotEqual(before[s], after[s], s)
+        self.assertEqual(before["rubric_before"], after["rubric_before"])  # it scored the pre-revision text, which did not change
+
+    def test_resume_does_not_reuse_a_judge_result_after_the_article_changed(self):
+        self.seed_writer("claude")
+        self.assertEqual(self.make().run()["status"], "ok")
+        with open(os.path.join(self.pkg, "article-v2.md"), "a") as fh:
+            fh.write("A human edit after the round.\n")
+        self.make(resume=True, only="judge").run()
+        statuses = [r["status"] for r in self.rows("judge")]
+        self.assertNotEqual(statuses[-1], "skipped_resume")
+
+    def test_stage_bodies_delete_their_own_output_first(self):
+        self.seed_writer("claude")
+        os.makedirs(os.path.join(self.pkg, "evals"), exist_ok=True)
+        stale = os.path.join(self.pkg, "evals", "pairwise-r1-ab.json")
+        with open(stale, "w") as fh:
+            json.dump({"winner": "B", "binding": {}}, fh)
+        self.plan["modes"]["hermes_deepseek"] = {"pairwise": "quota"}
+        self.plan["modes"]["hermes_gemini"] = {"pairwise": "quota"}
+        self.write_plan()
+        self.make().run()
+        self.assertTrue(self.jload("evals/pairwise-r1-ab.json").get("no_verdict"))
+
+
+class LinksGateStrict(RoundCase):
+    def test_a_link_moved_into_an_html_comment_fails_the_gate_and_link_fix_restores_it(self):
+        self.plan["hide_links"] = ["https://example.com/regulator"]
+        self.write_plan()
+        summary = self.make().run()
+        self.assertEqual(summary["status"], "ok", summary)
+        gates = self.rows("links_retained")
+        self.assertEqual([g["status"] for g in gates], ["failed", "ok"])
+        self.assertEqual(gates[0]["extra"]["missing"], ["https://example.com/regulator"])
+        fix_prompt = [c for c in self.calls() if c["kind"] == "link_fix"][0]["prompt"]
+        self.assertIn("[hidden]", fix_prompt)
+
+    def test_a_link_left_as_a_bare_url_is_not_a_retained_link(self):
+        self.plan["bare_links"] = ["https://example.org/operator?x=1"]
+        self.write_plan()
+        self.assertEqual(self.make().run()["status"], "ok")
+        self.assertEqual([g["status"] for g in self.rows("links_retained")], ["failed", "ok"])
+        fix_prompt = [c for c in self.calls() if c["kind"] == "link_fix"][0]["prompt"]
+        self.assertIn("[not_clickable]", fix_prompt)
+
+    def test_a_comment_link_that_is_not_fixed_stops_the_run_needs_human(self):
+        self.plan["hide_links"] = ["https://example.com/regulator"]
+        self.plan["link_fix_restores"] = False
+        self.write_plan()
+        summary = self.make().run()
+        self.assertEqual(summary["status"], "needs_human")
+        rep = self.jload("evals/links-retained-r1.json")
+        self.assertEqual([(m["url"], m["reason"]) for m in rep["missing"]], [("https://example.com/regulator", "hidden")])
+        self.assertEqual(self.rows("judge"), [])
+
+    def test_an_invented_link_fails_the_gate_with_a_machine_readable_list_and_link_fix_removes_it(self):
+        self.plan["invent_link"] = "https://invented.example/study"
+        self.write_plan()
+        summary = self.make().run()
+        self.assertEqual(summary["status"], "ok", summary)
+        gates = self.rows("links_retained")
+        self.assertEqual([g["status"] for g in gates], ["failed", "ok"])
+        self.assertEqual(gates[0]["extra"]["added_links"], ["https://invented.example/study"])
+        with open(os.path.join(self.pkg, "article-v2.md")) as fh:
+            self.assertNotIn("(https://invented.example/study)", fh.read())  # taken out of the revised text
+
+    def test_an_invented_link_that_link_fix_leaves_in_stops_the_run_and_the_report_lists_it(self):
+        self.plan["invent_link"] = "https://invented.example/study"
+        self.plan["link_fix_removes_added"] = False
+        self.write_plan()
+        summary = self.make().run()
+        self.assertEqual(summary["status"], "needs_human")
+        rep = self.jload("evals/links-retained-r1.json")
+        self.assertFalse(rep["ok"])
+        self.assertEqual([a["url"] for a in rep["added_links"]], ["https://invented.example/study"])
+        self.assertEqual(rep["missing"], [])
+        self.assertEqual([x for s in ("judge", "pairwise_ab", "pairwise_ba") for x in self.rows(s)], [])
+
+    def test_a_link_the_package_lists_as_a_source_is_not_an_invented_one(self):
+        os.makedirs(os.path.join(self.pkg, "sources"))
+        with open(os.path.join(self.pkg, "sources", "source-manifest.yaml"), "w") as fh:
+            fh.write("sources:\n  - url: https://invented.example/study\n")
+        self.plan["invent_link"] = "https://invented.example/study"
+        self.write_plan()
+        self.assertEqual(self.make().run()["status"], "ok")
+        self.assertEqual([g["status"] for g in self.rows("links_retained")], ["ok"])
+
+    def test_the_old_harness_check_keeps_its_behaviour_for_old_run_data(self):
+        jh, _ = rounds.harness()
+        md0 = "A [x](https://Example.com/a?Q=1) end.\n"
+        hidden = "A x end.\n<!-- https://Example.com/a?Q=1 -->\n"
+        self.assertEqual(jh.check_links_kept(md0, hidden, [])["count"], 0)  # the old check accepts a hidden link
+        self.assertEqual(len(jh.check_links_retained(md0, hidden)["missing"]), 1)
+
+
+class RevisionOutputGuard(RoundCase):
+    HOOK = "Stop hook: session summary saved. Nothing else to report for this turn, the task is complete and the notes are filed."
+
+    def test_validate_article_output(self):
+        art = "# Title\n\n### Sub\n\n## A\n\nbody one\n\n## B\n\nbody two\n"
+        self.assertIsNone(rounds.validate_article_output(art, art + "extra\n", 0.9))
+        self.assertIn("minimum", rounds.validate_article_output(art, "# Title\n", 0.6))
+        self.assertIn("no H1", rounds.validate_article_output(art, art.replace("# Title\n", "Title\n"), 0.6))
+        self.assertIn("changed the H1", rounds.validate_article_output(art, art.replace("# Title", "# Other"), 0.6))
+        self.assertIn("headings", rounds.validate_article_output(art, "# Title\n\n" + "plain text " * 40, 0.6))
+        self.assertIsNone(rounds.validate_article_output("no heading at all " * 5, "short " * 20, 0.5))
+
+    def test_a_revise_result_that_is_not_the_article_is_invalid_model_output_and_writes_nothing(self):
+        self.plan["revise_text"] = self.HOOK
+        self.write_plan()
+        g = round_graph()
+        g["stages"]["revise"]["min_chars"] = 0  # the guard must not depend on the stage's own char floor
+        summary = self.make(graph=g).run()
+        self.assertEqual(summary["status"], "failed")
+        self.assertTrue(self.rows("revise")[-1]["reason"].startswith("invalid_model_output: revise"))
+        self.assertEqual(sorted(n for n in os.listdir(self.pkg) if n.startswith("article-")), ["article-v1.md"])
+
+    def test_a_link_fix_result_that_is_not_the_article_leaves_the_revision_untouched(self):
+        self.plan["drop_links"] = ["https://example.com/regulator"]
+        self.plan["link_fix_text"] = self.HOOK
+        self.write_plan()
+        g = round_graph()
+        g["stages"]["link_fix"]["min_chars"] = 0
+        summary = self.make(graph=g).run()
+        self.assertNotEqual(summary["status"], "ok")
+        fix = self.rows("link_fix")[-1]
+        self.assertTrue(fix["reason"].startswith("invalid_model_output: link_fix"), fix)
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "evals", "link-fix", "r1-before.md")))
+        self.assertIn("Revised.", open(os.path.join(self.pkg, "article-v2.md")).read())
+
+
+class UnknownWriterFamily(RoundCase):
+    def test_unknown_writer_is_recorded_as_not_independent_when_the_flag_is_false(self):
+        summary = self.make().run()
+        self.assertEqual(summary["status"], "ok", summary)
+        rj = self.jload("evals/judge-round-r1.json")
+        self.assertEqual((rj["writer_family"], rj["judge_independent_of_writer"], rj["judge_independence_reason"]),
+                         ("unknown", False, "writer_family_unknown"))
+        self.assertTrue(rj["warnings"])
+        self.assertFalse(rj["blocked"])
+        for r in [x for s in ("rubric_before", "judge", "pairwise_ab") for x in self.rows(s) if x["status"] in ("ok", "fallback_used")]:
+            self.assertEqual((r["extra"]["independent"], r["extra"]["independence_reason"]), (False, "writer_family_unknown"))
+        self.assertEqual(self.jload("evals/feedback-r1.json")["independence_reason"], "writer_family_unknown")
+
+    def test_unknown_writer_blocks_before_any_judge_call_when_the_flag_is_true(self):
+        summary = self.make(judge_config={"judge_blocks_publish": True}).run()
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("writer_family_unknown", summary["detail"])
+        self.assertEqual([c for c in self.calls() if c["kind"] in ("rubric", "pairwise")], [])
+        self.assertEqual(self.rows("revise"), [])
+
+    def test_unknown_writer_never_lets_the_judge_be_the_reviser_or_feedback_family(self):
+        roles = self.roles(feedback=["claude_sonnet"], judge=["hermes_gemini", "hermes_deepseek"])
+        self.assertEqual(self.make(roles=roles).run()["status"], "ok")
+        self.assertEqual({c["name"] for c in self.calls() if c["kind"] in ("rubric", "pairwise")}, {"hermes_gemini"})
+        roles = self.roles(feedback=["hermes_gemini"], judge=["hermes_gemini"])  # the only judge family is the feedback family
+        shutil.rmtree(os.path.join(self.pkg, "evals"))
+        os.makedirs(os.path.join(self.pkg, "evals"))
+        s = self.make(roles=roles, allow_degraded=True).run()
+        self.assertEqual(s["status"], "failed")
+        self.assertIn("JudgeIndependenceError", self.rows("rubric_before")[-1]["reason"])
+
+    def test_the_writer_family_is_read_from_the_stage_log_row_and_a_reviser_row_does_not_replace_it(self):
+        self.seed_writer("gemini")
+        r = self.make()
+        self.assertEqual(r.original_writer_family(), ("gemini", "stage_log"))
+        self.assertEqual(r.run()["status"], "ok")
+        self.assertEqual(r.original_writer_family(), ("gemini", "stage_log"))  # claude revised it; claude did not write it
+        self.assertEqual(self.jload("evals/judge-round-r1.json")["writer_family"], "gemini")
+        self.assertTrue(self.jload("evals/judge-round-r1.json")["judge_independent_of_writer"])
+
+    def test_after_a_revision_of_an_unknown_writer_the_writer_is_still_unknown(self):
+        r = self.make()
+        self.assertEqual(r.run()["status"], "ok")
+        self.assertEqual(r.original_writer_family(), (None, "unknown"))
+
+    def test_judge_config_can_name_the_writer_of_a_package_written_outside_the_orchestrator(self):
+        s = self.make(judge_config={"judge_blocks_publish": True, "writer_family": "claude"}).run()
+        self.assertEqual(s["status"], "ok", s)
+        rj = self.jload("evals/judge-round-r1.json")
+        self.assertEqual((rj["writer_family"], rj["writer_family_source"], rj["judge_independent_of_writer"]), ("claude", "config", True))
+        for bad in ("", 3):
+            with self.assertRaises(rounds.ConfigError):
+                rounds.load_config({"writer_family": bad})
+
+
+class JudgeChoiceFollowsFeedback(RoundCase):
+    def test_without_a_route_safe_for_every_feedback_provider_the_parallel_graph_stops_and_the_message_is_a_config_error(self):
+        self.seed_writer("deepseek")
+        # feedback chain gemini, claude; judge chain gemini, deepseek; the writer is deepseek: no route is safe for both
+        s = self.make().run()
+        self.assertEqual(s["status"], "failed")
+        self.assertIn("JudgeIndependenceError", self.rows("rubric_before")[-1]["reason"])
+        self.assertEqual(self.rows("revise"), [])
+
+    def test_rubric_before_that_waits_for_feedback_uses_the_completed_feedback_family(self):
+        self.seed_writer("deepseek")
+        self.plan["modes"]["hermes_gemini"] = {"feedback": "quota"}  # feedback falls back to Claude, so Gemini may judge
+        self.write_plan()
+        g = round_graph()
+        g["stages"]["rubric_before"]["needs"] = ["pre_review_gate", "feedback"]
+        s = self.make(graph=g).run()
+        self.assertEqual(s["status"], "ok", s)
+        rj = self.jload("evals/judge-round-r1.json")
+        self.assertEqual((rj["feedback"]["family"], rj["judge"]["provider"]), ("claude", "hermes_gemini"))
+        fb_end = max(PARSE(x["end"]) for x in self.rows("feedback"))
+        self.assertGreaterEqual(PARSE(self.rows("rubric_before")[0]["start"]), fb_end - 0.001)
+        row = [x for x in self.rows("rubric_before") if x["status"] in ("ok", "fallback_used")][0]
+        self.assertEqual((row["extra"]["feedback_mode"], row["extra"]["feedback_families"]), ("completed", ["claude"]))
+
+    def test_round_two_keeps_the_feedback_dependency_of_rubric_before(self):
+        g = round_graph()
+        g["stages"]["rubric_before"]["needs"] = ["pre_review_gate", "feedback"]
+        e = rounds.expand_rounds(g, 2)
+        self.assertEqual(e["stages"]["rubric_before_r2"]["needs"], ["judge_round", "feedback_r2"])
+
+    def test_a_feedback_record_for_another_text_is_not_used_to_pick_the_judge(self):
+        self.seed_writer("claude")
+        r = self.make()
+        self.assertEqual(r.run()["status"], "ok")
+        fb = self.jload("evals/feedback-r1.json")
+        fb["article_hash"] = "f" * 64
+        with open(os.path.join(self.pkg, "evals", "feedback-r1.json"), "w") as fh:
+            json.dump(fb, fh)
+        with self.assertRaises(rounds.JudgeIndependenceError):
+            rounds.judge_plan(stage_ctx(r, "judge"), 1)
+
+    def test_the_judge_rows_say_which_feedback_families_the_choice_covered(self):
+        self.seed_writer("claude")
+        self.assertEqual(self.make().run()["status"], "ok")
+        before = [x for x in self.rows("rubric_before") if x["status"] in ("ok", "fallback_used")][0]
+        after = [x for x in self.rows("judge") if x["status"] in ("ok", "fallback_used")][0]
+        self.assertEqual(before["extra"]["feedback_mode"], "any_possible")
+        self.assertEqual(before["extra"]["feedback_families"], ["claude", "gemini"])
+        self.assertEqual((after["extra"]["feedback_mode"], after["extra"]["feedback_families"]), ("completed", ["gemini"]))
+
+
+class PublishFlagTable(RoundCase):
+    """judge_blocks_publish true: one defined outcome per pairwise result (README table); false only records it."""
+    CASES = (("v1", "v1_wins", "v1_wins", False), ("v0", "v0_wins", "v0_wins", True), ("tie", "tie", "tie", True),
+             ("position", "inconclusive", "position_disagreement", True), ("one_tie", "inconclusive", "one_order_tie", True))
+
+    def run_case(self, pairwise, flag):
+        shutil.rmtree(os.path.join(self.pkg, "evals"), ignore_errors=True)
+        os.makedirs(os.path.join(self.pkg, "evals"))
+        for f in [n for n in os.listdir(self.pkg) if n.startswith("article-v") and n != "article-v1.md"]:
+            os.remove(os.path.join(self.pkg, f))
+        self.seed_writer("claude")
+        self.plan["pairwise"] = pairwise
+        self.plan["score_before"], self.plan["score_after"] = 1, 2
+        self.write_plan()
+        return self.make(judge_config={"judge_blocks_publish": flag}).run()
+
+    def test_each_pairwise_outcome_blocks_or_passes_as_documented(self):
+        for pairwise, verdict, detail, blocks in self.CASES:
+            s = self.run_case(pairwise, True)
+            rj = self.jload("evals/judge-round-r1.json")
+            self.assertEqual((rj["pairwise"]["verdict"], rj["pairwise"]["detail"]), (verdict, detail), pairwise)
+            self.assertEqual(rj["blocked"], blocks, pairwise)
+            self.assertEqual(s["status"], "failed" if blocks else "ok", (pairwise, s["detail"]))
+            if blocks:
+                self.assertIn("judge_blocks_publish", s["detail"])
+
+    def test_with_the_flag_false_every_outcome_is_recorded_and_none_blocks(self):
+        for pairwise, verdict, detail, blocks in self.CASES:
+            s = self.run_case(pairwise, False)
+            rj = self.jload("evals/judge-round-r1.json")
+            self.assertEqual(s["status"], "ok", pairwise)
+            self.assertFalse(rj["blocked"])
+            self.assertEqual(bool(rj["worse_or_incomplete"]), blocks, pairwise)
+
+    def test_no_verdict_from_an_outage_blocks_with_the_flag_true_and_is_recorded_with_it_false(self):
+        self.seed_writer("claude")
+        self.plan["modes"]["hermes_deepseek"] = {"pairwise": "quota"}
+        self.write_plan()
+        soft = self.make(judge_config={"judge_blocks_publish": False}).run()
+        self.assertEqual(soft["status"], "ok", soft)
+        self.assertEqual(self.jload("evals/judge-round-r1.json")["pairwise"]["verdict"], "no_verdict")
+        shutil.rmtree(os.path.join(self.pkg, "evals"))
+        os.makedirs(os.path.join(self.pkg, "evals"))
+        for f in [n for n in os.listdir(self.pkg) if n.startswith("article-v") and n != "article-v1.md"]:
+            os.remove(os.path.join(self.pkg, f))
+        self.seed_writer("claude")
+        hard = self.make(judge_config={"judge_blocks_publish": True}).run()
+        self.assertEqual(hard["status"], "failed")
+        self.assertIn("judge_unavailable", hard["detail"])
+
+
+class SoftOnlyCoversOutages(RoundCase):
+    """soft: true never swallows a code error, a forbidden credential, an independence error or a deterministic gate."""
+
+    def test_a_code_error_in_a_soft_stage_is_fatal(self):
+        self.seed_writer("claude")
+        with mock.patch.object(rounds, "_score", side_effect=KeyError("boom")):
+            s = self.make(judge_config={"judge_blocks_publish": False}).run()
+        self.assertEqual(s["status"], "failed")
+        self.assertEqual(s["soft_failures"], {})
+        self.assertIn("exception", s["detail"])
+
+    def test_a_forbidden_credential_inside_the_judge_call_is_fatal(self):
+        self.seed_writer("claude")
+        real = model_call.call_role
+
+        def spy(roles, role, *a, **kw):
+            if role == "judge":
+                raise model_call.ForbiddenCredential("ANTHROPIC_API_KEY set in the environment")
+            return real(roles, role, *a, **kw)
+        with mock.patch.object(model_call, "call_role", spy):
+            s = self.make(judge_config={"judge_blocks_publish": False}).run()
+        self.assertEqual(s["status"], "failed")
+        self.assertEqual(s["soft_failures"], {})
+        self.assertIn("ForbiddenCredential", s["detail"])
+
+    def test_an_independence_error_inside_the_judge_call_is_fatal(self):
+        self.seed_writer("claude")
+        real = model_call.call_role
+
+        def spy(roles, role, *a, **kw):
+            if role == "judge":
+                raise model_call.IndependenceError("every judge provider shares the writer family")
+            return real(roles, role, *a, **kw)
+        with mock.patch.object(model_call, "call_role", spy):
+            s = self.make(judge_config={"judge_blocks_publish": False}).run()
+        self.assertEqual(s["status"], "failed")
+        self.assertEqual(s["soft_failures"], {})
+        self.assertIn("IndependenceError", s["detail"])
+
+    def test_a_forbidden_credential_in_feedback_is_not_a_skipped_provider(self):
+        real = model_call.call_role
+
+        def spy(roles, role, *a, **kw):
+            if role == "feedback":
+                raise model_call.ForbiddenCredential("OPENAI_API_KEY set in the environment")
+            return real(roles, role, *a, **kw)
+        with mock.patch.object(model_call, "call_role", spy):
+            s = self.make().run()
+        self.assertEqual(s["status"], "failed")
+        self.assertIn("ForbiddenCredential", s["detail"])
+        self.assertNotIn("feedback", [c["kind"] for c in self.calls()] if os.path.exists(self.calls_path) else [])  # not "skipped, next provider"
+        self.assertEqual(self.rows("revise"), [])
+
+    def test_missing_outputs_of_a_soft_stage_are_fatal(self):
+        self.seed_writer("claude")
+        r = runner.Runner(self.pkg, graph=round_graph(), roles=self.roles(), dry_run=False, shadow=True,
+                          body_overrides={"pre_review_gate": bodies.dry_gate, "hero_gate": bodies.dry_hero_gate, "judge": lambda ctx: {}})
+        s = r.run()
+        self.assertEqual(s["status"], "failed")
+        self.assertEqual(s["soft_failures"], {})
+        self.assertIn("missing_outputs", s["detail"])
+
+    def test_a_refused_gate_in_a_soft_stage_is_fatal(self):
+        g = round_graph()
+        g["stages"]["revise"]["regate"] = ["pre_review_gate"]  # no links gate: judge stages are refused
+        s = self.make(graph=g, judge_config={"judge_blocks_publish": False}).run()
+        self.assertEqual(s["status"], "failed")
+        self.assertEqual(s["soft_failures"], {})
+        self.assertIn("review_blocked_by_gate", s["detail"])
+
+    def test_a_failed_links_gate_is_fatal_in_soft_mode(self):
+        self.plan["drop_links"] = ["https://example.com/regulator"]
+        self.plan["link_fix_restores"] = False
+        self.write_plan()
+        s = self.make(judge_config={"judge_blocks_publish": False}).run()
+        self.assertEqual(s["status"], "needs_human")
+        self.assertEqual(s["soft_failures"], {})
+
+
+class CostFields(RoundCase):
+    def test_round_cost_is_metered_only_and_the_notional_subscription_price_has_its_own_field(self):
+        roles = self.roles(feedback=["claude_sonnet"])  # Gemini judges: a subscription route
+        self.plan["notional_cost"] = 0.05
+        self.write_plan()
+        self.assertEqual(self.make(roles=roles).run()["status"], "ok")
+        rec = self.jload("evals/judge-round-r1.json")
+        self.assertEqual((rec["cost_usd_est"], rec["cost_usd_billed"]), (0.0, 0.0))
+        self.assertGreater(rec["cost_usd_notional_subscription"], 0.0)
+        self.assertEqual(rec["cost_usd_notional_subscription"], rec["cost_usd_est_subscription_routes"])
+        for r in self.rows("rubric_before") + self.rows("judge"):
+            self.assertEqual(r["cost_usd_billed"], 0.0)
+            self.assertEqual(r["cost_usd_notional"], 0.05)
+        self.assertEqual(rec["cost_usd_est"], self.rows("judge_round")[-1]["extra"]["cost_usd_billed"])
+
+    def test_a_metered_row_bills_its_cost_and_has_no_notional_part(self):
+        self.seed_writer("claude")
+        self.assertEqual(self.make().run()["status"], "ok")
+        for r in self.rows("judge"):
+            self.assertEqual((r["cost_usd_billed"], r["cost_usd_notional"]), (0.0002, None))
+        rec = self.jload("evals/judge-round-r1.json")
+        self.assertEqual(rec["cost_usd_billed"], round(0.0002 * 4, 6))
+
+
+class IndependenceConfigCheck(unittest.TestCase):
+    def roles(self, **over):
+        roles = copy.deepcopy(model_call.load_roles())
+        roles["roles"].update(over)
+        return roles
+
+    def test_default_roles_are_full_with_a_note_about_the_first_route(self):
+        res = model_call.check_independence(model_call.load_roles())
+        self.assertEqual(res["independence"], "full")
+        self.assertTrue(any("first judge route is family gemini" in n and "only when the writer family is known" in n for n in res["notes"]))
+
+    def test_a_judge_role_that_only_has_the_reviser_or_writer_family_is_a_clash(self):
+        with self.assertRaises(model_call.IndependenceError) as cm:
+            model_call.check_independence(self.roles(judge=["claude_sonnet", "hermes_gemini"]))  # writer gemini, reviser claude
+        self.assertIn("writer family gemini or reviser family claude equals every judge family", str(cm.exception))
+        self.assertEqual(model_call.check_independence(self.roles(judge=["claude_sonnet", "hermes_gemini"]), allow_degraded=True)["independence"],
+                         "degraded")
+
+    def test_the_old_all_writer_clash_is_kept(self):
+        with self.assertRaises(model_call.IndependenceError) as cm:
+            model_call.check_independence(self.roles(verifier=["hermes_gemini"]))
+        self.assertIn("writer family gemini equals verifier family", str(cm.exception))
 
 
 if __name__ == "__main__":

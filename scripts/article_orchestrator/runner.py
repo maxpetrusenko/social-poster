@@ -49,8 +49,11 @@ LINKS_STAGE = "links_retained"
 # Gated stages that run on a text no revision has produced yet, or that repair a failed links gate: they are the only
 # gated stages that may start without an ok links_retained row for the current article hash.
 PRE_LINKS_STAGE_IDS = ("rubric_before", "feedback", "revise", "link_fix", "link_fix_r2")
-# Failure reasons of a soft (measurement) stage that stay fatal even when judge_blocks_publish is false.
-HARD_REASON_PREFIXES = ("review_blocked_by_gate", "IndependenceError", "JudgeIndependenceError", "ForbiddenCredential")
+# The only failure reasons of a soft (measurement) stage that may be recorded instead of stopping the run while
+# judge_blocks_publish is false: a typed judge-route outage (rounds.JudgeOutage: every eligible route failed or timed
+# out). Everything else stays fatal: code errors ("exception: ..."), missing outputs, a refused gate, a failed
+# deterministic gate, IndependenceError/JudgeIndependenceError, ForbiddenCredential.
+SOFT_REASON_PREFIXES = ("judge_unavailable",)
 GATE_FIX_CAP = 2
 KINDS = ("code", "model")
 STATUSES = ("ok", "failed", "timeout", "skipped_resume", "fallback_used")
@@ -164,10 +167,11 @@ class StageCtx(object):
         return procutil.run_group(argv, self.deadline - time.monotonic(), input_text=input_text,
                                   env=env if env is not None else self.runner.child_env(self.stage), cwd=cwd)
 
-    def call_model(self, role, prompt, fake_text=None, only=None, skip_families=None):
+    def call_model(self, role, prompt, fake_text=None, only=None, skip_families=None, until=None):
         """One model call through the role chain. only = provider names to use (intersected with the stage's own
         timeout-fallback list); skip_families overrides the default "never the family that wrote the text" skip, for
-        stages that do their own, stricter family planning (feedback, judge)."""
+        stages that do their own, stricter family planning (feedback, judge). until = a time.monotonic() value that caps
+        this one call below the stage deadline (a judge call keeps time for one retry of the same route)."""
         r = self.runner
         if r.call_is_gated(self.sid, role):
             r.assert_review_allowed(self.sid)
@@ -188,7 +192,8 @@ class StageCtx(object):
             self.rows.append(a["status"])
             r.log_attempt(self, a)
 
-        res = model_call.call_role(r.roles, role, prompt, self.deadline, on_attempt=on_attempt,
+        deadline = self.deadline if until is None else min(self.deadline, until)
+        res = model_call.call_role(r.roles, role, prompt, deadline, on_attempt=on_attempt,
                                    only=eff_only, exclude=self.exclude, skip_families=skip,
                                    fake=r.dry_run, fake_text=fake_text, after_fallback=self.after_fallback)
         need = int(self.stage.get("min_chars", 0) or 0)
@@ -307,6 +312,9 @@ class Runner(object):
                "reported_provider": f.get("reported_provider"), "reported_model": f.get("reported_model"),
                "provider_verified": f.get("provider_verified"),
                "route_kind": f.get("route_kind"), "cost_usd_est": f.get("cost_usd_est"),
+               # billed = what a metered route (api_backup, route_kind fallback) cost; a subscription call bills 0 and its
+               # reported estimate is only a notional list price
+               "cost_usd_billed": self._billed(f), "cost_usd_notional": self._notional(f),
                "exit_code": f.get("exit_code"),
                "stderr_tail_path": self._stderr_path(sid, invocation, attempt, f.get("stderr")),
                "input_hash": f.get("input_hash"), "article_hash": f.get("article_hash") or self.article_hash(),
@@ -321,6 +329,18 @@ class Runner(object):
                 else "provider reported no usage"
         self._append(redact_obj(row))
         return row
+
+    @staticmethod
+    def _billed(f):
+        if not f.get("provider"):
+            return None
+        return float(f.get("cost_usd_est") or 0.0) if f.get("route_kind") == "fallback" else 0.0
+
+    @staticmethod
+    def _notional(f):
+        if not f.get("provider") or f.get("route_kind") == "fallback":
+            return None
+        return f.get("cost_usd_est")
 
     def log_attempt(self, ctx, a):
         self.log_row(ctx.sid, ctx.invocation, start=a["start"], end=a["end"], seconds=a["seconds"],
@@ -414,14 +434,32 @@ class Runner(object):
         return [r for r in self.read_log() if str(r.get("stage", "")).split("_r")[0] in self.AUTHOR_STAGES
                 and r.get("status") in ("ok", "fallback_used") and r.get("family")]
 
+    ORIGINAL_AUTHOR_STAGES = ("write_v1", "gate_fix")
+
     def writer_family(self):
         """Family of the model that last wrote the current text (writer, gate_fix, reviser or link_fix)."""
         rows = self._author_rows()
         return rows[-1]["family"] if rows else None
 
+    def original_writer_family(self):
+        """(family, source): the family that wrote the text before any revision. source is "stage_log" (a write_v1 or
+        gate_fix row of this package), "config" (judge config writer_family, for a package written outside the
+        orchestrator) or "unknown" with family None. A reviser row never counts: after a revision the last author is the
+        reviser, which says nothing about who wrote the draft."""
+        rows = [r for r in self._author_rows() if str(r.get("stage", "")).split("_r")[0] in self.ORIGINAL_AUTHOR_STAGES]
+        if rows:
+            return rows[-1]["family"], "stage_log"
+        if self.judge_cfg.get("writer_family"):
+            return self.judge_cfg["writer_family"], "config"
+        return None, "unknown"
+
     def author_families(self):
-        """Every family that wrote or revised this text in this package."""
-        return set(r["family"] for r in self._author_rows())
+        """Every family that wrote or revised this text in this package (plus the configured original writer)."""
+        fams = set(r["family"] for r in self._author_rows())
+        fam, src = self.original_writer_family()
+        if src == "config":
+            fams.add(fam)
+        return fams
 
     # ----- hashing / resume
     def input_hash(self, sid):
@@ -458,6 +496,9 @@ class Runner(object):
             parts["hero"] = hero.hero_binding(self.pkg)
         if sid in (GATE_STAGE, "package_gate", HERO_GATE_STAGE):
             parts["article"] = self.article_hash()
+        if s.get("body", sid) in rounds.JUDGE_STAGE_BASES:
+            # a judge result belongs to the exact pre-revision and revised texts: another article must not resume it
+            parts["judge_texts"] = rounds.judge_text_hashes(self.pkg, sid, s)
         return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 
     def outputs_exist(self, sid):
@@ -535,7 +576,8 @@ class Runner(object):
             res = {"stderr": traceback.format_exc()}
         # rows: model attempts logged themselves; write one for code stages or when the stage failed after an ok call
         last = ctx.rows[-1] if ctx.rows else None
-        need_row = (not ctx.rows) or (status != "ok" and last in ("ok", "fallback_used"))
+        need_row = (not ctx.rows) or (status != "ok" and last in ("ok", "fallback_used")) \
+            or (status != "ok" and getattr(exc, "stage_row", False))  # typed outage: the stage's own verdict row
         if need_row:
             end = model_call.now_iso()
             row_status = status
@@ -545,7 +587,7 @@ class Runner(object):
                          seconds=round(time.monotonic() - t0, 3), status=row_status,
                          exit_code=res.get("exit_code", 124 if status == "timeout" else None),
                          stderr=res.get("stderr") or (getattr(exc, "stderr", "") if exc else "") or (str(exc) if exc and status == "failed" else ""),
-                         reason=reason, input_hash=ihash, extra=res.get("extra"),
+                         reason=reason, input_hash=ihash, extra=res.get("extra") or getattr(exc, "extra", None),
                          article_hash=res.get("article_hash"), hero_binding=res.get("hero_binding"))
         elif ctx.rows and status == "ok":
             pass
@@ -697,13 +739,14 @@ class Runner(object):
         return self._finish(status, t_start, detail, disabled=sorted(disabled), unreached=unreached)
 
     def is_soft_failure(self, sid, res):
-        """A measurement stage (stages.json soft: true) that could not run does not stop the run while judge_blocks_publish
-        is false: the judge result is recorded, not a publish gate. A refused gate, an independence breach or a forbidden
-        credential stay fatal, and so does every soft failure once judge_blocks_publish is true."""
+        """A measurement stage (stages.json soft: true) does not stop the run while judge_blocks_publish is false only when
+        it failed with a typed judge-route outage (SOFT_REASON_PREFIXES): the judge result is recorded as no_verdict, not a
+        publish gate. Every other failure stays fatal: a code error, missing outputs, a refused gate, an independence
+        breach, a forbidden credential. Once judge_blocks_publish is true an outage is fatal too."""
         if not self.stages[sid].get("soft") or self.judge_cfg["judge_blocks_publish"]:
             return False
         reason = str(res.get("reason") or "")
-        return res.get("status") == "failed" and not reason.startswith(HARD_REASON_PREFIXES)
+        return res.get("status") == "failed" and reason.startswith(SOFT_REASON_PREFIXES)
 
     def _finish(self, status, t_start, detail="", disabled=(), unreached=()):
         summary = {"run_id": self.run_id, "status": status, "detail": detail, "package": self.pkg,

@@ -224,28 +224,40 @@ def role_providers(roles, role, only=None, exclude=()):
 
 
 def check_independence(roles, allow_degraded=False, gated=("judge", "verifier")):
-    """The first enabled writer provider's family must not be the only family a judge or verifier role can use."""
+    """Config-time check, scoped to what call time can enforce.
+
+    A judge or verifier role needs at least one enabled provider outside the first enabled writer provider's family and
+    outside every enabled reviser family (a judge is never the reviser's family). "full" means such a route exists. It
+    does NOT mean the first route of the role is independent: call time skips the families that wrote or revised the text
+    and, in the feedback round, the feedback family, but only for authors the stage log knows. When the writer family
+    is not in the stage log (a package written outside the orchestrator) the writer part is unchecked, and the result
+    says so in `notes`. The feedback family is unknown until the round runs and is checked per call (rounds.py)."""
     def families(role):
         ps = role_providers(roles, role) if role in roles["roles"] else []
         return [p["family"] for p in ps]
     wf = families("writer")
     writer = wf[0] if wf else None
-    clashes = []
+    revisers = set(families("reviser"))
+    clashes, notes = [], []
     if writer is None:
         clashes.append("writer has no enabled provider")
     for r in gated:
         fs = families(r)
         if not fs:
             clashes.append("%s has no enabled provider" % r)
-        elif all(f == writer for f in fs):
-            # call time skips every provider of the family that actually wrote the text; only a role with no provider
-            # of another family can never be independent
+            continue
+        if all(f == writer for f in fs):
             clashes.append("writer family %s equals %s family" % (writer, r))
+        elif all(f == writer or f in revisers for f in fs):
+            clashes.append("writer family %s or reviser family %s equals every %s family" % (writer, ",".join(sorted(revisers)), r))
+        elif fs[0] == writer or fs[0] in revisers:
+            notes.append("first %s route is family %s (writer or reviser): skipped at call time, only when the writer family "
+                         "is known from the stage log" % (r, fs[0]))
     if not clashes:
-        return {"independence": "full", "reason": None}
+        return {"independence": "full", "reason": None, "notes": notes}
     reason = "; ".join(clashes)
     if allow_degraded:
-        return {"independence": "degraded", "reason": reason}
+        return {"independence": "degraded", "reason": reason, "notes": notes}
     raise IndependenceError("independence check failed: " + reason)
 
 

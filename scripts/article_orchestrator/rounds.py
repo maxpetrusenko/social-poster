@@ -35,6 +35,13 @@ ROUND_BASES = ("rubric_before", "feedback", "revise", "link_fix", "links_retaine
 SCORE_ATTEMPTS = 3  # the harness retries once; DeepSeek failed quote verification twice in a row on a 35-link draft (mini, 2026-12-11)
 ROUND_EXIT = "judge_round"
 ROUND_ENTRY = ("rubric_before", "feedback")
+JUDGE_STAGE_BASES = ("rubric_before", "judge", "pairwise_ab", "pairwise_ba", "judge_round")
+# output guard for revise and link_fix: a reply that is a fraction of the article, or has lost its H1 or most headings, is
+# not an article (found on the mini: a hook's 807-character status text replaced a revised article)
+MIN_REVISE_RATIO = 0.6
+MIN_LINK_FIX_RATIO = 0.9
+JUDGE_RETRIES = 1  # same eligible route, once, after a timeout
+JUDGE_CALL_RESERVE_S = 2.0
 
 
 class ConfigError(Exception):
@@ -42,7 +49,21 @@ class ConfigError(Exception):
 
 
 class JudgeIndependenceError(model_call.IndependenceError):
+    """No judge may be used at all: no eligible family exists, or the family rule would be broken. Config/independence
+    error: always fatal, never a soft failure."""
     reason = "JudgeIndependenceError"
+
+
+class JudgeOutage(model_call.ModelError):
+    """Eligible judge routes exist but every one failed, timed out or was already tried. The only failure a soft stage may
+    record (runner.SOFT_REASON_PREFIXES) while judge_blocks_publish is false; fatal when it is true. `extra` goes on the
+    stage's log row (outcome no_verdict)."""
+    reason = "judge_unavailable"
+    stage_row = True
+
+    def __init__(self, message="", extra=None):
+        model_call.ModelError.__init__(self, message)
+        self.extra = extra
 
 
 # ---------------------------------------------------------------- harness import (the only place that touches sys.path)
@@ -67,7 +88,7 @@ def harness():
 # ---------------------------------------------------------------- config and graph
 
 DEFAULT_CONFIG = {"feedback_rounds": 1, "judge_blocks_publish": False, "rubric_runs": 1, "seed": "judge-stage-v1",
-                  "rubrics": {"default": "rubric.v2.json"}}
+                  "rubrics": {"default": "rubric.v2.json"}, "writer_family": None}
 
 
 def load_config(src=None):
@@ -103,6 +124,9 @@ def load_config(src=None):
         raise ConfigError("rubric_runs must be 1..5")
     if not isinstance(cfg["rubrics"], dict) or "default" not in cfg["rubrics"]:
         raise ConfigError("rubrics must be an object with a default entry")
+    wf = cfg["writer_family"]
+    if wf is not None and (not isinstance(wf, str) or not wf.strip()):
+        raise ConfigError("writer_family must be null or a family name (only for a package written outside the orchestrator)")
     return cfg
 
 
@@ -140,7 +164,8 @@ def expand_rounds(graph, rounds):
             new = {k: _sub(v, n) for k, v in src.items()}
             new["round"] = n
             new["body"] = b
-            new["needs"] = ([prev_exit] if b in ROUND_ENTRY else [ids.get(d, d) for d in src.get("needs", [])])
+            new["needs"] = ([prev_exit] + [ids["feedback"] for d in src.get("needs", []) if d == "feedback" and "feedback" in ids]
+                            if b in ROUND_ENTRY else [ids.get(d, d) for d in src.get("needs", [])])
             if "trigger" in new:
                 new["trigger"] = ids.get(new["trigger"], new["trigger"])
             if "regate" in new:
@@ -173,6 +198,14 @@ def _jload(ctx, rel, default=None):
 
 def _jwrite(ctx, rel, obj):
     bodies.write(ctx, rel, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+
+
+def _remove(ctx, rel):
+    """A stage deletes its own output before it works, so a file of an earlier run can never stand for this one."""
+    try:
+        os.remove(ctx.path(rel))
+    except OSError:
+        pass
 
 
 def sha(text):
@@ -234,15 +267,20 @@ def predicted_feedback_family(ctx, writer_family):
     return c[0]["family"] if c else None
 
 
-def check_judge_family(authors, reviser_fam, feedback_fam, judge_fam):
+_UNSET = object()
+
+
+def check_judge_family(authors, reviser_fam, feedback_fam, judge_fam, writer=_UNSET):
     """Refuse a judge that wrote or revised the text, or shares the feedback giver's family. Uses the harness's own
-    role check (arm_independence) for the reviser and feedback relations."""
+    role check (arm_independence) for the reviser and feedback relations. writer = the family that wrote the draft
+    (None = unknown); left out, it is taken from `authors` as the older callers did."""
     jh, _ = harness()
     if judge_fam is None:
         raise JudgeIndependenceError("judge provider reports no family")
     if judge_fam in authors:
         raise JudgeIndependenceError("judge family %s wrote or revised this text" % judge_fam)
-    writer = next(iter(sorted(authors)), None)
+    if writer is _UNSET:
+        writer = next(iter(sorted(authors)), None)
     try:
         arm = jh.arm_independence(writer, reviser_fam or "unknown", feedback_fam or "unknown", {"judge": judge_fam},
                                   allow_degraded=True)
@@ -253,19 +291,90 @@ def check_judge_family(authors, reviser_fam, feedback_fam, judge_fam):
     return arm
 
 
-def judge_candidates(ctx, feedback_fam):
-    """(allowed providers in role order, skipped [{provider, reason}]). Gemini first, then DeepSeek; a family that wrote
-    or revised the text, the reviser's family and this round's feedback family are skipped with the reason."""
+def possible_feedback_families(ctx):
+    """Families of every enabled provider of the feedback role: what the feedback giver of this round may turn out to be."""
+    return sorted({p["family"] for p in model_call.role_providers(ctx.runner.roles, "feedback")})
+
+
+def _file_sha(path):
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def round_feedback_families(ctx, n):
+    """(families the judge must differ from, mode).
+
+    A stage that waits for feedback (every stage after revise; rubric_before when the graph says needs: [feedback]) reads
+    the COMPLETED feedback record of this round, and only one bound to the text it was written for. rubric_before in
+    its default parallel position cannot know the feedback family, so it must be independent of every family a feedback
+    provider of the role chain may have (mode any_possible): its route is then safe whichever provider answers."""
+    base = ctx.stage.get("body", ctx.sid)
+    fb_id = "feedback" + sfx(n)
+    if base == "rubric_before" and fb_id not in ctx.stage.get("needs", []):
+        return possible_feedback_families(ctx), "any_possible"
+    if base == "rubric_before":
+        _, expected = bodies.current_article(ctx.pkg)
+    else:
+        expected = (_jload(ctx, "evals/revise-r%d.json" % n) or {}).get("before_sha256")
+    fb = _round_feedback(ctx, n)
+    if not fb or not expected or fb.get("article_hash") != expected or not fb.get("family"):
+        raise JudgeIndependenceError("the feedback record of round %d is missing or belongs to another text: the judge cannot "
+                                     "be chosen independent of the feedback family" % n)
+    return [fb["family"]], "completed"
+
+
+class JudgePlan(object):
+    def __init__(self, allowed_all, now, skipped, fb_fams, fb_mode, writer, writer_source):
+        self.all = allowed_all  # family-eligible routes, ignoring what this attempt already tried
+        self.now = now  # of those, the ones this attempt may still use
+        self.skipped = skipped
+        self.fb_fams = fb_fams
+        self.fb_mode = fb_mode
+        self.writer = writer
+        self.writer_source = writer_source
+
+    def independence(self, judge_family):
+        """(independent of the writer, reason). Unknown writer family never counts as independent."""
+        if self.writer is None:
+            return False, "writer_family_unknown"
+        if judge_family == self.writer:
+            return False, "judge family equals writer family %s" % self.writer
+        return True, None
+
+
+def judge_plan(ctx, n):
+    """Eligible judge routes for this stage, Gemini first, then DeepSeek.
+
+    Two different failures. No route whose family may judge (it wrote or revised the text, is the reviser's family or a
+    feedback family of this round) is a config/independence error: JudgeIndependenceError, fatal in every mode. Eligible
+    routes that this attempt cannot use (already tried, excluded by a runner fallback) are an outage, which the caller
+    raises as JudgeOutage after recording no_verdict. An unknown writer family fails closed when judge_blocks_publish is
+    true; otherwise it is recorded (independent false, writer_family_unknown)."""
     r = ctx.runner
-    allowed, skipped = [], []
+    wfam, wsrc = r.original_writer_family()
+    if wfam is None and r.judge_cfg["judge_blocks_publish"]:
+        raise JudgeIndependenceError("writer_family_unknown: judge_blocks_publish is true and the family that wrote this "
+                                     "package is not in its stage log (set judge config writer_family for a package written "
+                                     "outside the orchestrator)")
+    fb_fams, mode = round_feedback_families(ctx, n)
     authors, rfam = r.author_families(), reviser_family(r)
-    for p in model_call.role_providers(r.roles, "judge", only=ctx.provider_only, exclude=ctx.exclude):
+    allowed_all, skipped = [], []
+    for p in model_call.role_providers(r.roles, "judge"):  # deliberately no only/exclude: eligibility is not outage state
         try:
-            check_judge_family(authors, rfam, feedback_fam, p["family"])
-            allowed.append(p)
+            for f in fb_fams:
+                check_judge_family(authors, rfam, f, p["family"], writer=wfam)
+            allowed_all.append(p)
         except JudgeIndependenceError as ex:
             skipped.append({"provider": p["name"], "reason": "skipped: %s" % ex})
-    return allowed, skipped
+    if not allowed_all:
+        raise JudgeIndependenceError("no judge family is eligible outside the writer, reviser and feedback families (%s) "
+                                     "(skipped: %s)" % (",".join(fb_fams) or "none",
+                                                        "; ".join("%s %s" % (x["provider"], x["reason"]) for x in skipped)))
+    now = [p for p in allowed_all if (ctx.provider_only is None or p["name"] in ctx.provider_only) and p["name"] not in ctx.exclude]
+    return JudgePlan(allowed_all, now, skipped, fb_fams, mode, wfam, wsrc)
 
 
 def route_info(roles, name):
@@ -322,6 +431,7 @@ def feedback(ctx):
     validator = dh.make_feedback_validator_defects(md)
     wf = r.writer_family()
     rfam = reviser_family(r)
+    _remove(ctx, "evals/feedback-r%d.json" % n)
     cands = feedback_candidates(ctx, wf)
     if not cands:
         return {"ok": False, "reason": "feedback_no_enabled_provider"}
@@ -330,9 +440,9 @@ def feedback(ctx):
         fam = a.get("family")
         independent = wf is not None and fam != wf
         return {"round": n, "kind": "feedback", "writer_family": wf or "unknown", "feedback_family": fam,
-                "independent": independent,
+                "reviser_family": rfam, "feedback_reviser_same_family": fam == rfam, "independent": independent,
                 "independence_reason": None if independent else (
-                    "writer family unknown" if wf is None else "feedback family equals writer family %s" % wf)}
+                    "writer_family_unknown" if wf is None else "feedback family equals writer family %s" % wf)}
     ctx.row_extra = extra_for
     skipped, chosen, parsed, res = [], None, None, None
     for p in cands:
@@ -341,6 +451,8 @@ def feedback(ctx):
                                  skip_families=())
         except model_call.Timeout:
             raise
+        except (model_call.ForbiddenCredential, model_call.IndependenceError):
+            raise  # never a "skipped provider": the run must stop
         except model_call.ModelError as ex:
             skipped.append({"provider": p["name"], "reason": "%s: %s" % (ex.reason, str(ex)[:160])})
             continue
@@ -359,14 +471,62 @@ def feedback(ctx):
     rec = {"round": n, "article_file": name, "article_hash": h0, "provider": res.provider, "model": res.model,
            "family": res.family, "writer_family": wf or "unknown", "reviser_family": rfam, "independent": independent,
            "independence_reason": None if independent else (
-               "writer family unknown" if wf is None else "no feedback provider of another family answered"),
+               "writer_family_unknown" if wf is None else "no feedback provider of another family answered"),
            "feedback_reviser_same_family": res.family == rfam, "skipped": skipped, "defects": parsed["defects"],
            "quotes_found": parsed["quotes_found"], "taxonomy": "defects.v1"}
     _jwrite(ctx, "evals/feedback-r%d.json" % n, rec)
-    return {"extra": {k: rec[k] for k in ("round", "provider", "family", "writer_family", "independent", "skipped")}}
+    return {"extra": {k: rec[k] for k in ("round", "provider", "family", "writer_family", "independent", "independence_reason",
+                                           "feedback_reviser_same_family", "skipped")}}
 
 
 # ---------------------------------------------------------------- revise and the links gate
+
+_H1_RE = re.compile(r"^#[ \t]+(\S.*?)\s*$", re.M)
+_HEADING_RE = re.compile(r"^#{1,6}[ \t]+\S", re.M)
+SOURCE_LIST_FILES = ("brief.yaml", "claim-ledger.yaml", "sources/claim-ledger.yaml", "sources/source-manifest.yaml",
+                     "sources/metadata.json", "sources/video-metadata.json", "sources/description.md")
+_URL_IN_FILE = re.compile(r"https?://[^\s<>\"'`\[\]\\]+")
+
+
+def package_source_urls(pkg):
+    """URLs the package itself lists as sources (brief, claim ledger, source manifest, video metadata and description,
+    research notes and batches), normalised. A revision may link these; any other link it adds is invented."""
+    jh, _ = harness()
+    paths = [os.path.join(pkg, rel) for rel in SOURCE_LIST_FILES]
+    for sub in ("research",):
+        d = os.path.join(pkg, sub)
+        if os.path.isdir(d):
+            paths += [os.path.join(d, n) for n in sorted(os.listdir(d))]
+    urls = set()
+    for pth in paths:
+        try:
+            if os.path.getsize(pth) > 2000000:
+                continue
+            with open(pth, errors="replace") as fh:
+                for m in _URL_IN_FILE.finditer(fh.read()):
+                    urls.add(jh.norm_link_url(m.group(0).rstrip(").")))
+        except OSError:
+            continue
+    return sorted(urls)
+
+
+def validate_article_output(src, out, min_ratio):
+    """None when `out` can stand for the article `src`, else the reason (logged as invalid_model_output). A model result
+    must be at least min_ratio of the input's length, keep the H1 title and keep at least half of the headings. This does
+    not depend on how the model was called (--setting-sources) so a hook text or a refusal cannot become the article."""
+    n_src, n_out = len(src.strip()), len(out.strip())
+    if n_out < min_ratio * n_src:
+        return "result has %d chars, the article it replaces %d (minimum %d%%)" % (n_out, n_src, int(min_ratio * 100))
+    h_src, h_out = _H1_RE.search(src), _H1_RE.search(out)
+    if h_src and not h_out:
+        return "result has no H1 title (the article's is: %s)" % h_src.group(1)[:80]
+    if h_src and h_out and h_src.group(1) != h_out.group(1):
+        return "result changed the H1 title (%s -> %s)" % (h_src.group(1)[:60], h_out.group(1)[:60])
+    k_src, k_out = len(_HEADING_RE.findall(src)), len(_HEADING_RE.findall(out))
+    if k_src >= 2 and k_out * 2 < k_src:
+        return "result keeps %d of the article's %d headings" % (k_out, k_src)
+    return None
+
 
 def revise(ctx):
     n = round_of(ctx.stage)
@@ -388,6 +548,10 @@ def revise(ctx):
     res = ctx.call_model("reviser", jh.revise_prompt(md0, fb["defects"], pre_review_text(ctx)),
                          fake_text=ctx.runner.fake_text(ctx.sid, fake_revised(md0)), skip_families=())
     md1 = jh.clean_revision(res.text)
+    bad = validate_article_output(md0, md1, MIN_REVISE_RATIO)
+    if bad:
+        return {"ok": False, "reason": "invalid_model_output: revise: " + bad,
+                "extra": {"round": n, "provider": res.provider, "family": res.family, "chars": len(md1.strip())}}
     if md1.strip() == md0.strip():
         return {"ok": False, "reason": "revise_unchanged: the reviser returned the article as it was"}
     if "assets/hero." in md0 and "assets/hero." not in md1:
@@ -401,8 +565,12 @@ def revise(ctx):
 
 
 def links_retained(ctx):
-    """Deterministic gate: every source link of the pre-revision text is still in the revised text (harness function,
-    no feedback exemption, same URL normalisation)."""
+    """Deterministic gate on the links a reader sees (judge_harness.check_links_retained, no feedback exemption).
+
+    Fails when a link of the pre-revision text is not visible in the revised text (removed, moved into an HTML comment,
+    a code fence or inline code, changed in path/query/fragment case, or turned from a markdown link into a bare URL),
+    and when the revision shows a link that the pre-revision text did not and the package does not list as a source
+    (added_links: a reviser must not invent sources). The old judge_harness.check_links_kept is unchanged for old run data."""
     n = round_of(ctx.stage)
     jh, _ = harness()
     before = bodies.read(ctx, snapshot_rel(n), None)
@@ -410,89 +578,167 @@ def links_retained(ctx):
     if before is None or not name:
         return {"ok": False, "reason": "gate_error_no_pre_revision_text"}
     after = bodies.read(ctx, name)
-    kept = jh.check_links_kept(before, after, [])
-    missing = [{"url": r["url"], "anchor": r["anchor"]} for r in kept["removed"]]
-    report = {"gate": "links_retained", "round": n, "ok": not missing, "articleFile": name, "articleHash": h,
-              "beforeSha256": sha(before), "links_before": len(jh.extract_urls(before)), "links_after": len(jh.extract_urls(after)),
-              "missing": missing, "check": "judge_harness.check_links_kept(v0, v1, defects=[])"}
+    res = jh.check_links_retained(before, after, package_source_urls(ctx.pkg))
+    missing, added = res["missing"], res["added"]
+    ok = not missing and not added
+    report = {"gate": "links_retained", "round": n, "ok": ok, "articleFile": name, "articleHash": h,
+              "beforeSha256": sha(before), "links_before": res["before"], "links_after": res["after"],
+              "missing": missing, "added_links": added,
+              "check": "judge_harness.check_links_retained(v0, v1, package source list): reader-visible links only"}
     _jwrite(ctx, "evals/links-retained-r%d.json" % n, report)
-    if missing:
+    if not ok:
         return {"ok": False, "reason": "gate_failed", "article_hash": h,
-                "extra": {"round": n, "missing": [m["url"] for m in missing]}}
+                "extra": {"round": n, "missing": [m["url"] for m in missing], "added_links": [a["url"] for a in added]}}
     return {"article_hash": h, "extra": {"round": n, "links": report["links_before"]}}
 
 
 def link_fix(ctx):
-    """The one automatic re-revise: the missing links are listed in the prompt; the article is edited in place."""
+    """The one automatic re-revise: missing links are put back and invented links taken out; the article is edited in place."""
     n = round_of(ctx.stage)
     jh, _ = harness()
     rep = _jload(ctx, "evals/links-retained-r%d.json" % n) or {}
     missing = rep.get("missing") or []
+    added = rep.get("added_links") or []
     name, _ = bodies.current_article(ctx.pkg)
     before = bodies.read(ctx, snapshot_rel(n), None)
-    if not missing or not name or before is None:
+    if not (missing or added) or not name or before is None:
         return {"ok": False, "reason": "link_fix_nothing_to_fix"}
     revised = bodies.read(ctx, name)
-    lines = "\n".join("- %s%s" % (m["url"], (" (anchor text: %s)" % m["anchor"]) if m.get("anchor") else "") for m in missing)
-    prompt = bodies.fill(bodies.prompt_for(ctx), original=before, revised=revised, missing=lines)
+    lines = "\n".join("- %s%s [%s]" % (m["url"], (" (anchor text: %s)" % m["anchor"]) if m.get("anchor") else "", m.get("reason") or "removed")
+                      for m in missing) or "(none)"
+    extra_lines = "\n".join("- %s" % a["url"] for a in added) or "(none)"
+    prompt = bodies.fill(bodies.prompt_for(ctx), original=before, revised=revised, missing=lines, added=extra_lines)
     res = ctx.call_model("reviser", prompt, fake_text=ctx.runner.fake_text(ctx.sid, fake_link_fix(revised, missing)),
                          skip_families=())
+    fixed = jh.clean_revision(res.text)
+    bad = validate_article_output(revised, fixed, MIN_LINK_FIX_RATIO)
+    if bad:
+        return {"ok": False, "reason": "invalid_model_output: link_fix: " + bad,
+                "extra": {"round": n, "provider": res.provider, "family": res.family, "chars": len(fixed.strip())}}
     bodies.write(ctx, "evals/link-fix/r%d-before.md" % n, revised)
-    bodies.write(ctx, name, jh.clean_revision(res.text))
-    return {"extra": {"round": n, "restored": [m["url"] for m in missing]}}
+    bodies.write(ctx, name, fixed)
+    return {"extra": {"round": n, "restored": [m["url"] for m in missing], "removed_added": [a["url"] for a in added]}}
 
 
 # ---------------------------------------------------------------- judge: rubric before/after, pairwise
+#
+# Every judge artifact (rubric before, rubric after, pairwise, the round summary) carries a binding: the round number and
+# the sha256 of the pre-revision text (evals/rounds/r<N>-before.md) and, for everything scored after the revision, of the
+# revised text. judge_round and the pin lookup accept an artifact only when its binding equals the texts on disk now;
+# anything else is ignored. A stage deletes its own output first and, when its judge route is out, writes a no_verdict
+# artifact (with the reason) instead of leaving an older file standing.
 
 def _round_feedback(ctx, n):
     return _jload(ctx, "evals/feedback-r%d.json" % n)
 
 
-def _feedback_family(ctx, n):
-    fb = _round_feedback(ctx, n)
-    if fb:
-        return fb.get("family")
-    return predicted_feedback_family(ctx, ctx.runner.writer_family())
+def make_binding(n, before_text, after_text=None):
+    return {"round": n, "before_sha256": sha(before_text) if before_text is not None else None,
+            "after_sha256": sha(after_text) if after_text is not None else None}
 
 
-def _judge_call(ctx, n, which, prompt, fake_text, candidates):
-    """Try the allowed judge providers in order; return (ModelResult, skipped). Every success is re-checked against the
-    family rule on the provider that actually answered."""
-    r = ctx.runner
-    authors, rfam = r.author_families(), reviser_family(r)
-    skipped = []
-    for p in candidates:
-        fam_now = _feedback_family(ctx, n)
+def expected_binding(ctx, n):
+    """What a valid artifact of round n must be bound to, from the files on disk now."""
+    snap = bodies.read(ctx, snapshot_rel(n), None)
+    name, _ = bodies.current_article(ctx.pkg)
+    return make_binding(n, snap, bodies.read(ctx, name) if name else None)
 
-        def extra_for(a, _fam=fam_now):
-            return {"round": n, "kind": "judge", "which": which, "judge_family": a.get("family"),
-                    "route_kind": a.get("route_kind"), "feedback_family": _fam}
-        ctx.row_extra = extra_for
+
+def load_bound(ctx, rel, exp, need_after):
+    """(artifact, None) when the file is bound to the texts of `exp`; else (None, why). A recorded no_verdict is returned
+    as (None, "no_verdict: <reason>") so the round summary can say why."""
+    obj = _jload(ctx, rel)
+    if not isinstance(obj, dict):
+        return None, "no artifact"
+    b = obj.get("binding") or {}
+    if exp["before_sha256"] is None:
+        return None, "no pre-revision text"
+    if b.get("round") != exp["round"] or b.get("before_sha256") != exp["before_sha256"] \
+            or (need_after and (exp["after_sha256"] is None or b.get("after_sha256") != exp["after_sha256"])):
+        return None, "ignored: artifact is bound to other texts (round %s, before %s, after %s)" % (
+            b.get("round"), str(b.get("before_sha256"))[:8], str(b.get("after_sha256"))[:8])
+    if obj.get("no_verdict"):
+        return None, "no_verdict: %s" % obj.get("reason")
+    return obj, None
+
+
+def judge_text_hashes(pkg, sid, stage):
+    """Texts a judge-stage result belongs to, for the stage's resume input hash. rubric_before scores the text that is
+    on disk when it runs, which after its round's revise is the snapshot."""
+    n = round_of(stage)
+    name, h = bodies.current_article(pkg)
+    snap = _file_sha(os.path.join(pkg, snapshot_rel(n)))
+    if stage.get("body", sid) == "rubric_before":
         try:
-            res = ctx.call_model("judge", prompt, fake_text=fake_text, only=[p["name"]], skip_families=())
-        except model_call.Timeout:
-            raise
-        except model_call.ModelError as ex:
-            skipped.append({"provider": p["name"], "reason": "%s: %s" % (ex.reason, str(ex)[:160])})
-            continue
-        check_judge_family(r.author_families(), rfam, _feedback_family(ctx, n), res.family)
-        return res, skipped
+            with open(os.path.join(pkg, "evals", "revise-r%d.json" % n)) as fh:
+                rev = json.load(fh)
+        except (OSError, ValueError):
+            rev = None
+        if rev and name and snap and rev.get("after_file") == name:
+            return {"before": snap}
+        return {"before": h}
+    return {"before": snap, "after": h}
+
+
+def _outage(ctx, rel, n, which, binding, message, skipped, plan=None):
+    """No judge result: write the no_verdict artifact (so no older file stands in) and raise the typed, soft outage."""
+    extra = {"round": n, "outcome": "no_verdict", "which": which, "kind": "judge_outage", "reason": message[:300],
+             "routes": [{"provider": x["provider"], "reason": x["reason"][:120]} for x in skipped][:8]}
+    _jwrite(ctx, rel, {"round": n, "which": which, "no_verdict": True, "reason": message[:600], "binding": binding,
+                       "routes": skipped, "eligible": [p["name"] for p in plan.all] if plan else None})
+    raise JudgeOutage(message[:300], extra=extra)
+
+
+def _judge_call(ctx, n, which, prompt, fake_text, candidates, plan):
+    """Try the allowed judge providers in order; return (ModelResult, skipped), (None, skipped) when every eligible route
+    failed or timed out. A timeout retries the same route once (JUDGE_RETRIES) before it counts as down. The family rule
+    is re-checked on the provider that actually answered. ForbiddenCredential and IndependenceError are never swallowed."""
+    r = ctx.runner
+    rfam = reviser_family(r)
+    skipped = []
+
+    def extra_for(a):
+        indep, why = plan.independence(a.get("family"))
+        return {"round": n, "kind": "judge", "which": which, "judge_family": a.get("family"), "route_kind": a.get("route_kind"),
+                "feedback_family": plan.fb_fams[0] if len(plan.fb_fams) == 1 else None, "feedback_families": plan.fb_fams,
+                "feedback_mode": plan.fb_mode, "writer_family": plan.writer or "unknown", "independent": indep,
+                "independence_reason": why}
+    ctx.row_extra = extra_for
+    for i, p in enumerate(candidates):
+        start = time.monotonic()
+        reserve = min(JUDGE_CALL_RESERVE_S, 0.1 * max(0.0, ctx.deadline - start))
+        slice_end = start + max(0.0, ctx.deadline - reserve - start) / (len(candidates) - i)
+        for attempt in range(1, JUDGE_RETRIES + 2):
+            t = time.monotonic()
+            until = t + max(0.0, slice_end - t) / (JUDGE_RETRIES + 2 - attempt)
+            try:
+                res = ctx.call_model("judge", prompt, fake_text=fake_text, only=[p["name"]], skip_families=(), until=until)
+            except model_call.Timeout as ex:
+                skipped.append({"provider": p["name"], "reason": "Timeout: attempt %d of %d%s" % (
+                    attempt, JUDGE_RETRIES + 1, "" if attempt <= JUDGE_RETRIES else ", route treated as down")})
+                continue
+            except (model_call.ForbiddenCredential, model_call.IndependenceError):
+                raise
+            except model_call.ModelError as ex:
+                skipped.append({"provider": p["name"], "reason": "%s: %s" % (ex.reason, str(ex)[:160])})
+                break
+            wfam, _ = r.original_writer_family()
+            for f in plan.fb_fams:
+                check_judge_family(r.author_families(), rfam, f, res.family, writer=wfam)
+            return res, skipped
     return None, skipped
 
 
-def _pinned_candidates(ctx, n):
-    """The judge chosen in rubric_before, so before, after and pairwise come from one judge. Falls back to a fresh
-    plan when rubric_before did not run (soft failure)."""
-    before = _jload(ctx, "evals/rubric-r%d-before.json" % n) or {}
-    fam = _feedback_family(ctx, n)
-    allowed, skipped = judge_candidates(ctx, fam)
-    pin = (before.get("judge") or {}).get("provider")
+def _pinned_candidates(ctx, n, plan, exp):
+    """The judge chosen in rubric_before (only a before-score bound to this round's pre-revision text counts), so before,
+    after and pairwise come from one judge. Without a valid one, the plan's routes in order."""
+    before, _ = load_bound(ctx, "evals/rubric-r%d-before.json" % n, exp, need_after=False)
+    pin = ((before or {}).get("judge") or {}).get("provider")
     if pin:
-        pinned = [p for p in allowed if p["name"] == pin]
-        if not pinned:
+        if pin not in [p["name"] for p in plan.all]:
             raise JudgeIndependenceError("the judge %s of this round is no longer allowed after revision" % pin)
-        return pinned, skipped
-    return allowed, skipped
+        return [p for p in plan.now if p["name"] == pin]
+    return list(plan.now)
 
 
 def _rubric_for(ctx):
@@ -504,7 +750,7 @@ def _rubric_for(ctx):
     return rubric, rsha, rel, cat
 
 
-def _score(ctx, n, which, text, candidates):
+def _score(ctx, n, which, text, candidates, plan):
     jh, _ = harness()
     rubric, rsha, rel, cat = _rubric_for(ctx)
     cfg = ctx.runner.judge_cfg
@@ -519,7 +765,7 @@ def _score(ctx, n, which, text, candidates):
         prompt = jh.score_prompt(rubric, order, stripped)
         got = None
         for attempt in range(1, SCORE_ATTEMPTS + 1):
-            res, sk = _judge_call(ctx, n, which, prompt, ctx.runner.fake_text(ctx.sid, fake_rubric_reply(rubric, stripped)), cands)
+            res, sk = _judge_call(ctx, n, which, prompt, ctx.runner.fake_text(ctx.sid, fake_rubric_reply(rubric, stripped)), cands, plan)
             skipped += sk
             if res is None:
                 break
@@ -537,66 +783,93 @@ def _score(ctx, n, which, text, candidates):
     if not runs_ok:
         return None, skipped
     summ = jh.summarise_scores(runs_ok, rubric, cfg["rubric_runs"], errors)
+    indep, why = plan.independence(res_used.family)
     out = {"round": n, "which": which, "article_hash": bodies.sha256_bytes(text.encode("utf-8")), "rubric": rel,
            "rubric_sha256": rsha, "category": cat, "status": summ["status"], "runs_ok": summ["n_ok"],
            "total10": summ["total"]["median"], "categories": {k: v["median"] for k, v in summ["categories"].items()},
-           "capped_by_quote_count": summ["capped_by_quote_count"], "judge": route_info(ctx.runner.roles, res_used.provider), "skipped": skipped}
+           "capped_by_quote_count": summ["capped_by_quote_count"], "judge": route_info(ctx.runner.roles, res_used.provider),
+           "independent": indep, "independence_reason": why, "skipped": skipped}
     return out, skipped
+
+
+def _failure_text(sk):
+    return "; ".join("%s=%s" % (s["provider"], s["reason"]) for s in sk)
 
 
 def rubric_before(ctx):
     n = round_of(ctx.stage)
+    rel = "evals/rubric-r%d-before.json" % n
+    _remove(ctx, rel)
     name, _ = bodies.current_article(ctx.pkg)
     if not name:
         return {"ok": False, "reason": "no_article_to_score"}
-    allowed, skipped = judge_candidates(ctx, _feedback_family(ctx, n))
-    if not allowed:
-        raise JudgeIndependenceError("no judge provider outside the writer, reviser and feedback families (skipped: %s)"
-                                     % "; ".join("%s %s" % (s["provider"], s["reason"]) for s in skipped))
-    out, sk = _score(ctx, n, "before", bodies.read(ctx, name), allowed)
+    text = bodies.read(ctx, name)
+    binding = make_binding(n, text)
+    plan = judge_plan(ctx, n)
+    if not plan.now:
+        _outage(ctx, rel, n, "before", binding, "eligible judge routes %s were already tried or excluded in this stage"
+                % ",".join(p["name"] for p in plan.all), plan.skipped, plan)
+    out, sk = _score(ctx, n, "before", text, plan.now, plan)
     if out is None:
-        return {"ok": False, "reason": "judge_unavailable: " + "; ".join("%s=%s" % (s["provider"], s["reason"]) for s in sk)[:300]}
-    out["skipped"] = skipped + out["skipped"]
-    _jwrite(ctx, "evals/rubric-r%d-before.json" % n, out)
-    return {"extra": {"round": n, "total10": out["total10"], "judge": out["judge"]["provider"]}}
+        _outage(ctx, rel, n, "before", binding, "eligible judge routes failed: " + _failure_text(sk), plan.skipped + sk, plan)
+    out["skipped"] = plan.skipped + out["skipped"]
+    out["binding"] = binding
+    _jwrite(ctx, rel, out)
+    return {"extra": {"round": n, "total10": out["total10"], "judge": out["judge"]["provider"],
+                      "feedback_mode": plan.fb_mode, "independent": out["independent"]}}
 
 
 def judge(ctx):
     """Rubric score of the revised text (same judge, same rubric, same criterion order as rubric_before)."""
     n = round_of(ctx.stage)
+    rel = "evals/rubric-r%d-after.json" % n
+    _remove(ctx, rel)
     name, _ = bodies.current_article(ctx.pkg)
-    cands, skipped = _pinned_candidates(ctx, n)
+    exp = expected_binding(ctx, n)
+    if not name or exp["before_sha256"] is None:
+        return {"ok": False, "reason": "no_pre_revision_text"}
+    text = bodies.read(ctx, name)
+    plan = judge_plan(ctx, n)
+    cands = _pinned_candidates(ctx, n, plan, exp)
     if not cands:
-        raise JudgeIndependenceError("no judge provider outside the writer, reviser and feedback families")
-    out, sk = _score(ctx, n, "after", bodies.read(ctx, name), cands)
+        _outage(ctx, rel, n, "after", exp, "the judge of this round is not usable in this stage (already tried or excluded)",
+                plan.skipped, plan)
+    out, sk = _score(ctx, n, "after", text, cands, plan)
     if out is None:
-        return {"ok": False, "reason": "judge_unavailable: " + "; ".join("%s=%s" % (s["provider"], s["reason"]) for s in sk)[:300]}
-    out["skipped"] = skipped + out["skipped"]
-    _jwrite(ctx, "evals/rubric-r%d-after.json" % n, out)
-    return {"extra": {"round": n, "total10": out["total10"], "judge": out["judge"]["provider"]}}
+        _outage(ctx, rel, n, "after", exp, "eligible judge routes failed: " + _failure_text(sk), plan.skipped + sk, plan)
+    out["skipped"] = plan.skipped + out["skipped"]
+    out["binding"] = exp
+    _jwrite(ctx, rel, out)
+    return {"extra": {"round": n, "total10": out["total10"], "judge": out["judge"]["provider"], "independent": out["independent"]}}
 
 
 def _pairwise(ctx, order):
     n = round_of(ctx.stage)
     jh, _ = harness()
+    rel = "evals/pairwise-r%d-%s.json" % (n, order)
+    _remove(ctx, rel)
     name, _ = bodies.current_article(ctx.pkg)
     before = bodies.read(ctx, snapshot_rel(n), None)
-    if before is None:
+    if before is None or not name:
         return {"ok": False, "reason": "no_pre_revision_text"}
     after = bodies.read(ctx, name)
+    exp = expected_binding(ctx, n)
     s0, s1 = jh.strip_format(before), jh.strip_format(after)
     a_text, b_text = (s0, s1) if order == "ab" else (s1, s0)
     fake = json.dumps({"winner": "B" if order == "ab" else "A", "reason": "dry run: the revised text is the better one"})
-    cands, skipped = _pinned_candidates(ctx, n)
+    plan = judge_plan(ctx, n)
+    cands = _pinned_candidates(ctx, n, plan, exp)
+    skipped = list(plan.skipped)
     if not cands:
-        raise JudgeIndependenceError("no judge provider outside the writer, reviser and feedback families")
-    res = None
+        _outage(ctx, rel, n, "pairwise_" + order, exp, "the judge of this round is not usable in this stage (already tried or excluded)",
+                skipped, plan)
+    parsed, res = None, None
     for attempt in (1, 2):
-        res, sk = _judge_call(ctx, n, "pairwise_" + order, jh.pairwise_prompt(a_text, b_text),
-                              ctx.runner.fake_text(ctx.sid, fake), cands)
+        res, sk = _judge_call(ctx, n, "pairwise_" + order, jh.pairwise_prompt(a_text, b_text), ctx.runner.fake_text(ctx.sid, fake),
+                              cands, plan)
         skipped += sk
         if res is None:
-            return {"ok": False, "reason": "judge_unavailable: " + "; ".join("%s=%s" % (s["provider"], s["reason"]) for s in skipped)[:300]}
+            _outage(ctx, rel, n, "pairwise_" + order, exp, "eligible judge routes failed: " + _failure_text(skipped), skipped, plan)
         try:
             parsed = jh.validate_pairwise(jh.extract_json(res.text), res.text)
             break
@@ -604,12 +877,13 @@ def _pairwise(ctx, order):
             skipped.append({"provider": res.provider, "reason": "invalid_output attempt %d: %s" % (attempt, ex)})
             parsed = None
     if parsed is None:
-        return {"ok": False, "reason": "judge_malformed: pairwise answer invalid twice"}
-    _jwrite(ctx, "evals/pairwise-r%d-%s.json" % (n, order), {
+        _outage(ctx, rel, n, "pairwise_" + order, exp, "judge answered with unusable output twice: " + _failure_text(skipped), skipped, plan)
+    indep, why = plan.independence(res.family)
+    _jwrite(ctx, rel, {
         "round": n, "order": "v0=A,v1=B" if order == "ab" else "v1=A,v0=B", "winner": parsed["winner"], "reason": parsed["reason"],
-        "judge": route_info(ctx.runner.roles, res.provider), "article_hash": bodies.sha256_bytes(after.encode("utf-8")),
-        "skipped": skipped})
-    return {"extra": {"round": n, "order": order, "winner": parsed["winner"]}}
+        "judge": route_info(ctx.runner.roles, res.provider), "independent": indep, "independence_reason": why,
+        "article_hash": bodies.sha256_bytes(after.encode("utf-8")), "binding": exp, "skipped": skipped})
+    return {"extra": {"round": n, "order": order, "winner": parsed["winner"], "independent": indep}}
 
 
 def pairwise_ab(ctx):
@@ -621,7 +895,7 @@ def pairwise_ba(ctx):
 
 
 def _round_cost(ctx, n):
-    """Minutes, tokens, cost and providers for this round's stages, from the stage log of this run."""
+    """Minutes, tokens, billed cost and providers for this round's stages, from the stage log of this run."""
     r = ctx.runner
     ids = set(round_ids(r.stages, n))
     rows = [x for x in r.read_log() if x.get("stage") in ids and x.get("run_id") == r.run_id]
@@ -636,57 +910,104 @@ def _round_cost(ctx, n):
                 tok[k] += u.get(k) or 0
         elif x.get("provider"):
             null_usage += 1
-    # cost_usd_est is what the metered route (DeepSeek, route_kind fallback) cost; subscription routes report an estimate of
-    # what the tokens would cost at list price, which is not charged
-    metered = sum(x.get("cost_usd_est") or 0.0 for x in rows if x.get("route_kind") == "fallback")
-    unmetered = sum(x.get("cost_usd_est") or 0.0 for x in rows if x.get("route_kind") != "fallback")
+
+    def billed(x):
+        # same rule as the stage log's cost_usd_billed: only the metered route (api_backup, route_kind fallback) is charged
+        if "cost_usd_billed" in x:
+            return x.get("cost_usd_billed") or 0.0
+        return (x.get("cost_usd_est") or 0.0) if x.get("route_kind") == "fallback" else 0.0
+    metered = sum(billed(x) for x in rows)
+    notional = sum(x.get("cost_usd_est") or 0.0 for x in rows if x.get("route_kind") != "fallback")
     return {"minutes": round((max(ends) - min(starts)) / 60.0, 3) if starts and ends else None,
-            "tokens": tok, "calls_without_usage": null_usage, "cost_usd_est": round(metered, 6),
-            "cost_usd_est_subscription_routes": round(unmetered, 6),
+            "tokens": tok, "calls_without_usage": null_usage, "cost_usd_est": round(metered, 6), "cost_usd_billed": round(metered, 6),
+            "cost_usd_est_subscription_routes": round(notional, 6), "cost_usd_notional_subscription": round(notional, 6),
             "providers": sorted(set(x["provider"] for x in rows if x.get("provider")))}
+
+
+def pairwise_detail(ab, ba, verdict):
+    """Why the verdict is what it is: v1_wins, v0_wins, tie, position_disagreement (the two orders pick different texts),
+    one_order_tie (one order tied, the other picked a text), or no_verdict."""
+    if ab is None or ba is None:
+        return "no_verdict"
+    if verdict != "inconclusive":
+        return verdict
+    pick1 = {"A": "v0", "B": "v1", "tie": "tie"}[ab["winner"]]
+    pick2 = {"A": "v1", "B": "v0", "tie": "tie"}[ba["winner"]]
+    return "position_disagreement" if {pick1, pick2} == {"v0", "v1"} else "one_order_tie"
+
+
+# With judge_blocks_publish true each of these outcomes has one defined result (README table); false records them only.
+PAIRWISE_BLOCKING = {
+    "v1_wins": None,
+    "v0_wins": "pairwise: the pre-revision text won in both orders",
+    "tie": "pairwise: tie in both orders, the revision was not shown to be better",
+    "position_disagreement": "pairwise: the two orders pick different texts (position disagreement)",
+    "one_order_tie": "pairwise: one order tied and the other picked a text (inconclusive)",
+    "no_verdict": "pairwise: no verdict (judge outage)",
+}
 
 
 def judge_round(ctx):
     """Collects the round: before/after rubric scores, the order-swapped pairwise verdict, minutes, tokens, providers,
-    feedback independence. Recorded in evals/ and in the stage log. It gates publishing only when
+    feedback and judge independence. Only artifacts bound to this round's texts are read; anything else is reported as
+    no_verdict with the reason. Recorded in evals/ and in the stage log. It gates publishing only when
     judge_blocks_publish is true."""
     n = round_of(ctx.stage)
     jh, _ = harness()
+    rel = "evals/judge-round-r%d.json" % n
+    _remove(ctx, rel)
     fb = _round_feedback(ctx, n) or {}
-    b = _jload(ctx, "evals/rubric-r%d-before.json" % n)
-    a = _jload(ctx, "evals/rubric-r%d-after.json" % n)
-    ab = _jload(ctx, "evals/pairwise-r%d-ab.json" % n)
-    ba = _jload(ctx, "evals/pairwise-r%d-ba.json" % n)
-    verdict = jh.pairwise_verdict(ab and ab["winner"], ba and ba["winner"])
+    exp = expected_binding(ctx, n)
+    b, why_b = load_bound(ctx, "evals/rubric-r%d-before.json" % n, exp, need_after=False)
+    a, why_a = load_bound(ctx, "evals/rubric-r%d-after.json" % n, exp, need_after=True)
+    ab, why_ab = load_bound(ctx, "evals/pairwise-r%d-ab.json" % n, exp, need_after=True)
+    ba, why_ba = load_bound(ctx, "evals/pairwise-r%d-ba.json" % n, exp, need_after=True)
+    verdict = jh.pairwise_verdict(ab and ab["winner"], ba and ba["winner"]) if ab and ba else "no_verdict"
+    detail = pairwise_detail(ab, ba, verdict)
     name, h = bodies.current_article(ctx.pkg)
-    rec = {"round": n, "article_hash": h, "article_file": name,
+    cfg = ctx.runner.judge_cfg
+    wfam, wsrc = ctx.runner.original_writer_family()
+    judge_info = (a or b or ab or ba or {}).get("judge")
+    if wfam is None:
+        indep, indep_why = False, "writer_family_unknown"
+    elif judge_info and judge_info.get("family") in ctx.runner.author_families():
+        indep, indep_why = False, "judge family wrote or revised this text"
+    else:
+        indep, indep_why = judge_info is not None, None if judge_info else "no judge answered"
+    rec = {"round": n, "article_hash": h, "article_file": name, "binding": exp,
            "feedback": {k: fb.get(k) for k in ("provider", "model", "family", "writer_family", "independent", "independence_reason",
                                                 "feedback_reviser_same_family", "skipped")},
-           "judge": (a or b or {}).get("judge"),
+           "judge": judge_info, "writer_family": wfam or "unknown", "writer_family_source": wsrc,
+           "judge_independent_of_writer": indep, "judge_independence_reason": indep_why,
            "rubric": {"file": (a or b or {}).get("rubric"), "sha256": (a or b or {}).get("rubric_sha256"),
                       "category": (a or b or {}).get("category"),
                       "before": b and {"total10": b["total10"], "categories": b["categories"], "status": b["status"]},
                       "after": a and {"total10": a["total10"], "categories": a["categories"], "status": a["status"]},
+                      "before_no_verdict": None if b else why_b, "after_no_verdict": None if a else why_a,
                       "delta_total10": round(a["total10"] - b["total10"], 3) if a and b and a["total10"] is not None and b["total10"] is not None else None},
-           "pairwise": {"v0_first": ab and ab["winner"], "v1_first": ba and ba["winner"], "verdict": verdict,
+           "pairwise": {"v0_first": ab and ab["winner"], "v1_first": ba and ba["winner"], "verdict": verdict, "detail": detail,
+                        "no_verdict_reasons": {k: v for k, v in (("ab", None if ab else why_ab), ("ba", None if ba else why_ba)) if v},
                         "judge": (ab or ba or {}).get("judge")}}
     rec.update(_round_cost(ctx, n))
-    cfg = ctx.runner.judge_cfg
     reasons = []
-    if verdict == "v0_wins":
-        reasons.append("pairwise: the pre-revision text won in both orders")
+    if PAIRWISE_BLOCKING.get(detail):
+        reasons.append(PAIRWISE_BLOCKING[detail])
     if rec["rubric"]["delta_total10"] is not None and rec["rubric"]["delta_total10"] < 0:
         reasons.append("rubric: total10 fell by %s" % -rec["rubric"]["delta_total10"])
     if not (a and b and ab and ba):
         reasons.append("judge result incomplete")
     rec["worse_or_incomplete"] = reasons
+    # an unknown writer family fails closed before any judge call when judge_blocks_publish is true (judge_plan); when it is
+    # false the round runs and says so here
+    rec["warnings"] = ["judge independence from the writer unverified: writer_family_unknown"] if indep_why == "writer_family_unknown" else []
     rec["judge_blocks_publish"] = bool(cfg["judge_blocks_publish"])
     rec["blocked"] = bool(cfg["judge_blocks_publish"] and reasons)
-    _jwrite(ctx, "evals/judge-round-r%d.json" % n, rec)
+    _jwrite(ctx, rel, rec)
     with open(ctx.path("evals/judge-rounds.jsonl"), "a") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    extra = {k: rec[k] for k in ("round", "minutes", "tokens", "cost_usd_est", "cost_usd_est_subscription_routes", "providers", "judge",
-                                 "feedback", "pairwise")}
+    extra = {k: rec[k] for k in ("round", "minutes", "tokens", "cost_usd_est", "cost_usd_billed", "cost_usd_est_subscription_routes",
+                                 "cost_usd_notional_subscription", "providers", "judge", "feedback", "pairwise",
+                                 "judge_independent_of_writer", "judge_independence_reason")}
     extra["rubric"] = {"before": rec["rubric"]["before"] and rec["rubric"]["before"]["total10"],
                        "after": rec["rubric"]["after"] and rec["rubric"]["after"]["total10"],
                        "delta_total10": rec["rubric"]["delta_total10"]}
