@@ -1,0 +1,127 @@
+{
+  "articleFile": "article-v3.md",
+  "articleHash": "b3079152c3ac75c200de78a85faeed015c8ee3e3174e9a6495b482007e36ab1f",
+  "candidates": [
+    {
+      "title": "Apple Is Paying Google $1 Billion a Year to Borrow a Brain",
+      "subtitle": "Apple rents the model from Google and bets that the phone, the context inside it, and the cost of on-device inference decide who keeps the customer.",
+      "titleScore": 9.5,
+      "subtitleScore": 9.5
+    },
+    {
+      "title": "Apple Just Rented Its Rival's Brain for $1 Billion a Year",
+      "subtitle": "Why the most valuable company on earth would rather own the phone than win the model.",
+      "titleScore": 8,
+      "subtitleScore": 8
+    },
+    {
+      "title": "Apple Gave Up the AI Model Race on Purpose",
+      "subtitle": "The Google Gemini deal is a bet that intelligence becomes a commodity and the device stays scarce.",
+      "titleScore": 8,
+      "subtitleScore": 8
+    },
+    {
+      "title": "The $1 Billion Confession Inside Apple's Google Deal",
+      "subtitle": "After a Siri it could not ship, Apple is paying its biggest rival to run the most personal part of the iPhone.",
+      "titleScore": 7,
+      "subtitleScore": 8
+    },
+    {
+      "title": "Apple's Gemini Deal Is the 1996 Playbook Again",
+      "subtitle": "Pay a rival for a lifeline, buy time, and win on the thing you already own.",
+      "titleScore": 7,
+      "subtitleScore": 7
+    },
+    {
+      "title": "Apple Would Rather Own the Phone Than Win the Model",
+      "subtitle": "A $1 billion-a-year check to Google is a wager that cheap on-device inference beats benchmark leadership.",
+      "titleScore": 8,
+      "subtitleScore": 8
+    },
+    {
+      "title": "Siri's New Brain Belongs to Google",
+      "subtitle": "Apple's $1 billion-a-year deal turns the model into a rented part and the iPhone into the thing that matters.",
+      "titleScore": 7,
+      "subtitleScore": 7
+    },
+    {
+      "title": "Apple's $1 Billion Bet That the AI Model Stops Mattering",
+      "subtitle": "Renting Gemini lets Apple compete on 2.5 billion devices instead of on the leaderboard.",
+      "titleScore": 8,
+      "subtitleScore": 7
+    },
+    {
+      "title": "Why Apple Pays Its Biggest Rival to Run Siri",
+      "subtitle": "The Gemini deal reads as surrender, but the economics favor the company that owns the hardware.",
+      "titleScore": 7,
+      "subtitleScore": 7
+    },
+    {
+      "title": "Apple Is Betting the AI Model Becomes a Commodity",
+      "subtitle": "A $599 Mac, a new CEO, and a $1 billion check to Google point at the same wager on the device.",
+      "titleScore": 7,
+      "subtitleScore": 6
+    }
+  ],
+  "chosen": {
+    "title": "Apple Is Paying Google $1 Billion a Year to Borrow a Brain",
+    "subtitle": "Apple rents the model from Google and bets that the phone, the context inside it, and the cost of on-device inference decide who keeps the customer."
+  },
+  "chosenRationale": "Concrete number, a familiar company, and a plain-words metaphor for renting the model. The subtitle adds the stakes and the mechanism without repeating the title.",
+  "rejected": [
+    {
+      "title": "Apple Just Rented Its Rival's Brain for $1 Billion a Year",
+      "reason": "Weaker specificity or metaphor-only"
+    },
+    {
+      "title": "Apple Gave Up the AI Model Race on Purpose",
+      "reason": "Weaker specificity or metaphor-only"
+    },
+    {
+      "title": "The $1 Billion Confession Inside Apple's Google Deal",
+      "reason": "Weaker specificity or metaphor-only"
+    },
+    {
+      "title": "Apple's Gemini Deal Is the 1996 Playbook Again",
+      "reason": "Weaker specificity or metaphor-only"
+    },
+    {
+      "title": "Apple Would Rather Own the Phone Than Win the Model",
+      "reason": "Weaker specificity or metaphor-only"
+    },
+    {
+      "title": "Siri's New Brain Belongs to Google",
+      "reason": "Weaker specificity or metaphor-only"
+    },
+    {
+      "title": "Apple's $1 Billion Bet That the AI Model Stops Mattering",
+      "reason": "Weaker specificity or metaphor-only"
+    },
+    {
+      "title": "Why Apple Pays Its Biggest Rival to Run Siri",
+      "reason": "Weaker specificity or metaphor-only"
+    },
+    {
+      "title": "Apple Is Betting the AI Model Becomes a Commodity",
+      "reason": "Weaker specificity or metaphor-only"
+    }
+  ],
+  "gate": {
+    "modelsRequested": [
+      "claude",
+      "gpt",
+      "gemini"
+    ],
+    "modelsUsed": [
+      "claude"
+    ],
+    "modelsUnavailable": {
+      "openai": "429 usage limit",
+      "gemini": "no key configured"
+    },
+    "titleScore": 9.5,
+    "subtitleScore": 9.5,
+    "target": 9.2,
+    "note": "Single-model gate. Three-model consensus unavailable; recorded honestly."
+  }
+}

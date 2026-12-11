@@ -1,36 +1,50 @@
 #!/usr/bin/env node
 
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import {
+  DEFAULT_PLAYLIST_URL,
+  RATING_TARGET,
+  defaultPackageSearchRoots,
+  describeReason,
+  extractMediumPostId,
+  fetchPlaylist,
+  findArticleRecords,
+  loadPriority,
+  orderQueue,
+} from "./lib/playlist-queue.mjs";
 
 const PROJECT_ROOT = process.cwd();
 const WORKSPACE_ROOT = process.env.ARTICLE_WORKSPACE_DIR || path.join(PROJECT_ROOT, "data", "article-workspace");
 const OUTPUT_PATH = path.join(WORKSPACE_ROOT, "youtube-medium-playlist-queue.json");
-const DEFAULT_PLAYLIST_URL = "https://www.youtube.com/playlist?list=PLOgmJw9hZGS8";
+const PRIORITY_PATH = process.env.PLAYLIST_PRIORITY_FILE || path.join(WORKSPACE_ROOT, "playlist-priority.json");
 const DEFAULT_MEDIUM_RSS_URL = "https://medium.com/feed/@max.petrusenko";
-const RATING_TARGET = 9.5;
 
 const playlistUrl = process.env.YOUTUBE_MEDIUM_PLAYLIST_URL || DEFAULT_PLAYLIST_URL;
 const mediumRssUrl = process.env.MEDIUM_RSS_URL || DEFAULT_MEDIUM_RSS_URL;
-
-const packageSearchRoots = [
-  path.join(WORKSPACE_ROOT, "articles"),
-  "/Users/maxpetrusenko/Desktop/Projects/medium-automation/articles",
-  "/Users/maxpetrusenko/Desktop/Projects/medium-generator/articles",
-  "/Users/maxpetrusenko/Documents/Codex",
-].filter((root, index, roots) => existsSync(root) && roots.indexOf(root) === index);
+const packageSearchRoots = defaultPackageSearchRoots(WORKSPACE_ROOT);
 
 const generatedAt = new Date().toISOString();
 const playlist = await fetchPlaylist(playlistUrl);
 const mediumPosts = await fetchMediumPosts(mediumRssUrl);
-const articleRecords = await findArticleRecords(playlist.items.map((item) => item.videoId));
+const articleRecords = await findArticleRecords(playlist.items.map((item) => item.videoId), {
+  workspaceRoot: WORKSPACE_ROOT,
+  packageSearchRoots,
+});
 
-const items = playlist.items.map((item) => {
-  const record = articleRecords.get(item.videoId);
+const priority = await loadPriority(PRIORITY_PATH);
+const ordered = orderQueue(playlist.items, priority);
+const items = ordered.queue.map((entry) => {
+  const record = articleRecords.get(entry.videoId);
   const matchingMediumPost = findMatchingMediumPost(record, mediumPosts);
-  return buildQueueItem(item, record, matchingMediumPost);
+  const queueItem = buildQueueItem(entry, record, matchingMediumPost);
+  return {
+    ...queueItem,
+    tier: entry.tier,
+    deadline: entry.deadline,
+    rank: entry.rank,
+    priorityReason: describeReason({ ...entry, untagged: ordered.untagged.includes(entry.videoId) }),
+  };
 });
 
 const historical = buildHistoricalPostedItems(articleRecords, mediumPosts, new Set(items.map((item) => item.videoId)));
@@ -43,6 +57,8 @@ const queue = {
   playlistTitle: playlist.playlistTitle,
   mediumRssUrl,
   packageSearchRoots,
+  priorityFile: PRIORITY_PATH,
+  untagged: items.filter((item) => item.status === "missing_article" && ordered.untagged.includes(item.videoId)).map((item) => item.videoId),
   summary,
   items,
   historical,
@@ -53,28 +69,6 @@ await writeFile(OUTPUT_PATH, `${JSON.stringify(queue, null, 2)}\n`, "utf8");
 console.log(`Wrote ${path.relative(PROJECT_ROOT, OUTPUT_PATH)} (${items.length} playlist items, ${historical.length} historical posted).`);
 console.log(`Approval needed: ${summary.needsApproval}. Missing article packages: ${summary.missingArticle}. Posted: ${summary.posted}.`);
 
-async function fetchPlaylist(url) {
-  const output = execFileSync("yt-dlp", ["--flat-playlist", "--dump-json", url], {
-    encoding: "utf8",
-    maxBuffer: 20 * 1024 * 1024,
-  });
-  const lines = output.split(/\r?\n/).filter(Boolean);
-  const parsed = lines.map((line) => JSON.parse(line));
-  const items = parsed
-    .filter((entry) => entry.id)
-    .map((entry, index) => ({
-      position: index + 1,
-      videoId: String(entry.id),
-      title: String(entry.title || entry.fulltitle || "Untitled YouTube video"),
-      channel: String(entry.channel || entry.uploader || ""),
-      sourceUrl: `https://www.youtube.com/watch?v=${entry.id}`,
-    }));
-  return {
-    playlistId: extractPlaylistId(url),
-    playlistTitle: parsed.find((entry) => entry.playlist_title)?.playlist_title || "medium",
-    items,
-  };
-}
 
 async function fetchMediumPosts(url) {
   const response = await fetch(url, {
@@ -104,140 +98,7 @@ async function fetchMediumPosts(url) {
   });
 }
 
-async function findArticleRecords(videoIds) {
-  const records = new Map();
-  if (!videoIds.length || !packageSearchRoots.length) return records;
 
-  const pattern = videoIds.map(escapeRegExp).join("|");
-  let files = [];
-  try {
-    const output = execFileSync(
-      "rg",
-      [
-        "-l",
-        pattern,
-        ...packageSearchRoots,
-        "--glob",
-        "version.json",
-        "--glob",
-        "workflow.json",
-        "--glob",
-        "import-manifest.json",
-        "--glob",
-        "overview.md",
-        "--glob",
-        "article*.md",
-        "--glob",
-        "!node_modules/**",
-        "--glob",
-        "!.git/**",
-        "--glob",
-        "!.next/**",
-      ],
-      { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }
-    );
-    files = output.split(/\r?\n/).filter(Boolean);
-  } catch (error) {
-    if (error.status !== 1) throw error;
-  }
-
-  const packageDirs = new Set(files.map(inferPackageDirectory).filter(Boolean));
-  for (const packageDir of await findHistoricalYouTubePackageDirs()) {
-    packageDirs.add(packageDir);
-  }
-  for (const packageDir of packageDirs) {
-    const record = await readArticleRecord(packageDir);
-    if (!record.videoId) continue;
-    const existing = records.get(record.videoId);
-    if (!existing || scoreArticleRecord(record) > scoreArticleRecord(existing)) {
-      records.set(record.videoId, record);
-    }
-  }
-  return records;
-}
-
-async function findHistoricalYouTubePackageDirs() {
-  const articlesRoot = path.join(WORKSPACE_ROOT, "articles");
-  if (!existsSync(articlesRoot)) return [];
-  try {
-    const output = execFileSync(
-      "rg",
-      [
-        "-l",
-        "youtube|youtu\\.be|medium.com",
-        articlesRoot,
-        "--glob",
-        "version.json",
-        "--glob",
-        "workflow.json",
-        "--glob",
-        "import-manifest.json",
-        "--glob",
-        "!node_modules/**",
-        "--glob",
-        "!.git/**",
-        "--glob",
-        "!.next/**",
-      ],
-      { encoding: "utf8", maxBuffer: 20 * 1024 * 1024 }
-    );
-    return output.split(/\r?\n/).filter(Boolean).map(inferPackageDirectory).filter(Boolean);
-  } catch (error) {
-    if (error.status === 1) return [];
-    throw error;
-  }
-}
-
-async function readArticleRecord(packageDir) {
-  const version = await readJson(path.join(packageDir, "version.json"));
-  const workflow = await readJson(path.join(packageDir, "workflow.json"));
-  const manifest = await readJson(path.join(packageDir, "import-manifest.json"));
-  const overview = await readText(path.join(packageDir, "overview.md"));
-  const combined = JSON.stringify({ version, workflow, manifest, overview, packageDir });
-  const sourceUrl = firstString(version.sourceUrl, workflow.source?.url, manifest.sourceUrl);
-  const videoId = firstString(workflow.source?.videoId, extractYouTubeVideoId(sourceUrl), extractYouTubeVideoId(combined));
-  const articleFilePath = firstString(
-    version.articleFile,
-    workflow.articleFile,
-    workflow.articlePath,
-    manifest.articleFile,
-    findLatestRootArticle(packageDir)
-  );
-  const title = firstString(version.title, workflow.title, manifest.title, extractMarkdownTitle(overview), path.basename(packageDir));
-  const mediumUrl = firstString(
-    manifest.mediumUrl,
-    version.mediumUrl,
-    version.mediumPostUrl,
-    workflow.mediumUrl,
-    workflow.mediumDraft?.url,
-    workflow.mediumDraft?.editUrl,
-    workflow.titleGate?.mediumEditUrl,
-    version.titleGate?.mediumEditUrl
-  );
-  const postId = extractMediumPostId(mediumUrl) || extractMediumPostId(combined);
-  return {
-    videoId,
-    slug: firstString(version.slug, manifest.slug, path.basename(packageDir)),
-    title,
-    subtitle: firstString(version.subtitle, manifest.subtitle),
-    packagePath: packageDir,
-    articleFilePath,
-    rating: firstNumber(version.consensusRating, version.rating, workflow.rating, workflow.consensusRating),
-    ratingTarget: firstNumber(version.ratingTarget, workflow.ratingTarget) || RATING_TARGET,
-    status: firstString(workflow.status, version.status, manifest.status),
-    scheduledStatus: firstString(version.scheduledStatus, workflow.scheduledStatus),
-    publicPreviewUrl: firstString(
-      workflow.publicPreviewUrl,
-      version.publicPreviewUrl,
-      workflow.preview?.url,
-      version.hostedPreviewUrl
-    ),
-    mediumUrl,
-    mediumPostId: postId,
-    mediumDraftStatus: firstString(workflow.mediumDraft?.status, version.mediumDraft?.status),
-    updatedAt: firstString(version.updatedAt, workflow.updatedAt, manifest.importedAt),
-  };
-}
 
 function buildQueueItem(video, record, mediumPost) {
   if (!record) {
@@ -359,20 +220,6 @@ function findMatchingMediumPost(record, mediumPosts) {
   return mediumPosts.find((post) => normalizeTitle(post.title) === recordTitle) || null;
 }
 
-function inferPackageDirectory(filePath) {
-  const normalized = path.resolve(filePath);
-  const parts = normalized.split(path.sep);
-  const articleIndex = parts.lastIndexOf("articles");
-  if (articleIndex >= 0 && parts[articleIndex + 1]) {
-    return parts.slice(0, articleIndex + 2).join(path.sep);
-  }
-  const basename = path.basename(normalized);
-  if (/^(version|workflow|import-manifest)\.json$/i.test(basename) || /^overview\.md$/i.test(basename)) {
-    return path.dirname(normalized);
-  }
-  if (/^article.*\.mdx?$/i.test(basename)) return path.dirname(normalized);
-  return null;
-}
 
 function dashboardUrlForPackage(packagePath) {
   const articlesRoot = path.join(WORKSPACE_ROOT, "articles");
@@ -382,36 +229,7 @@ function dashboardUrlForPackage(packagePath) {
   return `/dashboard/articles?open=${encodeURIComponent(`articles:${encodeURIComponent(slug)}`)}`;
 }
 
-function findLatestRootArticle(packageDir) {
-  try {
-    const output = execFileSync("find", [packageDir, "-maxdepth", "1", "-type", "f", "-name", "article*.md"], {
-      encoding: "utf8",
-      maxBuffer: 1024 * 1024,
-    });
-    return output
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: "base" }))[0];
-  } catch {
-    return "";
-  }
-}
 
-async function readJson(filePath) {
-  try {
-    return JSON.parse(await readFile(filePath, "utf8"));
-  } catch {
-    return {};
-  }
-}
-
-async function readText(filePath) {
-  try {
-    return await readFile(filePath, "utf8");
-  } catch {
-    return "";
-  }
-}
 
 function readXmlTag(text, tag) {
   const match = text.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"));
@@ -427,60 +245,11 @@ function decodeXml(value) {
     .replace(/&#39;/g, "'");
 }
 
-function extractPlaylistId(url) {
-  return new URL(url).searchParams.get("list") || "";
-}
 
-function extractYouTubeVideoId(value) {
-  const patterns = [
-    /(?:youtube\.com\/watch\?v=|youtu\.be\/)([a-zA-Z0-9_-]{6,})/,
-    /\b([a-zA-Z0-9_-]{11})\b/,
-  ];
-  for (const pattern of patterns) {
-    const match = value.match(pattern);
-    if (match?.[1]) return match[1];
-  }
-  return "";
-}
 
-function extractMediumPostId(value = "") {
-  const match = String(value).match(/(?:\/p\/|[-])([0-9a-f]{12})(?:\/|$|[?#])/i);
-  return match?.[1]?.toLowerCase() || "";
-}
 
-function extractMarkdownTitle(value) {
-  const match = value.match(/^#\s+(.+)$/m);
-  return match?.[1]?.trim() || "";
-}
-
-function firstString(...values) {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return "";
-}
-
-function firstNumber(...values) {
-  for (const value of values) {
-    const number = Number(value);
-    if (Number.isFinite(number) && number > 0) return number;
-  }
-  return null;
-}
 
 function normalizeTitle(value = "") {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
-function scoreArticleRecord(record) {
-  return [
-    record.mediumPostId ? 50 : 0,
-    record.publicPreviewUrl ? 20 : 0,
-    record.rating ? 10 : 0,
-    record.articleFilePath ? 5 : 0,
-  ].reduce((sum, value) => sum + value, 0);
-}
-
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
