@@ -636,9 +636,13 @@ def _round_cost(ctx, n):
                 tok[k] += u.get(k) or 0
         elif x.get("provider"):
             null_usage += 1
-    cost = sum(x.get("cost_usd_est") or 0.0 for x in rows)
+    # cost_usd_est is what the metered route (DeepSeek, route_kind fallback) cost; subscription routes report an estimate of
+    # what the tokens would cost at list price, which is not charged
+    metered = sum(x.get("cost_usd_est") or 0.0 for x in rows if x.get("route_kind") == "fallback")
+    unmetered = sum(x.get("cost_usd_est") or 0.0 for x in rows if x.get("route_kind") != "fallback")
     return {"minutes": round((max(ends) - min(starts)) / 60.0, 3) if starts and ends else None,
-            "tokens": tok, "calls_without_usage": null_usage, "cost_usd_est": round(cost, 6),
+            "tokens": tok, "calls_without_usage": null_usage, "cost_usd_est": round(metered, 6),
+            "cost_usd_est_subscription_routes": round(unmetered, 6),
             "providers": sorted(set(x["provider"] for x in rows if x.get("provider")))}
 
 
@@ -681,7 +685,8 @@ def judge_round(ctx):
     _jwrite(ctx, "evals/judge-round-r%d.json" % n, rec)
     with open(ctx.path("evals/judge-rounds.jsonl"), "a") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    extra = {k: rec[k] for k in ("round", "minutes", "tokens", "cost_usd_est", "providers", "judge", "feedback", "pairwise")}
+    extra = {k: rec[k] for k in ("round", "minutes", "tokens", "cost_usd_est", "cost_usd_est_subscription_routes", "providers", "judge",
+                                 "feedback", "pairwise")}
     extra["rubric"] = {"before": rec["rubric"]["before"] and rec["rubric"]["before"]["total10"],
                        "after": rec["rubric"]["after"] and rec["rubric"]["after"]["total10"],
                        "delta_total10": rec["rubric"]["delta_total10"]}

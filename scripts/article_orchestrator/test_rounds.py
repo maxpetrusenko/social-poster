@@ -587,6 +587,13 @@ class DryRunAndMisc(RoundCase):
         self.assertTrue(rj["feedback"]["independent"])
         self.assertEqual(rj["judge"]["family"], "deepseek")  # the fake writer is gemini, the reviser claude
 
+    def test_round_cost_counts_only_the_metered_route(self):
+        self.seed_writer("claude")
+        self.assertEqual(self.make().run()["status"], "ok")
+        rec = self.jload("evals/judge-round-r1.json")
+        self.assertEqual(rec["cost_usd_est"], round(0.0002 * 4, 6))  # four DeepSeek judge calls
+        self.assertEqual(rec["cost_usd_est_subscription_routes"], 0.0)  # the stub reports no estimate for Gemini or Claude
+
     def test_one_judge_row_carries_the_round_for_stage_report(self):
         self.assertEqual(self.make().run()["status"], "ok")
         extra = self.rows("judge_round")[-1]["extra"]

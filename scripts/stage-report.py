@@ -537,7 +537,8 @@ def rounds_from_log(log_rows):
         rub, fb, pw = ex.get("rubric") or {}, ex.get("feedback") or {}, ex.get("pairwise") or {}
         tok = ex.get("tokens") or {}
         out.append({"round": n, "minutes": ex.get("minutes"), "input_tokens": tok.get("input"), "output_tokens": tok.get("output"),
-                    "cost_usd_est": ex.get("cost_usd_est"), "providers": ex.get("providers"),
+                    "cost_usd_est": ex.get("cost_usd_est"), "cost_usd_est_subscription_routes": ex.get("cost_usd_est_subscription_routes"),
+                    "providers": ex.get("providers"),
                     "feedback_provider": fb.get("provider"), "feedback_family": fb.get("family"),
                     "writer_family": fb.get("writer_family"), "independent": fb.get("independent"),
                     "judge": (ex.get("judge") or {}).get("provider"), "judge_route_kind": (ex.get("judge") or {}).get("route_kind"),
@@ -615,13 +616,14 @@ def render_stage_log_markdown(rep):
     rounds = rep.get("rounds") or []
     if rounds:
         lines += ["", "## Feedback rounds", "",
-                  "| round | minutes | in tokens | out tokens | feedback (family) | independent | judge (route) | rubric before | rubric after | delta | pairwise | blocked |",
-                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+                  "| round | minutes | in tokens | out tokens | metered cost usd | feedback (family) | independent | judge (route) | rubric before | rubric after | delta | pairwise | blocked |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in rounds:
-            lines.append("| %s | %s | %s | %s | %s (%s) | %s | %s (%s) | %s | %s | %s | %s | %s |" % (
-                r["round"], fmt(r["minutes"]), fmt(r["input_tokens"]), fmt(r["output_tokens"]), fmt(r["feedback_provider"]),
-                fmt(r["feedback_family"]), fmt(r["independent"]), fmt(r["judge"]), fmt(r["judge_route_kind"]),
-                fmt(r["rubric_before"]), fmt(r["rubric_after"]), fmt(r["rubric_delta"]), fmt(r["pairwise_verdict"]), fmt(r["blocked"])))
+            yn = lambda v: "null" if v is None else ("yes" if v else "no")  # noqa: E731
+            lines.append("| %s | %s | %s | %s | %s | %s (%s) | %s | %s (%s) | %s | %s | %s | %s | %s |" % (
+                r["round"], fmt(r["minutes"]), fmt(r["input_tokens"]), fmt(r["output_tokens"]), fmt(r["cost_usd_est"]),
+                fmt(r["feedback_provider"]), fmt(r["feedback_family"]), yn(r["independent"]), fmt(r["judge"]), fmt(r["judge_route_kind"]),
+                fmt(r["rubric_before"]), fmt(r["rubric_after"]), fmt(r["rubric_delta"]), fmt(r["pairwise_verdict"]), yn(r["blocked"])))
     return "\n".join(lines) + "\n"
 
 # ---------- report ----------
