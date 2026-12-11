@@ -774,8 +774,26 @@ class ErrorClassification(TmpCase):
         summary = r.run()
         self.assertEqual(summary["status"], "failed")
         self.assertFalse(os.path.exists(os.path.join(self.pkg, "article-v1.md")))
-        self.assertIn("Malformed", json.dumps(log_rows(self.pkg)[-1]))
+        # hero_brief runs beside write_v1, so the last row of the log may be either: pick the row of the stage under test
+        w = [x for x in log_rows(self.pkg) if x["stage"] == "write_v1"]
+        self.assertTrue(w and w[-1]["status"] == "failed", w)  # one stage runs in one thread: its own rows are in order
+        self.assertIn("Malformed", json.dumps(w[-1]))
         self.assertIn("min_chars", json.dumps(g["stages"]["write_v1"]))
+
+    def test_a_slow_sibling_logging_after_the_failing_stage_does_not_hide_its_row(self):
+        """Regression for a CI flake: with hero_brief finishing after write_v1 failed, the log's last row is hero_brief's."""
+        g = default_graph()
+        real = bodies.DRY["hero_brief"]
+
+        def slow_hero(ctx):
+            time.sleep(0.4)
+            return real(ctx)
+        r = self.dry(g, fake_texts={"write_v1": "Sure, here is your article."}, body_overrides={"hero_brief": slow_hero})
+        self.assertEqual(r.run()["status"], "failed")
+        rows = log_rows(self.pkg)
+        self.assertEqual(rows[-1]["stage"], "hero_brief")  # the old assertion would have read this row
+        w = [x for x in rows if x["stage"] == "write_v1"]
+        self.assertIn("Malformed", json.dumps(w[-1]))
 
 
 class RolesBilling(TmpCase):
