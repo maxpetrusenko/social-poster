@@ -365,8 +365,19 @@ export const CHECKS = [
   checkFrameworkSha,
 ];
 
+// Checks that need the article text alone (no review records, workflow or framework hash).
+// The orchestrator runs them before any model review: `verify-article-package.mjs --phase pre-review`.
+export const PRE_REVIEW_CHECKS = [
+  checkTimestampLinks,
+  checkRecapNarration,
+  checkDisclaimerHeadings,
+  checkEmDash,
+  checkLabelDefinitionFragments,
+  checkV6Format,
+];
+
 export function runChecks(pkg, options = {}) {
-  const outcomes = CHECKS.map((check) => check(pkg, options));
+  const outcomes = (options.checks || CHECKS).map((check) => check(pkg, options));
   const checks = outcomes.filter((c) => !c.skipped);
   return {
     ok: checks.every((c) => c.ok),
