@@ -169,6 +169,11 @@ def research(ctx):
         chain = research_mod.run_chain(cfg, req, work, cap, adapters, clock=ctx.runner.clock,
                                        on_attempt=lambda rec: _log_provider_attempt(ctx, rec))
     finally:
+        kept = os.path.join(work, "fleet-runs")  # the fleet ledger and report stay in the package as evidence
+        if os.path.isdir(kept):
+            dest = ctx.path("research/fleet-runs")
+            shutil.rmtree(dest, ignore_errors=True)
+            shutil.move(kept, dest)
         shutil.rmtree(work, ignore_errors=True)
     doc = research_mod.sources_document(req, chain)
     summary = {"cap_seconds": cap, "seconds_used": chain["seconds"], "partial": chain["partial"], "sufficient": chain["sufficient"],

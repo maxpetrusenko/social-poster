@@ -388,18 +388,18 @@ def extract_claims(text, k=6):
     return picked[:k]
 
 
-def keywords(sentence, n=8):
-    toks = re.findall(r"[A-Za-z0-9$%][A-Za-z0-9$%.'’-]*", sentence)
-    keep = [t.strip(".'’-") for t in toks if t.lower().strip(".'’-") not in _QSTOP and len(t) > 1]
-    keep.sort(key=lambda t: -(1 if re.search(r"[A-Z0-9$%]", t) else 0))  # stable: proper nouns and numbers first
-    seen, out = set(), []
-    for t in keep:
-        if t.lower() not in seen:
+def keywords(sentence, n=4):
+    """A short search query from a claim: the first n proper nouns and numbers in order (hn and github search match every
+    word, so a long query returns nothing), padded with the first plain words when fewer than two were found."""
+    toks = [t.strip(".,;:!?'’\"()-") for t in re.findall(r"[A-Za-z0-9$][A-Za-z0-9$%.,'’-]*", sentence)]
+    toks = [t for t in toks if len(t) > 1 and t.lower() not in _QSTOP]
+    strong = [t for i, t in enumerate(toks) if t[:1].isupper() or re.search(r"\d", t)]
+    out, seen = [], set()
+    for t in strong + [t for t in toks if t not in strong]:
+        if t.lower() not in seen and (len(out) < n if t in strong else len(out) < 2):
             seen.add(t.lower())
             out.append(t)
-    chosen = set(out[:n])
-    return " ".join(t for t in re.findall(r"\S+", sentence) if t.strip(".,;:!?'\"()") in chosen or
-                    t.strip(".'’-") in chosen)[:160] or sentence[:120]
+    return " ".join(out) or sentence[:60]
 
 
 def build_request(pkg, max_claims=6):
@@ -695,6 +695,32 @@ class FleetResearchAdapter(object):
             for f in [pool.submit(rx_job, r) for r in routes]:
                 f.result()
 
+        # deepen: the comments under the top community items are where outbound links to articles and primary sources live
+        dp = entry.get("deepen") or {}
+        if dp and left() > 10:
+            jobs = []
+            for r in list(collected):
+                cfg_d = dp.get(r.get("platform"))
+                m = re.search(r"[?&]id=(\d+)", r["url"]) if r.get("platform") == "hn" else re.search(r"/comments/([a-z0-9]+)", r["url"])
+                if cfg_d and m and len([j for j in jobs if j[0] == r["platform"]]) < int(cfg_d.get("max", 4)) \
+                        and (r["platform"], m.group(1)) not in [(j[0], j[1]) for j in jobs]:
+                    jobs.append((r["platform"], m.group(1), [a.replace("{id}", m.group(1)) for a in cfg_d["args"]]))
+
+            def deepen_job(job):
+                try:
+                    _, so, se = call([tools["rx"], "--run-id", run_id] + job[2], 60)
+                except procutil.ProcTimeout:
+                    with lock:
+                        killed["n"] += 1
+                    return
+                rows, _ = parse_rx_rows(so + "\n" + se)
+                with lock:
+                    collected.extend(rows)
+            if jobs:
+                with cf.ThreadPoolExecutor(max_workers=max(1, min(int(entry.get("parallel", 4)), len(jobs)))) as pool:
+                    for f in [pool.submit(deepen_job, j) for j in jobs]:
+                        f.result()
+
         ex = entry.get("expand_links") or {}
         if ex.get("enabled") and left() > 5:
             seen, urls = set(), []
@@ -757,7 +783,7 @@ class FleetResearchAdapter(object):
         srcs = [row_to_source(r, name) for r in rows_all if r.get("status") == "verified" or r.get("platform") == "web"]
         detail = "plan %s; %d rows (%d verified, %d from opened pages); %s" % (
             run_id, len(rows_all), len(verified), len(web_rows), "; ".join(notes) or "no route errors")
-        extra = {"run_dir": run_dir, "fleet_validate": validate}
+        extra = {"run_dir": run_dir, "fleet_validate": validate, "route_notes": notes[:10]}
         if killed["n"] or left() <= 0:
             return ProviderResult(TIMEOUT, name, reason="timeout", partial=True, sources=srcs, extra=extra,
                                   detail="killed %d call(s) at the deadline; %s" % (killed["n"], detail))

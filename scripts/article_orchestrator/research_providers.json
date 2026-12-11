@@ -32,6 +32,10 @@
         {"platform": "reddit", "args": ["reddit", "search", "--q", "{q}", "-n", "20"]},
         {"platform": "github", "args": ["github", "search", "issues", "{q}", "-n", "10"]}
       ],
+      "deepen": {
+        "hn": {"args": ["hn", "item", "{id}"], "max": 4},
+        "reddit": {"args": ["reddit", "comments", "{id}"], "max": 4}
+      },
       "expand_links": {"enabled": true, "max": 16, "parallel": 4}
     }
   ]

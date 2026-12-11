@@ -406,6 +406,25 @@ class FleetAdapterTests(unittest.TestCase):
             self.assertEqual(len(fh.readlines()), 4)  # verified rows, the snippet row and the opened page
         self.assertTrue(os.path.isfile(os.path.join(out, "fleet-runs", "run1", "report.md")))
 
+    def test_deepen_reads_comments_of_top_items_and_opens_the_links_they_quote(self):
+        clock = FakeClock()
+        out = tempfile.mkdtemp(prefix="fa-")
+        self.addCleanup(shutil.rmtree, out, True)
+        link = "https://www.bloomberg.com/news/articles/apple-google-deal"
+        rows = {"hn": [self.row("https://news.ycombinator.com/item?id=77")]}
+        base, calls = self.runner_for(clock, rows, [self.row(link, "web", status="snippet", quote="Apple nears a deal with Google for Siri.")])
+
+        def run(argv, t, env=None, **kw):
+            if os.path.basename(argv[0]) == "rx" and argv[3:5] == ["hn", "item"]:
+                calls.append(("rx", argv[1:], t, env))
+                return 0, json.dumps(self.row("https://news.ycombinator.com/item?id=78", quote="Read %s for the details of it." % link)), ""
+            return base(argv, t, env)
+        entry = self.entry(deepen={"hn": {"args": ["hn", "item", "{id}"], "max": 2}})
+        res = research.FleetResearchAdapter(entry, runner=run, which=which_all).run({"question": "Q", "queries": ["a"]}, out, 100, clock)
+        self.assertEqual(res.status, OK, res.detail)
+        self.assertTrue([c for c in calls if c[1][2:4] == ["hn", "item"] and c[1][4] == "77"])
+        self.assertIn(link, {s["url"] for s in res.sources})
+
     def test_tools_missing_is_unavailable_not_installed(self):
         res = research.FleetResearchAdapter(self.entry(), runner=lambda *a, **k: self.fail("ran"), which=lambda n: None).run(
             {"question": "Q", "queries": ["a"]}, "/x", 10, FakeClock())
