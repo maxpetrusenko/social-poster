@@ -50,6 +50,10 @@ class SessionNotFound(StageReportError):
     exit_code = 3
 
 
+class BadInput(StageReportError):
+    exit_code = 4
+
+
 # ---------- time helpers ----------
 
 def iso(ts):
@@ -58,12 +62,44 @@ def iso(ts):
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_ISO_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
+
+
 def parse_iso(text):
-    return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S")) + (
-        float("0" + text[19:].rstrip("Z")) if len(text) > 19 and text[19] == "." else 0.0)
+    """Epoch seconds from an ISO timestamp; Z, +hh:mm offsets and fractions are honored. Bad input raises StageReportError."""
+    m = _ISO_RE.match(text or "")
+    if not m:
+        raise BadInput("unparseable timestamp %r" % (text,))
+    base = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")) + (float(m.group(2)) if m.group(2) else 0.0)
+    off = m.group(3)
+    if off and off != "Z":
+        sign = 1 if off[0] == "+" else -1
+        digits = off[1:].replace(":", "")
+        base -= sign * (int(digits[:2]) * 3600 + int(digits[2:]) * 60)
+    return base
+
+
+def nsum(values):
+    """Sum that stays null when any term is unknown (never treats NULL as 0)."""
+    total = 0
+    for v in values:
+        if v is None:
+            return None
+        total += v
+    return total
+
+
+def nadd(a, b):
+    return nsum([a, b])
 
 
 # ---------- markers ----------
+
+def load_ambiguity(path):
+    """Ambiguity ratio for child and jsonl attribution, declared in the markers file (default 0.8)."""
+    with open(path) as fh:
+        return float(json.load(fh).get("ambiguity_ratio", AMBIGUITY_RATIO))
+
 
 def load_stages(path):
     with open(path) as fh:
@@ -76,7 +112,7 @@ def load_stages(path):
 def resolve_marker(spec, pkg_dir, ctx):
     """Return (timestamp, matched_description, tried) for a marker spec; timestamp None when unresolved."""
     tried = []
-    for group in spec["first_of"]:
+    for gi, group in enumerate(spec["first_of"]):
         stamps = []
         for pattern in group:
             tried.append(pattern)
@@ -91,7 +127,7 @@ def resolve_marker(spec, pkg_dir, ctx):
         if stamps:
             pick = max if spec.get("agg", "max") == "max" else min
             ts, name = pick(stamps, key=lambda s: s[0])
-            return ts, name, tried
+            return ts, name + (" [fallback group %d]" % gi if gi else ""), tried
     return None, None, tried
 
 
@@ -122,6 +158,10 @@ def compute_stages(stages_def, pkg_dir, ctx):
         notes = []
         if start_ts is None and sd.get("start"):
             notes.append("declared start marker not found, used previous stage end")
+        if "[fallback group" in (end_name or ""):
+            notes.append("fallback marker group used: " + end_name)
+        if end_ts < ctx["session_start"]:
+            notes.append("stale_marker: mtime precedes session start by %.0fs (rerun package?)" % (ctx["session_start"] - end_ts))
         if end_ts < own_start:
             notes.append("out_of_order: marker precedes stage start by %.0fs" % (own_start - end_ts))
         wall = max(0.0, end_ts - own_start)
@@ -141,8 +181,8 @@ def compute_stages(stages_def, pkg_dir, ctx):
 
 def open_ro(db_path):
     if not os.path.isfile(db_path):
-        raise StageReportError("state db not found: %s" % db_path)
-    uri = "file:%s?mode=ro" % db_path.replace("?", "%3f").replace("#", "%23")
+        raise BadInput("state db not found: %s" % db_path)
+    uri = "file:%s?mode=ro" % db_path.replace("%", "%25").replace("?", "%3f").replace("#", "%23")
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
     return conn
@@ -177,14 +217,16 @@ def detect_session(conn, lo, hi):
 
 
 def load_session(conn, session_id):
-    rows = conn.execute("SELECT %s FROM sessions WHERE id = ? OR id LIKE ?" % SESSION_COLS,
-                        (session_id, session_id + "%")).fetchall()
+    rows = conn.execute("SELECT %s FROM sessions WHERE id = ?" % SESSION_COLS, (session_id,)).fetchall()
+    if not rows:  # unique prefix match, no LIKE wildcards
+        rows = conn.execute("SELECT %s FROM sessions WHERE substr(id, 1, ?) = ?" % SESSION_COLS,
+                            (len(session_id), session_id)).fetchall()
     if len(rows) != 1:
         raise SessionNotFound("session id %r matched %d rows" % (session_id, len(rows)))
     return rows[0]
 
 
-def session_dict(r):
+def session_dict(r, depth=0):
     return {"id": r["id"], "parent_session_id": r["parent_session_id"], "source": r["source"], "model": r["model"],
             "start": iso(r["started_at"]), "end": iso(r["ended_at"]),
             "wall_s": None if r["ended_at"] is None else round(r["ended_at"] - r["started_at"], 1),
@@ -192,27 +234,50 @@ def session_dict(r):
             "cache_read_tokens": r["cache_read_tokens"], "cache_write_tokens": r["cache_write_tokens"],
             "reasoning_tokens": r["reasoning_tokens"], "api_calls": r["api_call_count"],
             "tool_calls": r["tool_call_count"], "estimated_cost_usd": r["estimated_cost_usd"],
-            "cost_status": r["cost_status"], "_start_ts": r["started_at"], "_end_ts": r["ended_at"]}
+            "cost_status": r["cost_status"], "depth": depth, "_start_ts": r["started_at"], "_end_ts": r["ended_at"]}
+
+
+def load_descendants(conn, parent_id):
+    """All sessions below parent_id at any depth (subagents of subagents included), ordered by start."""
+    out, seen, frontier, depth = [], {parent_id}, [parent_id], 0
+    while frontier:
+        depth += 1
+        nxt = []
+        for pid in frontier:
+            for r in conn.execute("SELECT %s FROM sessions WHERE parent_session_id=?" % SESSION_COLS, (pid,)):
+                if r["id"] not in seen:
+                    seen.add(r["id"])
+                    nxt.append(r["id"])
+                    out.append(session_dict(r, depth))
+        frontier = nxt
+    return sorted(out, key=lambda c: c["_start_ts"])
 
 
 def double_count_rule(parent, children):
-    """Decide whether the parent's token totals already include its subagent sessions.
+    """Decide whether the parent's token totals already include its descendant sessions.
 
-    A parent whose total is smaller than the sum of its children in any dimension cannot contain them
-    (inclusion would force parent >= sum(children)), so the sessions are disjoint and totals add.
-    If no dimension disproves inclusion the answer is unproven and both totals are reported.
+    A parent whose known total is smaller than the sum of its known descendants in any dimension cannot
+    contain them (inclusion would force parent >= sum), so the sessions are disjoint and totals add.
+    A NULL parent total proves nothing. If no dimension disproves inclusion the answer is unproven and
+    both totals are reported.
     """
     if not children:
         return {"verdict": "no_children", "children_included_in_parent": False, "proof": "session has no subagents"}
-    proofs = []
+    proofs, unknown = [], []
     for field in ("input_tokens", "output_tokens"):
-        csum = sum(c[field] or 0 for c in children)
-        if (parent[field] or 0) < csum:
-            proofs.append("parent %s %d < sum of %d children %d" % (field, parent[field] or 0, len(children), csum))
+        if parent[field] is None:
+            unknown.append("parent %s is NULL" % field)
+            continue
+        known = [c[field] for c in children if c[field] is not None]
+        if len(known) < len(children):
+            unknown.append("%d descendants have NULL %s (lower bound used)" % (len(children) - len(known), field))
+        if parent[field] < sum(known):
+            proofs.append("parent %s %d < sum of %d descendants %d" % (field, parent[field], len(known), sum(known)))
+    note = ("; unknown: " + ", ".join(unknown)) if unknown else ""
     if proofs:
-        return {"verdict": "disjoint", "children_included_in_parent": False, "proof": "; ".join(proofs)}
+        return {"verdict": "disjoint", "children_included_in_parent": False, "proof": "; ".join(proofs) + note}
     return {"verdict": "unproven", "children_included_in_parent": None,
-            "proof": "parent totals are >= children sums, inclusion cannot be ruled out; both totals are reported"}
+            "proof": "no dimension disproves inclusion; both totals are reported" + note}
 
 
 def assistant_calls(conn, session_id, lo, hi, first):
@@ -270,32 +335,41 @@ def overlap(a0, a1, b0, b1):
     return max(0.0, min(a1, b1) - max(a0, b0))
 
 
-def attach_usage(rows, children, reviews, slack=2.0):
-    """Attach claude_jsonl files and Hermes child sessions to stages; return unassigned items with reasons."""
+def attach_usage(rows, children, reviews, ratio=AMBIGUITY_RATIO):
+    """Attach claude_jsonl files and Hermes descendant sessions to stages; return unassigned items with reasons.
+
+    Both kinds use the same rule: the stage window with the largest overlap wins, unless the runner-up
+    reaches `ratio` of it (declared in the markers file), in which case the item is unassigned.
+    """
     unassigned = []
     for r in rows:
         r["usage_items"] = []
-    ok = [r for r in rows if r["_window"]]
-    for rv in reviews:
-        hit = [r for r in ok if r["_window"][0] - slack <= rv["_start"] <= r["_window"][1] + slack and r["_window"][1] > r["_window"][0]]
-        if hit:
-            hit[0]["usage_items"].append(rv)
-        else:
-            unassigned.append(dict(rv, reason="jsonl start %s falls in no stage window" % iso(rv["_start"])))
-    for c in children:
-        dur = (c["_end_ts"] or c["_start_ts"]) - c["_start_ts"]
-        scores = sorted(((overlap(c["_start_ts"], c["_end_ts"] or c["_start_ts"], r["_window"][0], r["_window"][1]), r)
-                         for r in ok), key=lambda x: -x[0])
-        item = {"source": "session_child", "ref": c["id"], "model": c["model"], "input": c["input_tokens"],
-                "output": c["output_tokens"], "cache_read": c["cache_read_tokens"], "cache_write": c["cache_write_tokens"],
-                "api_calls": c["api_calls"], "estimated_cost_usd": c["estimated_cost_usd"]}
-        if not scores or scores[0][0] <= 0 or dur <= 0:
-            unassigned.append(dict(item, reason="child session overlaps no stage window"))
-        elif len(scores) > 1 and scores[1][0] >= AMBIGUITY_RATIO * scores[0][0]:
-            unassigned.append(dict(item, reason="child overlaps %s (%.0fs) and %s (%.0fs) about equally"
-                                   % (scores[0][1]["id"], scores[0][0], scores[1][1]["id"], scores[1][0])))
+    ok = [r for r in rows if r["_window"] and r["_window"][1] > r["_window"][0]]
+
+    def place(item, t0, t1, what):
+        if t1 - t0 < 1.0:  # an instant (or sub-second span) is widened +-0.5s so a boundary hit overlaps both neighbours
+            mid = (t0 + t1) / 2.0
+            t0, t1 = mid - 0.5, mid + 0.5
+        scores = sorted(((overlap(t0, t1, r["_window"][0], r["_window"][1]), r) for r in ok), key=lambda x: -x[0])
+        if not scores or scores[0][0] <= 0:
+            unassigned.append(dict(item, reason="%s overlaps no stage window" % what))
+        elif len(scores) > 1 and scores[1][0] >= ratio * scores[0][0]:
+            unassigned.append(dict(item, reason="%s overlaps %s (%.0fs) and %s (%.0fs) about equally"
+                                   % (what, scores[0][1]["id"], scores[0][0], scores[1][1]["id"], scores[1][0])))
         else:
             scores[0][1]["usage_items"].append(item)
+
+    for rv in reviews:
+        place(rv, rv["_start"], rv["_end"], "jsonl")
+    for c in children:
+        item = {"source": "session_child", "ref": c["id"], "model": c["model"], "input": c["input_tokens"],
+                "output": c["output_tokens"], "cache_read": c["cache_read_tokens"], "cache_write": c["cache_write_tokens"],
+                "api_calls": c["api_calls"], "estimated_cost_usd": c["estimated_cost_usd"], "depth": c["depth"]}
+        end = c["_end_ts"] or c["_start_ts"]
+        if end - c["_start_ts"] <= 0:
+            unassigned.append(dict(item, reason="child session has zero duration"))
+        else:
+            place(item, c["_start_ts"], end, "child")
     return unassigned
 
 
@@ -313,16 +387,23 @@ def finalize_rows(rows, conn, parent):
             r["api_calls_parent"] = None
         if items:
             for k in ("input", "output", "cache_read", "cache_write", "api_calls"):
-                r[k + "_tokens" if k != "api_calls" else k] = sum(i[k] or 0 for i in items)
+                r[k + "_tokens" if k != "api_calls" else k] = nsum(i[k] for i in items)
+            r["partial"] = True
+            r["partial_reason"] = ("covers only %s; the Hermes parent session's own tokens in this window are not "
+                                   "measured (Hermes keeps tokens per session)" % " and ".join(sorted({i["source"] for i in items})))
             r["model"] = ",".join(sorted({i["model"] for i in items if i.get("model")})) or None
             r["token_source"] = "+".join(sorted({i["source"] for i in items}))
             r["usage_refs"] = [i["ref"] for i in items]
             r["null_reason"] = None
+            if any(r[k] is None for k in ("input_tokens", "output_tokens")):
+                r["null_reason"] = "a contributing source has NULL tokens"
         else:
             for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "api_calls", "model"):
                 r[k] = None
             r["token_source"] = "none"
             r["usage_refs"] = []
+            r["partial"] = None
+            r["partial_reason"] = None
             if r["status"] == "not_run":
                 pass
             elif n_msgs and n_tok == 0:
@@ -336,50 +417,77 @@ def finalize_rows(rows, conn, parent):
 
 # ---------- totals ----------
 
-def build_totals(parent, children, dc, reviews_all, unassigned_children):
+def build_totals(parent, children, dc, reviews):
     by_model = {}
+    cost_notes = []
 
-    def add(model, src, i, o, cr, cw, calls, cost):
+    def add(model, src, i, o, cr, cw, calls, cost, cost_reason=None):
         e = by_model.setdefault(model or "unknown", {"model": model, "input": 0, "output": 0, "cache_read": 0,
-                                                     "cache_write": 0, "api_calls": 0, "sources": set(), "est_cost_usd": 0.0})
-        e["input"] += i or 0
-        e["output"] += o or 0
-        e["cache_read"] += cr or 0
-        e["cache_write"] += cw or 0
-        e["api_calls"] += calls or 0
-        e["est_cost_usd"] += cost or 0.0
+                                                     "cache_write": 0, "api_calls": 0, "sources": set(),
+                                                     "est_cost_usd": None, "est_cost_note": None})
+        for key, val in (("input", i), ("output", o), ("cache_read", cr), ("cache_write", cw), ("api_calls", calls)):
+            e[key] = nadd(e[key], val)
         e["sources"].add(src)
+        if cost is not None:
+            e["est_cost_usd"] = (e["est_cost_usd"] or 0.0) + cost
+        elif cost_reason and not e["est_cost_note"]:
+            e["est_cost_note"] = cost_reason
 
     add(parent["model"], "session", parent["input_tokens"], parent["output_tokens"], parent["cache_read_tokens"],
-        parent["cache_write_tokens"], parent["api_calls"], parent["estimated_cost_usd"])
-    if dc["children_included_in_parent"] is False:
-        for c in children:
+        parent["cache_write_tokens"], parent["api_calls"], parent["estimated_cost_usd"], "Hermes estimated_cost_usd is NULL")
+    for c in children:
+        status_included = c["cost_status"] == "included"
+        cost = None if status_included else c["estimated_cost_usd"]
+        if status_included:
+            cost_notes.append("%s cost_status=included (cost not priced separately, estimated_cost_usd=%s not summed)"
+                              % (c["id"], c["estimated_cost_usd"]))
+        elif c["estimated_cost_usd"] is None:
+            cost_notes.append("%s estimated_cost_usd is NULL" % c["id"])
+        if dc["children_included_in_parent"] is False:
             add(c["model"], "session_child", c["input_tokens"], c["output_tokens"], c["cache_read_tokens"],
-                c["cache_write_tokens"], c["api_calls"], c["estimated_cost_usd"])
-    for rv in reviews_all:
-        add(rv["model"], "claude_jsonl", rv["input"], rv["output"], rv["cache_read"], rv["cache_write"], rv["api_calls"], None)
+                c["cache_write_tokens"], c["api_calls"], cost, "no separately priced cost")
+    for rv in reviews:
+        add(rv["model"], "claude_jsonl", rv["input"], rv["output"], rv["cache_read"], rv["cache_write"], rv["api_calls"],
+            None, "claude -p jsonl carries no cost field (unmeasured)")
     for e in by_model.values():
         e["sources"] = sorted(e["sources"])
-        e["est_cost_usd"] = round(e["est_cost_usd"], 6)
+        if e["est_cost_usd"] is not None:
+            e["est_cost_usd"] = round(e["est_cost_usd"], 6)
+            e["est_cost_note"] = None
     parent_only = {"input": parent["input_tokens"], "output": parent["output_tokens"]}
-    with_children = {"input": (parent["input_tokens"] or 0) + sum(c["input_tokens"] or 0 for c in children),
-                     "output": (parent["output_tokens"] or 0) + sum(c["output_tokens"] or 0 for c in children)}
-    out = {"by_model": sorted(by_model.values(), key=lambda e: -(e["input"] + e["output"])),
-           "hermes_parent_only": parent_only, "hermes_parent_plus_children": with_children,
-           "hermes_totals_used": (parent_only if dc["children_included_in_parent"] else with_children)
-           if dc["children_included_in_parent"] is not None else None,
-           "hermes_totals_note": "parent plus children, children disjoint from parent" if dc["children_included_in_parent"] is False
-           else ("parent only (children included)" if dc["children_included_in_parent"] else "unproven: report both totals"),
-           "hermes_estimated_cost_usd": round((parent["estimated_cost_usd"] or 0) + sum(c["estimated_cost_usd"] or 0 for c in children), 6),
-           "estimated_cost_note": "Hermes estimated_cost_usd summed over parent and children; claude -p reviews have no cost field in jsonl (null)"}
-    return out
+    with_children = {"input": nsum([parent["input_tokens"]] + [c["input_tokens"] for c in children]),
+                     "output": nsum([parent["output_tokens"]] + [c["output_tokens"] for c in children])}
+    verdict = dc["children_included_in_parent"]
+    used = None if verdict is None else (parent_only if verdict else with_children)
+    costs = [parent["estimated_cost_usd"]] + [c["estimated_cost_usd"] for c in children if c["cost_status"] != "included"]
+    known_costs = [x for x in costs if x is not None]
+    return {"by_model": sorted(by_model.values(), key=lambda e: -((e["input"] or 0) + (e["output"] or 0))),
+            "hermes_parent_only": parent_only, "hermes_parent_plus_children": with_children,
+            "hermes_totals_used": used,
+            "hermes_totals_note": "parent plus descendants, disjoint from parent" if verdict is False
+            else ("parent only (descendants included)" if verdict else "unproven: report both totals, no total used"),
+            "hermes_estimated_cost_usd": round(sum(known_costs), 6) if known_costs else None,
+            "estimated_cost_note": "Hermes estimated_cost_usd; null if no source gave a number. claude -p reviews: null (no cost in jsonl)."
+            + ("" if not cost_notes else " " + "; ".join(cost_notes))}
+
+
+def split_reviews(reviews, lo, hi, slack=2.0):
+    """claude jsonl files overlapping the session window count; the rest are listed apart and kept out of totals."""
+    inside, outside = [], []
+    for rv in reviews:
+        if overlap(rv["_start"], max(rv["_end"], rv["_start"] + 1e-6), lo - slack, hi + slack) > 0:
+            inside.append(rv)
+        else:
+            outside.append(dict(rv, reason="jsonl %s..%s is outside the session window %s..%s; excluded from totals"
+                                % (iso(rv["_start"]), iso(rv["_end"]), iso(lo), iso(hi))))
+    return inside, outside
 
 
 # ---------- report ----------
 
 def build_report(pkg_dir, state_db, claude_projects, session_id=None, markers_path=DEFAULT_MARKERS):
     if not os.path.isdir(pkg_dir):
-        raise StageReportError("package dir not found: %s" % pkg_dir)
+        raise BadInput("package dir not found: %s" % pkg_dir)
     stages_def = load_stages(markers_path)
     conn = open_ro(state_db)
     try:
@@ -388,17 +496,17 @@ def build_report(pkg_dir, state_db, claude_projects, session_id=None, markers_pa
         parent = session_dict(prow)
         if parent["_end_ts"] is None:
             raise StageReportError("session %s has no ended_at; run not finished" % parent["id"])
-        children = [session_dict(r) for r in conn.execute(
-            "SELECT %s FROM sessions WHERE parent_session_id=? ORDER BY started_at" % SESSION_COLS, (parent["id"],))]
+        children = load_descendants(conn, parent["id"])
         ctx = {"session_start": parent["_start_ts"], "session_end": parent["_end_ts"],
                "first_child_start": min((c["_start_ts"] for c in children), default=None)}
         rows, cursor = compute_stages(stages_def, pkg_dir, ctx)
         jdir = jsonl_dir_for(claude_projects, pkg_dir)
-        reviews = read_claude_reviews(jdir) if os.path.isdir(jdir) else []
-        unassigned = attach_usage(rows, children, reviews)
+        reviews_all = read_claude_reviews(jdir) if os.path.isdir(jdir) else []
+        reviews, out_of_window = split_reviews(reviews_all, parent["_start_ts"], parent["_end_ts"])
+        unassigned = attach_usage(rows, children, reviews, load_ambiguity(markers_path))
         finalize_rows(rows, conn, parent)
         dc = double_count_rule(parent, children)
-        totals = build_totals(parent, children, dc, reviews, None)
+        totals = build_totals(parent, children, dc, reviews)
         wall = parent["_end_ts"] - parent["_start_ts"]
         for r in rows:
             r["share_of_wall"] = None if r["exclusive_s"] is None or wall <= 0 else round(r["exclusive_s"] / wall, 4)
@@ -412,16 +520,20 @@ def build_report(pkg_dir, state_db, claude_projects, session_id=None, markers_pa
             warnings.append("no stage has token data")
         for u in unassigned:
             warnings.append("unassigned usage %s: %s" % (u["ref"], u["reason"]))
+        for u in out_of_window:
+            warnings.append("out_of_window %s: %s" % (u["ref"], u["reason"]))
+        if any(c["depth"] > 1 for c in children):
+            warnings.append("descendants deeper than 1 level included: max depth %d" % max(c["depth"] for c in children))
         for k in ("_start_ts", "_end_ts"):
             parent.pop(k)
             for c in children:
                 c.pop(k)
-        for u in unassigned:
+        for u in unassigned + out_of_window:
             u.pop("_start", None)
             u.pop("_end", None)
         return {"package": os.path.abspath(pkg_dir), "generated_at": iso(time.time()), "session": parent,
                 "children": children, "double_count": dc, "stages": rows, "totals": totals,
-                "unassigned_usage": unassigned, "warnings": warnings}
+                "unassigned_usage": unassigned, "out_of_window_usage": out_of_window, "warnings": warnings}
     finally:
         conn.close()
 
@@ -435,21 +547,30 @@ def fmt(v, kind="int"):
 
 
 def render_markdown(rep):
-    s = rep["session"]
+    s, t = rep["session"], rep["totals"]
+    cost = t["hermes_estimated_cost_usd"]
     lines = ["# stage-report: %s" % os.path.basename(rep["package"]), "",
              "Session %s (%s, %s), wall %s min. Double count: %s (%s)." % (
-                 s["id"][:18], s["source"], s["model"], fmt(rep["totals"]["wall_s"], "min"),
-                 rep["double_count"]["verdict"], rep["double_count"]["proof"]), "",
-             "| stage | start | end | wall s | excl s | model | in | out | cache read | api calls | parent calls | token_source |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+                 s["id"][:18], s["source"], s["model"], fmt(t["wall_s"], "min"),
+                 rep["double_count"]["verdict"], rep["double_count"]["proof"]),
+             "Hermes totals used: %s (%s). Hermes estimated cost USD: %s. claude -p cost: null (no cost field in jsonl)." % (
+                 fmt(t["hermes_totals_used"]), t["hermes_totals_note"], fmt(cost)), "",
+             "**`wall s` is each stage's own span and overlaps (video_hero runs inside research), so it does not sum to the run. "
+             "Only `excl s` sums to the session wall time.** `partial` = yes: the token cells cover only claude jsonl and/or "
+             "subagent sessions; the Hermes parent session's own tokens in that window are unmeasured.", "",
+             "| stage | start | end | wall s | excl s | model | in | out | cache read | api calls | parent calls | token_source | partial | notes |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rep["stages"]:
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             r["id"], fmt(r["start"]), fmt(r["end"]), fmt(r["wall_s"]), fmt(r["exclusive_s"]), fmt(r["model"]),
             fmt(r["input_tokens"]), fmt(r["output_tokens"]), fmt(r["cache_read_tokens"]), fmt(r["api_calls"]),
-            fmt(r["api_calls_parent"]), r["token_source"]))
+            fmt(r["api_calls_parent"]), r["token_source"], "yes" if r.get("partial") else "n/a",
+            "; ".join(r.get("notes") or []) or ""))
     lines += ["", "Null token fields carry a `null_reason` in stage-times.json."]
     if rep["unassigned_usage"]:
         lines += ["", "Unassigned usage:"] + ["- %s: %s" % (u["ref"], u["reason"]) for u in rep["unassigned_usage"]]
+    if rep["out_of_window_usage"]:
+        lines += ["", "Out of window (excluded from totals):"] + ["- %s: %s" % (u["ref"], u["reason"]) for u in rep["out_of_window_usage"]]
     return "\n".join(lines) + "\n"
 
 

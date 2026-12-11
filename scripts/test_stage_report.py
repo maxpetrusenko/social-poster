@@ -148,6 +148,44 @@ class DoubleCountTests(Base):
         child_models = [m for m in rep["totals"]["by_model"] if m["model"] == "m-child"]
         self.assertEqual(child_models, [])  # children not added to by_model while unproven
 
+    def test_null_parent_tokens_are_unproven_and_never_summed(self):
+        make_db(self.db, parent_in=None, child_in=(300, 400))
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE sessions SET output_tokens=NULL WHERE id='P1'")
+        c.commit()
+        c.close()
+        rep = self.report()
+        self.assertEqual(rep["double_count"]["verdict"], "unproven")
+        self.assertIn("parent input_tokens is NULL", rep["double_count"]["proof"])
+        t = rep["totals"]
+        self.assertIsNone(t["hermes_totals_used"])
+        self.assertEqual(t["hermes_parent_only"], {"input": None, "output": None})
+        self.assertEqual(t["hermes_parent_plus_children"], {"input": None, "output": None})
+        parent_row = [m for m in t["by_model"] if m["model"] == "m-parent"][0]
+        self.assertIsNone(parent_row["input"])
+
+    def test_null_child_tokens_make_sum_null_but_lower_bound_can_still_prove(self):
+        make_db(self.db, parent_in=500, child_in=(300, 400))
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE sessions SET input_tokens=NULL WHERE id='C1'")
+        c.commit()
+        c.close()
+        rep = self.report()
+        self.assertEqual(rep["double_count"]["verdict"], "unproven")  # parent 500 >= known child 300; output proof also absent
+        self.assertIsNone(rep["totals"]["hermes_parent_plus_children"]["input"])
+
+    def test_grandchild_sessions_are_counted_at_any_depth(self):
+        make_db(self.db, parent_in=500, child_in=(300, 400))
+        c = sqlite3.connect(self.db)
+        c.execute("INSERT INTO sessions VALUES ('G1','subagent','m-child','C0',?,?,777,5,5,0,0,1,1,0.0,'x')", (T0 + 130, T0 + 140))
+        c.commit()
+        c.close()
+        rep = self.report()
+        self.assertIn("G1", [x["id"] for x in rep["children"]])
+        self.assertEqual([x["depth"] for x in rep["children"] if x["id"] == "G1"], [2])
+        self.assertEqual(rep["totals"]["hermes_totals_used"]["input"], 500 + 300 + 400 + 777)
+        self.assertTrue(any("deeper than 1" in w for w in rep["warnings"]))
+
     def test_rule_without_children(self):
         self.assertEqual(sr.double_count_rule({"input_tokens": 1, "output_tokens": 1}, [])["verdict"], "no_children")
 
@@ -181,11 +219,79 @@ class NullAndUsageTests(Base):
         self.assertEqual(r["token_source"], "claude_jsonl")
         self.assertEqual(r["model"], "opus-x")
 
-    def test_jsonl_outside_any_stage_is_unassigned_not_dropped(self):
+    def test_jsonl_outside_session_window_is_listed_apart_and_not_in_totals(self):
         make_db(self.db)
-        self.write_review("late.jsonl", 5000, 5100, 1, 1)
+        self.write_review("late.jsonl", 5000, 5100, 1000, 1)
         rep = self.report()
-        self.assertEqual([u["ref"] for u in rep["unassigned_usage"]], ["late.jsonl"])
+        self.assertEqual([u["ref"] for u in rep["out_of_window_usage"]], ["late.jsonl"])
+        self.assertEqual(rep["unassigned_usage"], [])
+        self.assertEqual([m for m in rep["totals"]["by_model"] if m["model"] == "opus-x"], [])
+
+    def test_in_window_jsonl_still_counts_in_totals(self):
+        make_db(self.db)
+        self.write_review("a.jsonl", 510, 598, 100, 40)
+        opus = [m for m in self.report()["totals"]["by_model"] if m["model"] == "opus-x"][0]
+        self.assertEqual((opus["input"], opus["output"]), (100, 40))
+
+    def test_jsonl_on_stage_boundary_is_unassigned_not_first_match(self):
+        make_db(self.db)
+        # starts at the review_v1/revise_v2 boundary (600) and ends at the revise_v2/review_v2 boundary (630..720):
+        # one instant at 630 sits exactly between revise_v2 [600,630] and review_v2 [630,720]
+        d = sr.jsonl_dir_for(self.projects, self.pkg)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "edge.jsonl"), "w") as fh:  # a single message stamped exactly at the boundary
+            fh.write(json.dumps({"type": "assistant", "timestamp": sr.iso(T0 + 630), "message": {
+                "id": "m", "model": "opus-x", "usage": {"input_tokens": 5, "output_tokens": 5}}}))
+        rep = self.report()
+        self.assertEqual([u["ref"] for u in rep["unassigned_usage"]], ["edge.jsonl"])
+        self.assertIn("about equally", rep["unassigned_usage"][0]["reason"])
+        st = {r["id"]: r for r in rep["stages"]}
+        self.assertIsNone(st["revise_v2"]["input_tokens"])
+        self.assertIsNone(st["review_v2"]["input_tokens"])
+
+    def test_partial_flag_on_cells_with_token_data(self):
+        make_db(self.db)
+        self.write_review("a.jsonl", 510, 598, 100, 40)
+        st = {r["id"]: r for r in self.report()["stages"]}
+        self.assertTrue(st["review_v1"]["partial"])
+        self.assertIn("not measured", st["review_v1"]["partial_reason"])
+        self.assertIsNone(st["write_v1"]["partial"])
+
+    def test_cost_unknown_is_null_not_zero(self):
+        make_db(self.db)
+        self.write_review("a.jsonl", 510, 598, 100, 40)
+        rep = self.report()
+        opus = [m for m in rep["totals"]["by_model"] if m["model"] == "opus-x"][0]
+        self.assertIsNone(opus["est_cost_usd"])
+        self.assertIn("no cost field", opus["est_cost_note"])
+        self.assertIn("claude -p cost: null", sr.render_markdown(rep))
+
+    def test_all_costs_null_gives_null_total(self):
+        make_db(self.db)
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE sessions SET estimated_cost_usd=NULL")
+        c.commit()
+        c.close()
+        rep = self.report()
+        self.assertIsNone(rep["totals"]["hermes_estimated_cost_usd"])
+        self.assertIsNone([m for m in rep["totals"]["by_model"] if m["model"] == "m-parent"][0]["est_cost_usd"])
+
+    def test_included_child_cost_is_annotated_not_summed(self):
+        make_db(self.db, parent_in=500, child_in=(300, 400))
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE sessions SET estimated_cost_usd=9.0, cost_status='included' WHERE id='C0'")
+        c.commit()
+        c.close()
+        t = self.report()["totals"]
+        self.assertEqual(t["hermes_estimated_cost_usd"], 0.5)
+        self.assertIn("C0 cost_status=included", t["estimated_cost_note"])
+
+    def test_markdown_states_wall_overlaps_and_only_exclusive_sums(self):
+        make_db(self.db)
+        md = sr.render_markdown(self.report())
+        self.assertIn("overlaps", md)
+        self.assertIn("Only `excl s` sums to the session wall time", md)
+        self.assertIn("| partial |", md)
 
     def test_ambiguous_child_is_unassigned(self):
         make_db(self.db)
