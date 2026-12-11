@@ -28,7 +28,6 @@ args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 name, prov, model, usage = args["--name"], args["--provider"], args["--model"], args["--usage"]
 plan = json.load(open(os.environ["STUB_PLAN"]))
 sys.path.insert(0, args["--judge-dir"])
-import judge_harness as jh
 prompt = sys.stdin.read()
 t0 = time.time()
 kind = ("feedback" if "DEFECT CATEGORIES" in prompt else "link_fix" if "repairing one revision" in prompt else
@@ -93,6 +92,7 @@ if kind == "link_fix":
             revised = re.sub(r"\[([^\]]*)\]\(" + re.escape(u) + r"\)", r"\1", revised)
     done(revised)
 if kind == "rubric":
+    import judge_harness as jh  # imported only where used: most calls need no harness and startup is the suite's main cost
     rubric, _ = jh.load_rubric(jh.DEFAULT_RUBRIC)
     text = block("<<<ARTICLE", "ARTICLE>>>")
     after = "Revised." in text
@@ -659,14 +659,14 @@ def stage_ctx(r, sid, **kw):
 class JudgeOutageVsIndependence(RoundCase):
     """A judge route that is down is an outage (soft unless judge_blocks_publish); no eligible family is a config error."""
 
-    def deepseek_times_out(self, seconds=6):
+    def deepseek_times_out(self, seconds=4):
         self.plan["sleep_by"] = {"hermes_deepseek:rubric": seconds}
         self.write_plan()
 
     def test_timeout_of_the_only_eligible_route_is_an_outage_and_the_run_goes_on_when_the_flag_is_false(self):
         self.seed_writer("claude")  # feedback by Gemini, so DeepSeek is the only eligible judge
         self.deepseek_times_out()
-        summary = self.make(graph=round_graph(rubric_before=3, judge=3), judge_config={"judge_blocks_publish": False}).run()
+        summary = self.make(graph=round_graph(rubric_before=1.5, judge=1.5), judge_config={"judge_blocks_publish": False}).run()
         self.assertEqual(summary["status"], "ok", summary)
         self.assertNotIn("JudgeIndependenceError", json.dumps(summary) + json.dumps(self.rows()))
         self.assertEqual(sorted(summary["soft_failures"]), ["judge", "rubric_before"])
@@ -688,7 +688,7 @@ class JudgeOutageVsIndependence(RoundCase):
     def test_the_same_outage_blocks_when_the_flag_is_true(self):
         self.seed_writer("claude")
         self.deepseek_times_out()
-        summary = self.make(graph=round_graph(rubric_before=3, judge=3), judge_config={"judge_blocks_publish": True}).run()
+        summary = self.make(graph=round_graph(rubric_before=1.5, judge=1.5), judge_config={"judge_blocks_publish": True}).run()
         self.assertEqual(summary["status"], "failed")
         self.assertEqual(summary["soft_failures"], {})
         self.assertIn("judge_unavailable", summary["detail"])
@@ -697,9 +697,9 @@ class JudgeOutageVsIndependence(RoundCase):
 
     def test_a_timeout_is_retried_once_on_the_same_route_and_can_succeed(self):
         self.seed_writer("claude")
-        self.plan["sleep_by"] = {"hermes_deepseek:rubric": [6, 0]}  # first call too slow, the retry answers
+        self.plan["sleep_by"] = {"hermes_deepseek:rubric": [4, 0]}  # first call too slow, the retry answers
         self.write_plan()
-        summary = self.make(graph=round_graph(rubric_before=3, judge=3)).run()
+        summary = self.make(graph=round_graph(rubric_before=1.5, judge=1.5)).run()
         self.assertEqual(summary["status"], "ok", summary)
         self.assertEqual(summary["soft_failures"], {})
         rows = [(r["provider"], r["status"]) for r in self.rows("rubric_before") if r["provider"]]
@@ -879,6 +879,21 @@ class LinksGateStrict(RoundCase):
         s = self.make().run()  # round on the revised text: the reviser drops the link again; the first run's fix does not count
         self.assertEqual(s["status"], "ok", s)
         self.assertEqual(len([r for r in self.rows("link_fix") if r["status"] == "ok"]), 2)
+
+    def test_round_two_link_fix_cap_resets_on_the_round_two_revise_row(self):
+        r = self.make(judge_config={"feedback_rounds": 2})
+        self.assertEqual(r.stages["link_fix_r2"]["cap_since"], "revise_r2")
+        self.assertEqual(r.stages["link_fix"]["cap_since"], "revise")
+
+        def row(stage, status="ok", inv=1):
+            return {"run_id": "x", "stage": stage, "invocation": inv, "status": status}
+        with open(os.path.join(self.pkg, "evals", "stage-log.jsonl"), "w") as fh:
+            for x in (row("link_fix_r2"), row("revise"), row("link_fix_r2", inv=2)):  # a round-1 revise row is not a reset
+                fh.write(json.dumps(x) + "\n")
+        self.assertEqual(r.repair_runs("link_fix_r2"), 2)
+        with open(os.path.join(self.pkg, "evals", "stage-log.jsonl"), "a") as fh:
+            fh.write(json.dumps(row("revise_r2")) + "\n")
+        self.assertEqual(r.repair_runs("link_fix_r2"), 0)  # the round-2 revise starts a new count
 
     def test_the_old_harness_check_keeps_its_behaviour_for_old_run_data(self):
         jh, _ = rounds.harness()

@@ -382,10 +382,10 @@ class Timeouts(unittest.TestCase):
         pidfile = os.path.join(self.tmp, "child.pid")
         cli = self.script("slow", 'sleep 60 &\necho $! > "%s"\nsleep 60\n' % pidfile)
         t0 = time.monotonic()
-        r = self.adapter("gpt_codex_imagegen", [cli, "{out}"]).generate(BRIEF, os.path.join(self.tmp, "o"), 1.5)
+        r = self.adapter("gpt_codex_imagegen", [cli, "{out}"]).generate(BRIEF, os.path.join(self.tmp, "o"), 0.6)
         self.assertEqual(r.status, "error")
         self.assertIn("timeout", r.detail)
-        self.assertLess(time.monotonic() - t0, 6)
+        self.assertLess(time.monotonic() - t0, 4)
         with open(pidfile) as fh:
             pid = int(fh.read().strip())
         self.assertFalse(self.alive(pid), "the provider's child process survived the timeout")
@@ -402,12 +402,12 @@ class Timeouts(unittest.TestCase):
                 seen.append(deadline_s)
                 return hero.error(self.name, "spy")
         t0 = time.monotonic()
-        res, attempts = hero.run_chain({"providers": []}, BRIEF, os.path.join(self.tmp, "o"), 2.5,
+        res, attempts = hero.run_chain({"providers": []}, BRIEF, os.path.join(self.tmp, "o"), 1.2,
                                        adapters=pairs(a, Spy()))
         self.assertIsNone(res)
-        self.assertLess(time.monotonic() - t0, 2.5 + 3.5)  # budget plus one kill grace, never two full deadlines
+        self.assertLess(time.monotonic() - t0, 1.2 + 3.5)  # budget plus one kill grace, never two full deadlines
         self.assertEqual(attempts[0]["status"], "error")
-        self.assertTrue(not seen or seen[0] < 1.5, "second provider was given a fresh full deadline: %s" % seen)
+        self.assertTrue(not seen or seen[0] < 0.8, "second provider was given a fresh full deadline: %s" % seen)
         if not seen:
             self.assertIn("deadline", attempts[1]["detail"])
 
@@ -493,10 +493,10 @@ class Timeouts(unittest.TestCase):
 
         class Late(FakeAdapter):
             def generate(self, brief, out_dir, deadline_s):
-                time.sleep(2.5)
+                time.sleep(0.9)
                 return FakeAdapter.generate(self, brief, out_dir, deadline_s)
         g = copy.deepcopy(runner.load_graph())
-        g["stages"]["hero_image"]["timeout_s"] = 2
+        g["stages"]["hero_image"]["timeout_s"] = 0.5
         with clean_env(), mock.patch.object(bodies, "HERO_WRITE_RESERVE_S", 0.0):
             runner.Runner(pkg, graph=g, dry_run=True, shadow=True, only="hero_image",
                           hero_adapters=lambda cfg: pairs(Late("claude_post_media", size=(1800, 1000))),
@@ -519,10 +519,10 @@ class Timeouts(unittest.TestCase):
 
         class Late(FakeAdapter):
             def generate(self, brief, out_dir, deadline_s):
-                time.sleep(2.5)  # ignores its budget and answers ok after the stage deadline
+                time.sleep(0.9)  # ignores its budget and answers ok after the stage deadline
                 return FakeAdapter.generate(self, brief, out_dir, deadline_s)
         g = copy.deepcopy(runner.load_graph())
-        g["stages"]["hero_image"]["timeout_s"] = 2
+        g["stages"]["hero_image"]["timeout_s"] = 0.5
         with clean_env(), mock.patch.object(bodies, "HERO_WRITE_RESERVE_S", 0.0):
             r = runner.Runner(pkg, graph=g, dry_run=True, shadow=True, only="hero_image",
                               hero_adapters=lambda cfg: pairs(Late("claude_post_media")),

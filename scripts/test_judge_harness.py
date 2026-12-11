@@ -449,6 +449,18 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(self.retained(new, ["https://NEW.example/x", "https://bare.example/y"])["added"], [])
         self.assertEqual(self.retained(self.BASE + "<!-- https://c.example/z -->\n")["added"], [])  # hidden text is not a link a reader sees
 
+    def test_links_retained_tracks_the_target_of_a_linked_image_not_the_image(self):
+        md0 = "Intro [![chart](https://img.example/c.png)](https://target.example/t) end.\n"
+        self.assertEqual([x["url"] for x in jh.visible_links(md0)], ["https://target.example/t"])
+        self.assertEqual(jh.check_links_retained(md0, md0)["missing"], [])
+        dropped = jh.check_links_retained(md0, "Intro [![chart](https://img.example/c.png)] end.\n")
+        self.assertEqual([m["url"] for m in dropped["missing"]], ["https://target.example/t"])
+        unlinked = jh.check_links_retained(md0, "Intro ![chart](https://img.example/c.png) end.\n")  # image kept, link gone
+        self.assertEqual([(m["url"], m["reason"]) for m in unlinked["missing"]], [("https://target.example/t", "removed")])
+        self.assertEqual(unlinked["added"], [])  # the image URL is not reported as an added link either
+        hidden = jh.check_links_retained(md0, "Intro ![chart](https://img.example/c.png) <!-- https://target.example/t -->\n")
+        self.assertEqual([m["reason"] for m in hidden["missing"]], ["hidden"])
+
     def test_links_retained_images_and_old_check_are_not_confused(self):
         md = "![hero](https://img.example/h.png)\nA [r](https://one.example/a).\n"
         self.assertEqual([x["url"] for x in jh.visible_links(md)], ["https://one.example/a"])

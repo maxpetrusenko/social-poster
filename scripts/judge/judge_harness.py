@@ -505,7 +505,8 @@ def check_links_kept(md0: str, md1: str, defects: Sequence[Dict[str, Any]]) -> D
 _FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^[ \t]{0,3}\1[`~]*[ \t]*$|\Z)", re.M | re.S)
 _COMMENT_RE = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
 _INLINE_CODE_RE = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
-_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\((https?://(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\)")
+_IMG_IN_LINK = r"!\[[^\]]*\]\([^)\s]*\)"  # a linked image: [![alt](img)](target); the image URL is not a source link
+_MD_LINK_RE = re.compile(r"(?<!!)\[((?:[^\[\]]|" + _IMG_IN_LINK + r")*)\]\((https?://(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\)")
 _AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>")
 _BARE_RE = re.compile(r"https?://[^\s<>\"'`\[\]]+")
 
@@ -537,7 +538,8 @@ def visible_links(md: str) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     spans: List[Any] = []
     for m in _MD_LINK_RE.finditer(t):
-        out.append({"pos": m.start(), "url": m.group(2), "anchor": m.group(1).strip(), "kind": "markdown"})
+        anchor = re.sub(r"!\[([^\]]*)\]\([^)\s]*\)", r"\1", m.group(1)).strip()
+        out.append({"pos": m.start(), "url": m.group(2), "anchor": anchor, "kind": "markdown"})
         spans.append((m.start(), m.end()))
     for m in _AUTOLINK_RE.finditer(t):
         out.append({"pos": m.start(), "url": m.group(1), "anchor": "", "kind": "markdown"})

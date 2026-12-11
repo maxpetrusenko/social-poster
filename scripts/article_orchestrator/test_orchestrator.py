@@ -677,8 +677,9 @@ class TimeoutHardening(TmpCase):
         g = {"stages": {"slow": stage(timeout=0.5)}}
         t0 = time.monotonic()
         r = runner.Runner(self.pkg, graph=g, body_overrides={"slow": lambda ctx: time.sleep(30)})
-        self.assertEqual(r.run()["status"], "failed")
-        self.assertLess(time.monotonic() - t0, 0.5 + runner.STAGE_GRACE_S + 1.5)
+        with mock.patch.object(runner, "STAGE_GRACE_S", 0.3):  # the abandon grace is a constant; 2 s of it only slows the test
+            self.assertEqual(r.run()["status"], "failed")
+        self.assertLess(time.monotonic() - t0, 0.5 + 0.3 + 1.5)
         self.assertEqual([x["status"] for x in log_rows(self.pkg)], ["timeout"])
 
     def test_python_body_that_returns_late_but_within_grace_is_still_a_timeout(self):
