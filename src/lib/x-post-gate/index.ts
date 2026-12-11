@@ -1,5 +1,6 @@
 import { evaluateXPost } from "./engine";
 import { readLedgerHistoryChecked } from "./history";
+import { gateMode } from "./gate-mode";
 import { loadXGateConfigSafe } from "./rules-config";
 import { appendRuleEvals, ruleEvalsPath } from "./rule-evals";
 import type { XGateConfig, XGateIssue, XGateVerdict, XHistoryEntry, XPostInput, XRuleEval } from "./types";
@@ -40,7 +41,7 @@ export function checkXPostWithHistory(input: XPostInput, options: CheckOptions =
   const trace: XRuleEval[] = [];
   const verdict = evaluateXPost(input, { config, now, history: [...(options.smmHistory ?? []), ...ledger.entries], trace });
   const evalsPath = options.evalsPath ?? ruleEvalsPath();
-  if (evalsPath) appendRuleEvals(evalsPath, input, verdict.verdict, trace, now);
+  if (evalsPath) appendRuleEvals(evalsPath, input, verdict.verdict, trace, now, gateMode());
   const loaderWarnings = [
     ...(ledger.error ? [{ rule_id: "gate_error", detail: ledger.error }] : []),
     ...loaded.errors.map((detail) => ({ rule_id: "gate_error", detail })),

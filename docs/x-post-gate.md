@@ -53,6 +53,10 @@ History comes from the SMM SQLite (`--db`, `SMM_DB_PATH`) and the Hermes ledger 
 
 Outcomes: `pass`, `warn`, `block` (the rule ran) and `skipped` with a reason (`runtime`, `kind`, `phase`, `lane`, `account`, `unknown_type`, `slot_approved`, `error`). Rule ids and outcomes only, no post text. Telemetry is best effort and never changes a verdict; the `decisions.jsonl` format is unchanged.
 
+Rotation: at 8 MB (about 40 days at 150 runs a day) the file is renamed to `rule_evals.<UTC stamp>.jsonl` beside it; rotated files older than 120 days are deleted, so a 90-day report always has its data. The report reads the live file plus every rotated file that can hold rows in the window. `X_POST_GATE_EVALS_MAX_BYTES` overrides the cap. All of it is best effort: any filesystem error is swallowed and never changes or delays a decision. If `x_post_gate_evals.py` is missing next to `x_post_gate.py` on the mini, the gate prints one stderr line per process and carries on.
+
+Parity: `config/x-post-gate-trace-vectors.json` pins the per-rule outcomes both engines must record for the same input (TS: `rule-evals.test.ts`, Python: `test_x_post_gate_evals.py`; `sync-x-post-rules.sh` copies the file to the mini).
+
 Report (evaluations = pass + warn + block; skipped is shown separately; rules in the rules file that never appear show 0):
 
     python3 x_post_gate_evals.py report [--days 30] [--json] [--file PATH] [--rules PATH]     # mini

@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import bundledConfig from "../../../config/x-post-rules.json";
 import { evaluateXPost } from "./engine";
+import traceVectors from "../../../config/x-post-gate-trace-vectors.json";
 import { checkXPostWithHistory } from "./index";
-import { aggregateRuleEvals, appendRuleEvals, readRuleEvals, renderRuleStats } from "./rule-evals";
-import type { XGateConfig, XRuleEval } from "./types";
+import { aggregateRuleEvals, appendRuleEvals, readRuleEvals, renderRuleStats, rotatedFiles } from "./rule-evals";
+import type { XGateConfig, XPostInput, XRuleEval } from "./types";
 
 const NOW = Date.parse("2026-12-07T19:00:00Z");
 const cfg: XGateConfig = {
@@ -91,4 +92,134 @@ describe("rule telemetry", () => {
     expect(row.rules).toHaveLength(config.rules.length);
     expect(rows[0]).not.toContain("shipped");
   });
+});
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "rule-evals-"));
+const POST = "shipped the retry fix and the queue is calm again today";
+
+describe("rule telemetry failure safety", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("an unwritable evals path leaves the verdict identical and never throws", () => {
+    const dir = tmp();
+    const config = bundledConfig as unknown as XGateConfig;
+    const input = { kind: "reply" as const, text: "hi" };
+    const baseline = checkXPostWithHistory(input, { config, now: NOW });
+    const blocker = path.join(dir, "a-file");
+    fs.writeFileSync(blocker, "x");
+    const asDir = path.join(dir, "evals-dir");
+    fs.mkdirSync(asDir);
+    for (const evalsPath of [path.join(blocker, "sub", "rule_evals.jsonl"), asDir, "/proc/nope/rule_evals.jsonl"]) {
+      expect(() => checkXPostWithHistory(input, { config, now: NOW, evalsPath })).not.toThrow();
+      expect(checkXPostWithHistory(input, { config, now: NOW, evalsPath })).toEqual(baseline);
+    }
+  });
+
+  it("now=NaN does not throw when telemetry is on", () => {
+    const file = path.join(tmp(), "rule_evals.jsonl");
+    const trace: XRuleEval[] = [{ rule_id: "a", outcome: "pass" }];
+    expect(() => appendRuleEvals(file, { kind: "reply", text: "x" }, "pass", trace, Number.NaN)).not.toThrow();
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).rules).toEqual([["a", "pass"]]);
+  });
+
+  it("a truncated last line does not swallow the next row", () => {
+    const file = path.join(tmp(), "rule_evals.jsonl");
+    fs.writeFileSync(file, '{"ts":"2026-12-06T10:00:00+00:00","rules":[["a","pa');
+    appendRuleEvals(file, { kind: "reply", text: "x" }, "pass", [{ rule_id: "b", outcome: "pass" }], NOW);
+    const rows = readRuleEvals(file, 0);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].rules).toEqual([["b", "pass"]]);
+  });
+
+  it("rows carry mode, like the Python twin", () => {
+    const file = path.join(tmp(), "rule_evals.jsonl");
+    appendRuleEvals(file, { kind: "reply", text: "x" }, "pass", [{ rule_id: "b", outcome: "pass" }], NOW, "warn");
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ mode: "warn", kind: "reply", phase: "publish" });
+    const config = bundledConfig as unknown as XGateConfig;
+    vi.stubEnv("X_POST_GATE_MODE", "warn");
+    checkXPostWithHistory({ kind: "original", text: POST }, { config, now: NOW, evalsPath: file });
+    const last = fs.readFileSync(file, "utf8").trim().split("\n").pop() as string;
+    expect(JSON.parse(last).mode).toBe("warn");
+  });
+});
+
+describe("rule telemetry rotation", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("rotates at the size cap, keeps recent rotated files, and the report reads them", () => {
+    vi.stubEnv("X_POST_GATE_EVALS_MAX_BYTES", "300");
+    const dir = tmp();
+    const file = path.join(dir, "rule_evals.jsonl");
+    const trace: XRuleEval[] = [{ rule_id: "r1", outcome: "pass" }, { rule_id: "r2", outcome: "block" }];
+    for (let i = 0; i < 12; i += 1) {
+      appendRuleEvals(file, { kind: "reply", text: "x" }, "block", trace, NOW + i);
+      if (i === 5) vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2000 }); // distinct rotation stamps
+    }
+    vi.useRealTimers();
+    expect(rotatedFiles(file).length).toBeGreaterThan(0);
+    const rows = readRuleEvals(file, 0);
+    expect(rows).toHaveLength(12);
+    const stats = aggregateRuleEvals(rows).find((s) => s.rule_id === "r2");
+    expect(stats?.blocks).toBe(12);
+  });
+
+  it("prunes rotated files older than 120 days and skips them in a short window", () => {
+    vi.stubEnv("X_POST_GATE_EVALS_MAX_BYTES", "50");
+    const dir = tmp();
+    const file = path.join(dir, "rule_evals.jsonl");
+    const ancient = path.join(dir, "rule_evals.20250101T000000Z.jsonl");
+    const recent = path.join(dir, "rule_evals.20261101T000000Z.jsonl");
+    const row = (ts: string) => `${JSON.stringify({ ts, kind: "reply", phase: "publish", mode: "enforce", verdict: "pass", rules: [["old", "pass"]] })}\n`;
+    fs.writeFileSync(ancient, row("2025-01-01T00:00:00+00:00"));
+    fs.writeFileSync(recent, row("2026-11-01T00:00:00+00:00"));
+    const past = new Date("2025-01-02T00:00:00Z");
+    fs.utimesSync(ancient, past, past);
+    const recentTime = new Date("2026-11-02T00:00:00Z");
+    fs.utimesSync(recent, recentTime, recentTime);
+    // a rotated file whose last write is before the window is not read
+    expect(readRuleEvals(file, Date.parse("2026-12-01T00:00:00Z"))).toHaveLength(0);
+    expect(readRuleEvals(file, Date.parse("2026-10-01T00:00:00Z"))).toHaveLength(1);
+    // rotation prunes the ancient one
+    fs.writeFileSync(file, "x".repeat(100));
+    appendRuleEvals(file, { kind: "reply", text: "x" }, "pass", [{ rule_id: "n", outcome: "pass" }], NOW);
+    expect(fs.existsSync(ancient)).toBe(false);
+    expect(fs.existsSync(recent)).toBe(true);
+  });
+
+  it("rotation failure never blocks the append", () => {
+    vi.stubEnv("X_POST_GATE_EVALS_MAX_BYTES", "10");
+    const file = path.join(tmp(), "rule_evals.jsonl");
+    fs.writeFileSync(file, "x".repeat(50) + "\n");
+    const spy = vi.spyOn(fs, "renameSync").mockImplementation(() => {
+      throw new Error("EXDEV");
+    });
+    try {
+      appendRuleEvals(file, { kind: "reply", text: "x" }, "pass", [{ rule_id: "n", outcome: "pass" }], NOW);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fs.readFileSync(file, "utf8")).toContain('"n"');
+  });
+});
+
+describe("trace parity with the Python twin", () => {
+  const cfg = traceVectors.config as unknown as XGateConfig;
+  const runtimeOnly = new Set(["ts_only", "py_only"]);
+
+  for (const c of traceVectors.cases as Array<{ name: string; now: string; input: XPostInput; expect_ts: Record<string, unknown>; expect_py: Record<string, unknown> }>) {
+    it(`${c.name}: TS records expect_ts, and expect_py agrees outside runtime-pinned rules`, () => {
+      const trace: XRuleEval[] = [];
+      evaluateXPost(c.input, { config: cfg, history: [], now: Date.parse(c.now), trace });
+      const got = Object.fromEntries(trace.map((t) => [t.rule_id, [t.outcome, t.reason ?? null]]));
+      expect(got).toEqual(c.expect_ts);
+      for (const id of Object.keys(c.expect_ts)) {
+        if (!runtimeOnly.has(id)) expect(c.expect_py[id]).toEqual(c.expect_ts[id]);
+      }
+      expect(Object.keys(c.expect_py)).toEqual(Object.keys(c.expect_ts));
+    });
+  }
 });

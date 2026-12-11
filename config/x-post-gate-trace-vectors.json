@@ -1,0 +1,730 @@
+{
+ "description": "Trace parity vectors: the TS engine (rule-evals.test.ts) and the mini Python engine (test_x_post_gate_evals.py) must record these per-rule outcomes for the same input. expect_ts and expect_py are identical except for the rules pinned to one runtime (ts_only, py_only). Regenerate by running both engines, never by hand.",
+ "config": {
+  "version": 1,
+  "handle": "petrusenko_max",
+  "timezone": "UTC",
+  "rules": [
+   {
+    "id": "len_ok",
+    "type": "max_length",
+    "limit": 10000
+   },
+   {
+    "id": "min_chars",
+    "type": "min_text_chars",
+    "limit": 20
+   },
+   {
+    "id": "soft_min",
+    "type": "min_text_chars",
+    "limit": 30,
+    "severity": "warn"
+   },
+   {
+    "id": "quote_only",
+    "type": "max_length",
+    "limit": 5,
+    "kinds": [
+     "quote"
+    ]
+   },
+   {
+    "id": "sched_only",
+    "type": "max_length",
+    "limit": 5,
+    "phases": [
+     "schedule"
+    ]
+   },
+   {
+    "id": "news_lane_only",
+    "type": "max_length",
+    "limit": 5,
+    "lanes": [
+     "news"
+    ]
+   },
+   {
+    "id": "ts_only",
+    "type": "max_length",
+    "limit": 5,
+    "runtimes": [
+     "ts"
+    ]
+   },
+   {
+    "id": "py_only",
+    "type": "max_length",
+    "limit": 5,
+    "runtimes": [
+     "py"
+    ]
+   },
+   {
+    "id": "mystery",
+    "type": "no_such_type"
+   },
+   {
+    "id": "night",
+    "type": "quiet_hours",
+    "start_hour": 23,
+    "end_hour": 7
+   }
+  ]
+ },
+ "cases": [
+  {
+   "name": "long_reply_midday",
+   "now": "2026-12-07T17:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "shipped the retry fix and the queue is calm"
+   },
+   "expect_ts": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "block",
+     null
+    ],
+    "py_only": [
+     "skipped",
+     "runtime"
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "pass",
+     null
+    ]
+   },
+   "expect_py": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "skipped",
+     "runtime"
+    ],
+    "py_only": [
+     "block",
+     null
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "pass",
+     null
+    ]
+   }
+  },
+  {
+   "name": "short_reply",
+   "now": "2026-12-07T17:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "hi there"
+   },
+   "expect_ts": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "block",
+     null
+    ],
+    "soft_min": [
+     "warn",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "block",
+     null
+    ],
+    "py_only": [
+     "skipped",
+     "runtime"
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "pass",
+     null
+    ]
+   },
+   "expect_py": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "block",
+     null
+    ],
+    "soft_min": [
+     "warn",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "skipped",
+     "runtime"
+    ],
+    "py_only": [
+     "block",
+     null
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "pass",
+     null
+    ]
+   }
+  },
+  {
+   "name": "quote_kind",
+   "now": "2026-12-07T17:00:00Z",
+   "input": {
+    "kind": "quote",
+    "text": "shipped the retry fix and the queue is calm"
+   },
+   "expect_ts": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "block",
+     null
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "block",
+     null
+    ],
+    "py_only": [
+     "skipped",
+     "runtime"
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "pass",
+     null
+    ]
+   },
+   "expect_py": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "block",
+     null
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "skipped",
+     "runtime"
+    ],
+    "py_only": [
+     "block",
+     null
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "pass",
+     null
+    ]
+   }
+  },
+  {
+   "name": "news_lane",
+   "now": "2026-12-07T17:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix and the queue is calm",
+    "lane": "news"
+   },
+   "expect_ts": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "block",
+     null
+    ],
+    "ts_only": [
+     "block",
+     null
+    ],
+    "py_only": [
+     "skipped",
+     "runtime"
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "pass",
+     null
+    ]
+   },
+   "expect_py": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "block",
+     null
+    ],
+    "ts_only": [
+     "skipped",
+     "runtime"
+    ],
+    "py_only": [
+     "block",
+     null
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "pass",
+     null
+    ]
+   }
+  },
+  {
+   "name": "schedule_phase_night_slot",
+   "now": "2026-12-07T17:00:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix and the queue is calm",
+    "phase": "schedule",
+    "scheduledAt": "2026-12-08T04:30:00Z"
+   },
+   "expect_ts": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "block",
+     null
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "block",
+     null
+    ],
+    "py_only": [
+     "skipped",
+     "runtime"
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "block",
+     null
+    ]
+   },
+   "expect_py": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "block",
+     null
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "skipped",
+     "runtime"
+    ],
+    "py_only": [
+     "block",
+     null
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "block",
+     null
+    ]
+   }
+  },
+  {
+   "name": "publish_night_slot_approved",
+   "now": "2026-12-08T04:30:00Z",
+   "input": {
+    "kind": "original",
+    "text": "shipped the retry fix and the queue is calm",
+    "scheduledAt": "2026-12-08T04:00:00Z",
+    "slotApproved": true
+   },
+   "expect_ts": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "block",
+     null
+    ],
+    "py_only": [
+     "skipped",
+     "runtime"
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "skipped",
+     "slot_approved"
+    ]
+   },
+   "expect_py": {
+    "len_ok": [
+     "pass",
+     null
+    ],
+    "min_chars": [
+     "pass",
+     null
+    ],
+    "soft_min": [
+     "pass",
+     null
+    ],
+    "quote_only": [
+     "skipped",
+     "kind"
+    ],
+    "sched_only": [
+     "skipped",
+     "phase"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "lane"
+    ],
+    "ts_only": [
+     "skipped",
+     "runtime"
+    ],
+    "py_only": [
+     "block",
+     null
+    ],
+    "mystery": [
+     "skipped",
+     "unknown_type"
+    ],
+    "night": [
+     "skipped",
+     "slot_approved"
+    ]
+   }
+  },
+  {
+   "name": "other_account_skips_all",
+   "now": "2026-12-07T17:00:00Z",
+   "input": {
+    "kind": "reply",
+    "text": "hi",
+    "account": {
+     "handle": "someone_else"
+    }
+   },
+   "expect_ts": {
+    "len_ok": [
+     "skipped",
+     "account"
+    ],
+    "min_chars": [
+     "skipped",
+     "account"
+    ],
+    "soft_min": [
+     "skipped",
+     "account"
+    ],
+    "quote_only": [
+     "skipped",
+     "account"
+    ],
+    "sched_only": [
+     "skipped",
+     "account"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "account"
+    ],
+    "ts_only": [
+     "skipped",
+     "account"
+    ],
+    "py_only": [
+     "skipped",
+     "account"
+    ],
+    "mystery": [
+     "skipped",
+     "account"
+    ],
+    "night": [
+     "skipped",
+     "account"
+    ]
+   },
+   "expect_py": {
+    "len_ok": [
+     "skipped",
+     "account"
+    ],
+    "min_chars": [
+     "skipped",
+     "account"
+    ],
+    "soft_min": [
+     "skipped",
+     "account"
+    ],
+    "quote_only": [
+     "skipped",
+     "account"
+    ],
+    "sched_only": [
+     "skipped",
+     "account"
+    ],
+    "news_lane_only": [
+     "skipped",
+     "account"
+    ],
+    "ts_only": [
+     "skipped",
+     "account"
+    ],
+    "py_only": [
+     "skipped",
+     "account"
+    ],
+    "mystery": [
+     "skipped",
+     "account"
+    ],
+    "night": [
+     "skipped",
+     "account"
+    ]
+   }
+  }
+ ]
+}

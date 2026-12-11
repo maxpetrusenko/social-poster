@@ -1,5 +1,5 @@
---- a/.hermes/scripts/x_post_gate.py	2026-12-11 14:20:57
-+++ b/.hermes/scripts/x_post_gate.py	2026-12-11 14:21:15
+--- a/.hermes/scripts/x_post_gate.py
++++ b/.hermes/scripts/x_post_gate.py
 @@ -342,10 +342,19 @@
      return target in [own] + [_handle(a) for a in aliases if isinstance(a, str)]
  
@@ -77,7 +77,7 @@
      for detail in errors:
          verdict["warnings"].append({"rule_id": "gate_error", "detail": detail})
      return verdict
-@@ -589,12 +607,14 @@
+@@ -589,12 +607,15 @@
      if mode == "off":
          return {"verdict": "pass", "failures": [], "warnings": [], "mode": "off"}
      inp = {"kind": kind, "text": text, "media": media, "lane": lane or None, "author": author or None, "phase": "publish"}
@@ -88,20 +88,35 @@
      except Exception as exc:  # noqa: BLE001 - infra failure: fail open, loudly
          print(f"x-post-gate: gate error, failing open: {exc}", file=sys.stderr)
          verdict = {"verdict": "pass", "failures": [], "warnings": [{"rule_id": "gate_error", "detail": str(exc)[:200]}]}
++        trace = []  # a partial trace would log a misleading fail-open "pass" row
      verdict["mode"] = mode
 +    _record_evals(inp, verdict, mode, trace)
      if verdict["verdict"] == "block":
          _log_decision(inp, verdict)
          if mode == "enforce":
-@@ -602,6 +622,16 @@
+@@ -602,6 +623,30 @@
      return verdict
  
  
++_EVALS_WARNED = False
++
++
 +def _record_evals(inp: dict, verdict: dict, mode: str, trace: list) -> None:
 +    """Append one rule_evals.jsonl row (rule ids and outcomes only, no post text). Best effort: never raises, never
-+    changes the verdict. Lives next to decisions.jsonl; tests that repoint DECISIONS repoint this too."""
++    changes the verdict. Lives next to decisions.jsonl; tests that repoint DECISIONS repoint this too.
++    A missing x_post_gate_evals.py (only x_post_gate.py was deployed) prints one stderr line per process."""
++    global _EVALS_WARNED
 +    try:
 +        import x_post_gate_evals as E
++    except ImportError as exc:
++        if not _EVALS_WARNED:
++            _EVALS_WARNED = True
++            try:
++                print(f"x-post-gate: rule telemetry off, x_post_gate_evals.py not importable ({exc})", file=sys.stderr)
++            except Exception:  # noqa: BLE001
++                pass
++        return
++    try:
 +        E.append_row(DECISIONS.with_name(E.FILENAME), inp, verdict["verdict"], mode, trace)
 +    except Exception:  # noqa: BLE001 - telemetry must not break publishing
 +        pass

@@ -20,6 +20,13 @@ if (!Number.isFinite(days) || days < 1 || !file) {
 }
 if (opt("rules")) process.env.X_POST_GATE_RULES = opt("rules");
 const rows = readRuleEvals(file, Date.now() - days * 86_400_000);
-const stats = aggregateRuleEvals(rows, loadXGateConfig().rules.map((r) => r.id));
+const stats = aggregateRuleEvals(rows, (() => {
+  try {
+    return loadXGateConfig().rules.map((r) => r.id);
+  } catch (error) {
+    process.stderr.write(`x-post-gate-report: rules file unusable (${error instanceof Error ? error.message : error}); showing only rules seen in the data\n`);
+    return [];
+  }
+})());
 if (args.includes("--json")) process.stdout.write(`${JSON.stringify({ days, runs: rows.length, rules: stats }, null, 2)}\n`);
 else process.stdout.write(`${renderRuleStats(stats, days)}\n${rows.length} gate run(s) in window\n`);

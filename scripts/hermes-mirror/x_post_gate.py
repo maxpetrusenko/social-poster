@@ -613,6 +613,7 @@ def guard(kind: str, text: str, lane: str = "", author: str = "", media: bool = 
     except Exception as exc:  # noqa: BLE001 - infra failure: fail open, loudly
         print(f"x-post-gate: gate error, failing open: {exc}", file=sys.stderr)
         verdict = {"verdict": "pass", "failures": [], "warnings": [{"rule_id": "gate_error", "detail": str(exc)[:200]}]}
+        trace = []  # a partial trace would log a misleading fail-open "pass" row
     verdict["mode"] = mode
     _record_evals(inp, verdict, mode, trace)
     if verdict["verdict"] == "block":
@@ -622,11 +623,25 @@ def guard(kind: str, text: str, lane: str = "", author: str = "", media: bool = 
     return verdict
 
 
+_EVALS_WARNED = False
+
+
 def _record_evals(inp: dict, verdict: dict, mode: str, trace: list) -> None:
     """Append one rule_evals.jsonl row (rule ids and outcomes only, no post text). Best effort: never raises, never
-    changes the verdict. Lives next to decisions.jsonl; tests that repoint DECISIONS repoint this too."""
+    changes the verdict. Lives next to decisions.jsonl; tests that repoint DECISIONS repoint this too.
+    A missing x_post_gate_evals.py (only x_post_gate.py was deployed) prints one stderr line per process."""
+    global _EVALS_WARNED
     try:
         import x_post_gate_evals as E
+    except ImportError as exc:
+        if not _EVALS_WARNED:
+            _EVALS_WARNED = True
+            try:
+                print(f"x-post-gate: rule telemetry off, x_post_gate_evals.py not importable ({exc})", file=sys.stderr)
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    try:
         E.append_row(DECISIONS.with_name(E.FILENAME), inp, verdict["verdict"], mode, trace)
     except Exception:  # noqa: BLE001 - telemetry must not break publishing
         pass

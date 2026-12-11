@@ -7,6 +7,12 @@ Writer: x_post_gate.guard() calls append_row() once per gate run. One JSONL row 
   {"ts": ISO-8601 UTC, "kind": "reply|original|quote", "phase": "publish|schedule", "mode": "enforce|warn",
    "verdict": "pass|block", "rules": [["near_duplicate", "pass"], ["style_lowercase", "skipped", "kind"], ...]}
 
+Rotation: when the file reaches 8 MB (about 40 days at 150 runs a day) it is renamed to
+rule_evals.<UTC stamp>.jsonl next to it and rotated files older than 120 days are deleted, so a 90-day report always
+has its data; the report reads the live file plus every rotated file that can hold rows inside the window. Env
+X_POST_GATE_EVALS_MAX_BYTES overrides the size (tests). Every filesystem step is best effort: telemetry never changes
+or delays a gate decision.
+
 Outcomes: pass | warn | block (the rule ran) and skipped (+ reason: runtime, kind, phase, lane, account,
 unknown_type, slot_approved, error). Rule ids and outcomes only, never post text.
 
@@ -27,25 +33,80 @@ from typing import Iterable, Optional
 
 FILENAME = "rule_evals.jsonl"
 OUTCOMES = ("pass", "warn", "block", "skipped")
+KEEP_DAYS = 120
+DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _max_bytes() -> int:
+    try:
+        n = int(os.environ.get("X_POST_GATE_EVALS_MAX_BYTES", ""))
+    except ValueError:
+        return DEFAULT_MAX_BYTES
+    return n if n > 0 else DEFAULT_MAX_BYTES
+
+
+def _stem(path: Path) -> str:
+    return path.name[:-6] if path.name.endswith(".jsonl") else path.name
+
+
+def rotated_files(path: Path) -> list:
+    """Rotated siblings: <stem>.<stamp>.jsonl."""
+    try:
+        return sorted(p for p in path.parent.iterdir()
+                      if p.name.startswith(_stem(path) + ".") and p.name.endswith(".jsonl") and p.name != path.name)
+    except OSError:
+        return []
+
+
+def _rotate_if_needed(path: Path) -> None:
+    try:
+        if path.stat().st_size < _max_bytes():
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = path.with_name(f"{_stem(path)}.{stamp}.jsonl")
+        if target.exists():
+            return
+        os.replace(path, target)
+        cutoff = datetime.now(timezone.utc).timestamp() - KEEP_DAYS * 86400
+        for old in rotated_files(path):
+            if old.stat().st_mtime < cutoff:
+                old.unlink()
+    except OSError:
+        pass  # keep appending to the live file
+
+
+def _ends_mid_line(path: Path) -> bool:
+    """True when the file ends without a newline (crash mid-write): the next row must start on a new line."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                return False
+            fh.seek(-1, os.SEEK_END)
+            return fh.read(1) != b"\n"
+    except OSError:
+        return False
 
 
 def append_row(path: Path, inp: dict, verdict: str, mode: str, trace: list, now: Optional[datetime] = None) -> None:
     """Best effort append. An empty trace (gate infra error) writes nothing."""
     if not trace:
         return
-    row = {
-        "ts": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),
-        "kind": inp.get("kind"),
-        "phase": inp.get("phase") or "publish",
-        "mode": mode,
-        "verdict": verdict,
-        "rules": [list(t) if t[2] else [t[0], t[1]] for t in trace],
-    }
     try:
+        row = {
+            "ts": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),
+            "kind": inp.get("kind"),
+            "phase": inp.get("phase") or "publish",
+            "mode": mode,
+            "verdict": verdict,
+            "rules": [list(t) if t[2] else [t[0], t[1]] for t in trace],
+        }
         path.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_if_needed(path)
+        lead = "\n" if _ends_mid_line(path) else ""
         with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-    except OSError:
+            fh.write(lead + json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except (OSError, ValueError, TypeError, IndexError):
         pass
 
 
@@ -58,22 +119,31 @@ def _parse_ts(value: object) -> Optional[datetime]:
 
 
 def read_rows(path: Path, since: Optional[datetime] = None) -> Iterable[dict]:
-    try:
-        lines = path.read_text(encoding="utf-8").split("\n")
-    except OSError:
-        return
-    for line in lines:
+    files = [path]
+    for rotated in rotated_files(path):
         try:
-            row = json.loads(line)
-        except ValueError:
+            # a rotated file's mtime is its last write: older than the window means no row inside it
+            if since is None or datetime.fromtimestamp(rotated.stat().st_mtime, timezone.utc) >= since:
+                files.append(rotated)
+        except OSError:
             continue
-        if not isinstance(row, dict) or not isinstance(row.get("rules"), list):
+    for f in files:
+        try:
+            lines = f.read_text(encoding="utf-8").split("\n")
+        except OSError:
             continue
-        ts = _parse_ts(row.get("ts"))
-        if ts is None or (since is not None and ts < since):
-            continue
-        row["_ts"] = ts
-        yield row
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or not isinstance(row.get("rules"), list):
+                continue
+            ts = _parse_ts(row.get("ts"))
+            if ts is None or (since is not None and ts < since):
+                continue
+            row["_ts"] = ts
+            yield row
 
 
 def aggregate(rows: Iterable[dict], known_rule_ids: Optional[list] = None) -> list:
@@ -133,7 +203,7 @@ def known_rule_ids(rules_path: Path) -> list:
     try:
         data = json.loads(rules_path.read_text(encoding="utf-8"))
         return [r["id"] for r in data["rules"] if isinstance(r, dict) and "id" in r]
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return []
 
 
