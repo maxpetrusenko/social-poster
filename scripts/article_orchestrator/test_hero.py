@@ -17,7 +17,7 @@ SCRIPTS = os.path.dirname(HERE)
 sys.path.insert(0, SCRIPTS)
 
 from article_orchestrator import bodies, hero, model_call, runner  # noqa: E402
-from article_orchestrator.test_orchestrator import clean_env, log_rows  # noqa: E402
+from article_orchestrator.test_orchestrator import clean_env, log_rows, seed_inputs  # noqa: E402
 
 BRIEF = {"headline": "Who holds the pen", "sub": "", "image_prompt": "A quiet desk, no text.",
          "caption": "A closed ledger and a pen, drawn for this article"}
@@ -318,6 +318,28 @@ class StageWiring(unittest.TestCase):
         self.assertTrue(gate["ok"], gate)
         order = [x["stage"] for x in log_rows(self.pkg)]
         self.assertLess(order.index("hero_gate"), order.index("judge"))
+
+    def _hero_adds(self, extra):
+        from unittest import mock
+        real = hero.insert_hero
+        with mock.patch.object(hero, "insert_hero", lambda md, side, alt=None: real(md, side, alt) + extra):
+            summary = self.runner(self.good_chain()).run()
+        return summary
+
+    def test_hero_image_may_add_its_own_image_reference_and_no_link(self):
+        summary = self._hero_adds("\nSee [more](https://invented.example.org/a) here.\n")
+        self.assertEqual(summary["status"], "failed", summary)
+        self.assertIn("invented_sources: hero_image would add", summary["detail"])
+        self.assertIn("invented.example.org", summary["detail"])
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "assets", "hero.json")))  # nothing was committed
+        with open(os.path.join(self.pkg, "article-v1.md")) as fh:
+            self.assertNotIn("invented.example.org", fh.read())
+
+    def test_hero_image_may_not_add_another_image(self):
+        summary = self._hero_adds("\n![tracker](https://tracker.example.org/p.png)\n")
+        self.assertEqual(summary["status"], "failed", summary)
+        self.assertIn("tracker.example.org/p.png", summary["detail"])
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "assets", "hero.json")))
 
     def test_a_failing_hero_gate_blocks_every_model_review_stage(self):
         def break_caption(pkg):
@@ -686,6 +708,7 @@ class BindingRule(StageWiring):
         hero.write_hero(self.pkg, hero.ok("claude_post_media", raw, "m", "r"), BRIEF)  # a hero, never gated
         g = self.graph_without_hero_gate()
         runner.validate_graph(g)
+        seed_inputs(self.pkg, g)
         r = runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only="pre_review_gate")
         self.assertEqual(r.run()["status"], "ok")
         res = runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only="judge").run()
@@ -696,6 +719,7 @@ class BindingRule(StageWiring):
         with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
             fh.write("text\n")
         g = self.graph_without_hero_gate()
+        seed_inputs(self.pkg, g)
         for only in ("pre_review_gate", "feedback"):
             self.assertEqual(runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only=only).run()["status"], "ok")
 

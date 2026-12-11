@@ -22,13 +22,15 @@ import uuid
 import re
 
 try:
-    from . import bodies, hero, model_call, procutil, rounds
+    from . import bodies, hero, intake, model_call, procutil, research, rounds
     from .redact import redact, redact_obj
 except ImportError:  # pragma: no cover
     import bodies
     import hero
+    import intake
     import model_call
     import procutil
+    import research
     import rounds
     from redact import redact, redact_obj
 
@@ -46,6 +48,8 @@ STAGE_GRACE_S = 2.0  # a body that ignores the deadline is abandoned this long a
 GATE_STAGE = "pre_review_gate"
 HERO_GATE_STAGE = "hero_gate"
 LINKS_STAGE = "links_retained"
+INTAKE_STAGE = "intake"
+RESEARCH_GATE_STAGE = "research_gate"
 # Gated stages that run on a text no revision has produced yet, or that repair a failed links gate: they are the only
 # gated stages that may start without an ok links_retained row for the current article hash.
 PRE_LINKS_STAGE_IDS = ("rubric_before", "feedback", "revise", "link_fix", "link_fix_r2")
@@ -173,6 +177,7 @@ class StageCtx(object):
         stages that do their own, stricter family planning (feedback, judge). until = a time.monotonic() value that caps
         this one call below the stage deadline (a judge call keeps time for one retry of the same route)."""
         r = self.runner
+        r.assert_inputs_ready(self.sid)  # no model call before the intake gate and the research_sources gate are ok
         if r.call_is_gated(self.sid, role):
             r.assert_review_allowed(self.sid)
         skip = ()
@@ -209,7 +214,8 @@ class Runner(object):
     def __init__(self, package_dir, graph=None, roles=None, dry_run=False, resume=False, only=None,
                  shadow=False, with_preview=False, allow_degraded=False, repo_root=None, fake_texts=None,
                  max_workers=8, extra_inputs=None, body_overrides=None, hero_config=None, hero_adapters=None,
-                 judge_config=None):
+                 judge_config=None, research_config=None, research_adapters=None, intake_config=None, intake_run=None,
+                 clock=None):
         self.pkg = os.path.abspath(package_dir)
         self.judge_cfg = rounds.load_config(judge_config)
         self.graph = rounds.expand_rounds(graph if graph is not None else load_graph(), self.judge_cfg["feedback_rounds"])
@@ -230,6 +236,11 @@ class Runner(object):
         self.body_overrides = body_overrides or {}
         self.hero_config = hero_config
         self._hero_adapters = hero_adapters
+        self.research_config = research_config
+        self._research_adapters = research_adapters
+        self.intake_config = intake_config
+        self.intake_run = intake_run  # test double for the yt-dlp / vtt2md process runner
+        self.clock = clock or time.monotonic  # the research chain's budget clock (a fake clock in tests)
         self.degraded = False
         self.independence = None
         self.run_id = uuid.uuid4().hex[:12]
@@ -393,6 +404,45 @@ class Runner(object):
                 raise GateRefused("stage %s refused: newest %s row for the revised article hash %s is %s"
                                   % (sid, LINKS_STAGE, h[:12], last))
 
+    def assert_inputs_ready(self, sid):
+        """No model call before the intake gate and the research_sources gate are ok for the files on disk now. Each gate
+        row must be the newest of its stage, ok (or a resume of an ok), and its report must be ok and carry the sha256 of
+        the transcript and metadata, and of the sources file, that are on disk. A graph without an intake or research_gate
+        stage (a revision-only graph on an existing package) has nothing to check. A dry run accepts dry rows."""
+        def newest(stage):
+            rows = [r for r in self.read_log() if r.get("stage") == stage and (not r.get("dry_run") or self.dry_run)]
+            return rows[-1] if rows else None
+
+        def report(rel):
+            try:
+                with open(os.path.join(self.pkg, rel)) as fh:
+                    return json.load(fh)
+            except (OSError, ValueError):
+                return {}
+        if INTAKE_STAGE in self.stages:
+            row, now = newest(INTAKE_STAGE), intake.binding(self.pkg)
+            rep = report(intake.GATE_REL)
+            ex = (row or {}).get("extra") or {}
+            if (not row or row.get("status") not in ("ok", "skipped_resume") or now is None or rep.get("ok") is not True
+                    or rep.get("transcriptSha256") != now["transcript_sha256"] or rep.get("metadataSha256") != now["metadata_sha256"]
+                    or ex.get("transcript_sha256") != now["transcript_sha256"] or ex.get("metadata_sha256") != now["metadata_sha256"]):
+                raise GateRefused("stage %s refused: no ok intake gate row bound to the transcript and metadata on disk (newest row: %s)"
+                                  % (sid, (row or {}).get("status", "no row")))
+        if RESEARCH_GATE_STAGE in self.stages:
+            row, now = newest(RESEARCH_GATE_STAGE), research.gate_binding(self.pkg)
+            rep = report(research.GATE_REL)
+            ex = (row or {}).get("extra") or {}
+            if (not row or row.get("status") not in ("ok", "skipped_resume") or now is None or rep.get("ok") is not True
+                    or rep.get("sourcesSha256") != now["sources_sha256"] or ex.get("sources_sha256") != now["sources_sha256"]
+                    or not now.get("snapshots_sha256") or rep.get("snapshotsSha256") != now["snapshots_sha256"]
+                    or ex.get("snapshots_sha256") != now["snapshots_sha256"]):
+                raise GateRefused("stage %s refused: no ok research_sources gate row bound to the sources file and its snapshots on disk (newest row: %s)"
+                                  % (sid, (row or {}).get("status", "no row")))
+
+    def research_adapters(self, cfg):
+        """Adapters for the research chain: the real ones, or a test double list of (config entry, adapter)."""
+        return self._research_adapters(cfg) if self._research_adapters else None
+
     def revision_present(self):
         """True once the graph has a links gate or the log holds a revise row: every later review needs a links row."""
         if any(str(k).startswith(LINKS_STAGE) for k in self.stages):
@@ -477,6 +527,8 @@ class Runner(object):
         parts = {"stage": sid, "def": s, "extra": self.extra_inputs, "deps": {}}
         for d in s.get("needs", []):
             srcs = self.stages[d].get("needs", []) if d in (GATE_STAGE, HERO_GATE_STAGE) else [d]
+            if d == RESEARCH_GATE_STAGE:
+                srcs = [d] + [x for x in self.stages[d].get("needs", []) if x in self.stages]  # the gate report and the sources it bound
             files = {}
             for src in srcs:
                 for pat in self.stages[src].get("outputs", []):
@@ -630,6 +682,14 @@ class Runner(object):
             self.log_row(sid, invocation, start=now, end=now, seconds=0.0, status="failed",
                          reason="repair_cap_reached: %s already ran %d times" % (sid, self.repair_runs(sid)), input_hash=ihash)
             return {"status": "failed", "reason": "repair_cap_reached"}
+        if s["kind"] == "model":
+            try:
+                self.assert_inputs_ready(sid)
+            except GateRefused as ex:
+                now = model_call.now_iso()
+                self.log_row(sid, invocation, start=now, end=now, seconds=0.0, status="failed",
+                             reason=ex.reason + ": " + str(ex), input_hash=ihash)
+                return {"status": "failed", "reason": ex.reason}
         if self.is_gated(sid):
             try:
                 self.assert_review_allowed(sid)
@@ -644,6 +704,7 @@ class Runner(object):
             self.log_row(sid, invocation, start=now, end=now, seconds=0.0, status="skipped_resume",
                          provider=hit.get("provider"), model=hit.get("model"), family=hit.get("family"),
                          hero_binding=hit.get("hero_binding"),
+                         extra=hit.get("extra") if sid in (INTAKE_STAGE, RESEARCH_GATE_STAGE) else None,
                          input_hash=ihash, article_hash=hit.get("article_hash"), reason="outputs exist, input hash matches")
             return {"status": "ok", "reason": "skipped_resume"}
         body = self.body_for(sid)
@@ -823,6 +884,8 @@ def main(argv=None):
     ap.add_argument("--with-preview", action="store_true", help="run the preview stage even under --shadow-root")
     ap.add_argument("--allow-degraded-independence", action="store_true")
     ap.add_argument("--judge-config", help="JSON file: feedback_rounds (1 or 2), judge_blocks_publish, rubric_runs, rubrics")
+    ap.add_argument("--research-config", help="JSON file replacing research_providers.json (cap, provider order, gate numbers)")
+    ap.add_argument("--intake-config", help="JSON file replacing intake_config.json")
     a = ap.parse_args(argv)
     shadow_root = a.shadow_root
     if a.dry_run and not shadow_root:
@@ -839,11 +902,13 @@ def main(argv=None):
         print("refusing: %s" % ex, file=sys.stderr)
         return 2
     try:
+        research.load_config(a.research_config)
+        intake.load_config(a.intake_config)
         runner = Runner(pkg, graph=load_graph(a.graph), roles=model_call.load_roles(a.roles), dry_run=a.dry_run,
                         resume=a.resume, only=a.only, shadow=bool(shadow_root), with_preview=a.with_preview,
                         allow_degraded=a.allow_degraded_independence, extra_inputs={"article_id": a.article_id},
-                        judge_config=a.judge_config)
-    except (GraphError, model_call.RolesError, rounds.ConfigError) as ex:
+                        judge_config=a.judge_config, research_config=a.research_config, intake_config=a.intake_config)
+    except (GraphError, model_call.RolesError, rounds.ConfigError, research.ResearchConfigError, ValueError, OSError) as ex:
         print("config error: %s" % ex, file=sys.stderr)
         return 2
     summary = runner.run()

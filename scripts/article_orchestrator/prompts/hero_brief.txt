@@ -6,7 +6,10 @@ Keys:
 - "image_prompt": two or three sentences describing a calm, light-background editorial image for a generative image model. Concrete subject, no text in the image, no logos, no real people, no brand marks.
 - "caption": one plain sentence, at most 140 characters, saying what the picture shows in relation to the article. Do not claim it is a photograph or a real place. The pipeline adds the AI-made disclosure itself, so do not write one.
 
-Rules: no em dashes or en dashes anywhere. Plain words, no hype. Base everything on the article below; invent no facts.
+Rules: no em dashes or en dashes anywhere. Plain words, no hype. Base everything on the brief and claim ledger below (the article is written at the same time and is not available yet); invent no facts.
 
-ARTICLE:
-{{article}}
+BRIEF (brief.yaml):
+{{brief}}
+
+CLAIM LEDGER (claim-ledger.yaml):
+{{claim_ledger}}
