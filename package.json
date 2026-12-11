@@ -23,6 +23,7 @@
     "test:orchestrator": "python3 -m unittest scripts/article_orchestrator/test_orchestrator.py scripts/article_orchestrator/test_hero.py",
     "test:api": "npx tsx scripts/test-api.ts",
     "x-post-gate": "tsx scripts/x-post-gate.ts",
+    "x-post-gate-report": "tsx scripts/x-post-gate-report.ts",
     "test:deploy-workflow": "node scripts/ci/verify-deploy-config.mjs",
     "sitemap:lastmod": "node scripts/gen-sitemap-lastmod.mjs",
     "sitemap:lastmod:check": "node scripts/gen-sitemap-lastmod.mjs --check",
