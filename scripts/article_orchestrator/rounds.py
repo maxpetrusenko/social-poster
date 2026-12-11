@@ -32,6 +32,7 @@ ROUND_TEMPLATE_KEY = "{r}"
 # stage ids that make up one round (base ids, round 1 names)
 ROUND_BASES = ("rubric_before", "feedback", "revise", "link_fix", "links_retained", "judge", "pairwise_ab", "pairwise_ba",
                "judge_round")
+SCORE_ATTEMPTS = 3  # the harness retries once; DeepSeek failed quote verification twice in a row on a 35-link draft (mini, 2026-12-11)
 ROUND_EXIT = "judge_round"
 ROUND_ENTRY = ("rubric_before", "feedback")
 
@@ -517,7 +518,7 @@ def _score(ctx, n, which, text, candidates):
         order = jh.seeded_order(ids, jh.score_order_seed(cfg["seed"], draft, run))
         prompt = jh.score_prompt(rubric, order, stripped)
         got = None
-        for attempt in (1, 2):
+        for attempt in range(1, SCORE_ATTEMPTS + 1):
             res, sk = _judge_call(ctx, n, which, prompt, ctx.runner.fake_text(ctx.sid, fake_rubric_reply(rubric, stripped)), cands)
             skipped += sk
             if res is None:

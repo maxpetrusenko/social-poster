@@ -354,8 +354,11 @@ def _fail(provider, rc, out, err, patterns, structured=""):
 def run_claude_cli(provider, prompt, timeout, env, cwd, patterns):
     exe = os.environ.get("ORCH_CLAUDE_BIN") or provider.get("bin") or shutil.which("claude") \
         or os.path.expanduser("~/.local/bin/claude")
+    # --setting-sources "" keeps the user's hooks, CLAUDE.md and memory out of the call (found on the mini: a Stop hook
+    # replaced the revised article with its own status text), the same flag the judge harness uses
     argv = [exe, "-p", "--output-format", "json", "--model", provider["model"], "--tools", "",
-            "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"] + list(provider.get("extra_args", []))
+            "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config",
+            "--setting-sources", ""] + list(provider.get("extra_args", []))
     scratch = tempfile.mkdtemp(prefix="orch-call-")
     try:
         try:

@@ -410,6 +410,24 @@ class ModelCalls(TmpCase):
             with self.assertRaises(model_call.AllProvidersFailed):
                 self.call(roles)
 
+    def test_claude_call_loads_no_user_settings_hooks_or_memory(self):
+        stub = os.path.join(self.root, "claude-argv")
+        argv_file = os.path.join(self.root, "argv.txt")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\ncat >/dev/null\nfor a in \"$@\"; do printf '%s\\n' \"[$a]\" >> \"" + argv_file + "\"; done\n"
+                     "echo '{\"result\":\"the answer\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n")
+        os.chmod(stub, 0o755)
+        roles = {"providers": {"c": {"kind": "claude_cli", "model": "sonnet", "family": "claude", "enabled": True,
+                                     "billing": "subscription", "billing_evidence": "t"}},
+                 "roles": {"writer": ["c"]}}
+        with mock.patch.dict(os.environ, {"ORCH_CLAUDE_BIN": stub}):
+            self.call(roles)
+        with open(argv_file) as fh:
+            argv = fh.read().split("\n")
+        i = argv.index("[--setting-sources]")
+        self.assertEqual(argv[i + 1], "[]")  # an empty source list: no hooks, CLAUDE.md or memory reach the call
+        self.assertIn("[--tools]", argv)
+
     def test_exec_usage_file_is_read(self):
         script = "cat >/dev/null; echo '{\"input_tokens\": 4, \"output_tokens\": 2}' > {usage_file}; echo ok"
         roles = {"providers": {"h": {"kind": "exec", "model": "m", "family": "x", "enabled": True, "prompt_via": "stdin",
