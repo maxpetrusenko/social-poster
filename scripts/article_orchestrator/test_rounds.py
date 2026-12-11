@@ -863,6 +863,53 @@ class LinksGateStrict(RoundCase):
         self.assertEqual(rep["missing"], [])
         self.assertEqual([x for s in ("judge", "pairwise_ab", "pairwise_ba") for x in self.rows(s)], [])
 
+    def gate_sources(self, urls):
+        """A gated sources file (real snapshots, real gate report) whose accepted entries are `urls`."""
+        from article_orchestrator import research
+        now = "2026-12-11T12:00:00Z"
+        srcs = []
+        for i, u in enumerate(urls):
+            q = "A verbatim extract number %d of the page that is long enough." % i
+            srcs.append({"url": u, "title": "T%d" % i, "fetched_at": now, "quote": q,
+                         "snapshot": {"text": "Page.\n%s\n" % q, "fetched_at": now, "method": "test", "final_url": u}})
+        doc = {"schema": research.SCHEMA, "partial": False, "sources": research.number_sources(srcs)}
+        research.write_sources(self.pkg, doc)
+        rep = research.gate_package(self.pkg, {"gate": {"min_sources": 1, "min_domains": 1, "min_quote_chars": 20}})
+        self.assertTrue(rep["ok"], rep)
+
+    def test_with_a_gated_sources_file_a_rejected_list_url_or_a_ledger_url_added_by_the_reviser_is_an_invented_link(self):
+        for url in ("https://www.google.com/search?q=evil", "https://invented.example.org/made-up", "https://bit.ly/abc"):
+            self.setUp()
+            self.gate_sources(["https://example.com/regulator", "https://example.org/operator?x=1", "https://good.example.net/source"])
+            with open(os.path.join(self.pkg, "evals", "research-rejected.json"), "w") as fh:
+                json.dump({"rejected": [{"url": "https://www.google.com/search?q=evil"}, {"url": "https://bit.ly/abc"}]}, fh)
+            with open(os.path.join(self.pkg, "claim-ledger.yaml"), "w") as fh:
+                fh.write("- support: https://invented.example.org/made-up\n")
+            self.plan["invent_link"] = url
+            self.write_plan()
+            summary = self.make().run()
+            self.assertEqual(summary["status"], "ok", summary)
+            gates = self.rows("links_retained")
+            self.assertEqual([g["status"] for g in gates], ["failed", "ok"], url)  # caught by the gate, removed by the one link_fix
+            self.assertEqual(gates[0]["extra"]["added_links"], [url])
+
+    def test_with_a_gated_sources_file_a_gated_source_the_reviser_adds_is_allowed(self):
+        self.gate_sources(["https://example.com/regulator", "https://example.org/operator?x=1", "https://good.example.net/source"])
+        self.plan["invent_link"] = "https://good.example.net/source"
+        self.write_plan()
+        summary = self.make().run()
+        self.assertEqual(summary["status"], "ok", summary)
+        self.assertEqual([g["status"] for g in self.rows("links_retained")], ["ok"])
+
+    def test_with_a_gated_sources_file_a_link_the_earlier_text_already_had_but_no_source_lists_still_fails(self):
+        self.gate_sources(["https://example.com/regulator", "https://good.example.net/source"])  # operator link is in v1 but not gated
+        summary = self.make().run()
+        self.assertEqual(summary["status"], "needs_human", summary)
+        first = self.rows("links_retained")[0]
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(first["extra"]["added_links"], ["https://example.org/operator?x=1"])  # nothing is exempt because v1 showed it
+        self.assertEqual(self.rows("judge"), [])
+
     def test_a_link_the_package_lists_as_a_source_is_not_an_invented_one(self):
         os.makedirs(os.path.join(self.pkg, "sources"))
         with open(os.path.join(self.pkg, "sources", "source-manifest.yaml"), "w") as fh:

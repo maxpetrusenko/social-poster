@@ -5,12 +5,12 @@ import { describe, expect, it } from "vitest";
 
 // Runs the python unit tests for scripts/article_orchestrator so `npm run test:unit` covers them.
 // One `it` per Python test file, run concurrently, so a failure names the file and the wall time is the slowest file
-// instead of the sum. Measured on the mini (py 3.9), alone: test_orchestrator 9 s, test_hero 5 s, test_rounds 19 s, test_intake 0.4 s, test_research 3 s; all
+// instead of the sum. Measured on the mini (py 3.9), alone: test_orchestrator 9 s, test_hero 5 s, test_rounds 19 s, test_intake 0.4 s, test_research 3 s, test_research_web 1 s; all
 // concurrent in vitest: 17.6 s wall (before: one 60 s `it` for all three, 52-59 s serial, red on CI). The 120 s limit
 // is about 6x the slowest file, headroom for a loaded CI runner.
 const ROOT = path.resolve(__dirname, "../../..");
 const run = promisify(execFile);
-const FILES = ["test_orchestrator", "test_hero", "test_rounds", "test_intake", "test_research"];
+const FILES = ["test_orchestrator", "test_hero", "test_rounds", "test_intake", "test_research", "test_research_web"];
 const LIMIT_MS = 120_000;
 
 describe("article_orchestrator", () => {

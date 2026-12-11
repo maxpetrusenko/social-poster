@@ -433,8 +433,10 @@ class Runner(object):
             rep = report(research.GATE_REL)
             ex = (row or {}).get("extra") or {}
             if (not row or row.get("status") not in ("ok", "skipped_resume") or now is None or rep.get("ok") is not True
-                    or rep.get("sourcesSha256") != now["sources_sha256"] or ex.get("sources_sha256") != now["sources_sha256"]):
-                raise GateRefused("stage %s refused: no ok research_sources gate row bound to the sources file on disk (newest row: %s)"
+                    or rep.get("sourcesSha256") != now["sources_sha256"] or ex.get("sources_sha256") != now["sources_sha256"]
+                    or not now.get("snapshots_sha256") or rep.get("snapshotsSha256") != now["snapshots_sha256"]
+                    or ex.get("snapshots_sha256") != now["snapshots_sha256"]):
+                raise GateRefused("stage %s refused: no ok research_sources gate row bound to the sources file and its snapshots on disk (newest row: %s)"
                                   % (sid, (row or {}).get("status", "no row")))
 
     def research_adapters(self, cfg):

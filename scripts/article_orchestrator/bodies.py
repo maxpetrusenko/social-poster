@@ -179,7 +179,8 @@ def research(ctx):
     summary = {"cap_seconds": cap, "seconds_used": chain["seconds"], "partial": chain["partial"], "sufficient": chain["sufficient"],
                "sources": len(doc["sources"]), "domains": len({s["domain"] for s in doc["sources"]}),
                "rejected": len(chain["rejected"]),
-               "providers": [{k: a[k] for k in ("provider", "status", "reason", "seconds", "budget_seconds")} for a in chain["attempts"]]}
+               "snapshots": len(doc["sources"]), "usage": [a["extra"].get("usage") for a in chain["attempts"] if a["extra"].get("usage")],
+               "providers": [{k: a[k] for k in ("provider", "status", "reason", "seconds", "budget_seconds", "detail")} for a in chain["attempts"]]}
     if not doc["sources"]:
         ctx.rows.append("failed")
         ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(),
@@ -187,7 +188,7 @@ def research(ctx):
                            input_hash=getattr(ctx, "input_hash", None), extra=summary)
         return {"ok": False, "reason": "research_no_sources: " + "; ".join(
             "%s=%s:%s" % (a["provider"], a["status"], a["reason"]) for a in chain["attempts"]), "extra": summary}
-    research_mod.write_sources(ctx.pkg, doc)
+    research_mod.write_sources(ctx.pkg, doc, chain["rejected"])
     ctx.rows.append("ok")
     ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(),
                        seconds=round(time.monotonic() - t0, 3), status="ok", input_hash=getattr(ctx, "input_hash", None),
@@ -204,7 +205,8 @@ def research_gate(ctx):
     except (OSError, ValueError, research_mod.ResearchConfigError) as ex:
         return {"ok": False, "reason": "research_config_unreadable: %s" % ex}
     rep = research_mod.gate_package(ctx.pkg, cfg)
-    extra = {"sources_sha256": rep["sourcesSha256"], "reasons": rep["reasons"], "counts": rep.get("counts"),
+    extra = {"sources_sha256": rep["sourcesSha256"], "snapshots_sha256": rep.get("snapshotsSha256"), "reasons": rep["reasons"],
+             "counts": rep.get("counts"),
              "partial": rep.get("partial")}
     if not rep["ok"]:
         return {"ok": False, "reason": "research_sources_failed: " + ", ".join(rep["reasons"]), "extra": extra}
@@ -230,6 +232,14 @@ def pre_review_gate(ctx):
 
 
 def package_gate(ctx):
+    """The final check before the package gate: every reader-visible link of the article is a gated source (or the video's
+    page), whichever stage put it there. Skipped for a package without a sources file."""
+    name, _ = current_article(ctx.pkg)
+    if name and research_mod.sources_file_exists(ctx.pkg):
+        bad = check_cited_sources(ctx, read(ctx, name), "package_gate")
+        if bad:
+            return {"ok": False, "reason": "invented_sources: the final draft links %d non-source URL(s): %s" % (
+                len(bad), ", ".join(b["url"] for b in bad[:5])), "extra": {"added_links": bad}}
     extra = []
     if "hero_image" in ctx.runner.stages or "hero_gate" in ctx.runner.stages:
         # a graph with a hero stage always needs the sidecar, and the stage log ties its provider and image to hero_image
@@ -269,7 +279,7 @@ def write_v1(ctx):
     if res.text.lstrip().startswith("BLOCKER:"):
         return {"ok": False, "reason": "writer_blocker: " + res.text.strip()[:200]}
     text = strip_fence(res.text)
-    bad = check_cited_sources(ctx, text)
+    bad = check_cited_sources(ctx, text, "write_v1")
     if bad:
         write(ctx, "evals/write-v1-rejected.md", text)  # kept for the human, never taken for the article
         return {"ok": False, "reason": "invented_sources: %d link(s) not in the gated sources: %s" % (
@@ -278,22 +288,26 @@ def write_v1(ctx):
     return {"model": res}
 
 
-def check_cited_sources(ctx, text):
-    """Post-write deterministic check: every link a reader sees in the draft must be a gated source (or the video's own
-    page). Uses the same reader-visible link logic as the links_retained gate (judge_harness.check_links_retained with an
-    empty earlier text, so every link counts as added unless the allowed list names it). Returns the added links, [] when ok;
-    writes evals/sources-cited.json either way."""
+def check_cited_sources(ctx, text, stage, before=None):
+    """Deterministic check run by every stage that can change the article text or add a link (write_v1, revise, link_fix,
+    gate_fix, hero_image): every link a reader sees must be a gated source or the video's own page. Uses the reader-visible
+    link logic of the links_retained gate (judge_harness.check_links_retained). With a gated sources file the allowed set is
+    its accepted entries only (research.allowed_source_urls, bound to the gate) and nothing is exempt, so a link that was
+    already in the text but is not a source fails too. A package without a sources file (an older package, a revision-only
+    graph) keeps the old rule: only links the earlier text did not show are checked. Returns the offending links, [] when ok;
+    writes evals/sources-cited.json (latest) and evals/sources-cited-<stage>.json either way."""
     try:
         from . import rounds as rounds_mod  # lazy: rounds imports this module
     except ImportError:  # pragma: no cover
         import rounds as rounds_mod
     jh, _ = rounds_mod.harness()
-    allowed = research_mod.allowed_source_urls(ctx.pkg)
-    added = jh.check_links_retained("", text, allowed)["added"]
+    allowed, strict = rounds_mod.link_allowlist(ctx.pkg)
+    added = jh.check_links_retained("" if strict or before is None else before, text, allowed)["added"]
     binding = research_mod.gate_binding(ctx.pkg) or {}
-    write(ctx, "evals/sources-cited.json", json.dumps(
-        {"ok": not added, "sourcesSha256": binding.get("sources_sha256"), "allowed": len(allowed),
-         "articleSha256": sha256_bytes(text.encode("utf-8")), "added_links": added}, indent=2) + "\n")
+    rep = json.dumps({"ok": not added, "stage": stage, "strict": strict, "sourcesSha256": binding.get("sources_sha256"),
+                      "allowed": len(allowed), "articleSha256": sha256_bytes(text.encode("utf-8")), "added_links": added}, indent=2) + "\n"
+    write(ctx, "evals/sources-cited.json", rep)
+    write(ctx, "evals/sources-cited-%s.json" % stage, rep)
     return added
 
 
@@ -310,8 +324,14 @@ def gate_fix(ctx):
     prompt = fill(prompt_for(ctx), failures=failures or "(none listed)", article=article)
     res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("gate_fix", fake_fixed(article)))
     n = ctx.runner.gate_fix_runs()
+    fixed = strip_fence(res.text)
+    bad = check_cited_sources(ctx, fixed, "gate_fix", before=article)
+    if bad:
+        write(ctx, "evals/gate-fix/%d-rejected.md" % n, fixed)  # kept for the human, never taken for the article
+        return {"ok": False, "reason": "invented_sources: gate_fix added %d link(s) that are not gated sources: %s" % (
+            len(bad), ", ".join(b["url"] for b in bad[:5])), "extra": {"added_links": bad}}
     write(ctx, "evals/gate-fix/%d-before.md" % n, article)
-    write(ctx, name, strip_fence(res.text))
+    write(ctx, name, fixed)
     return {"model": res}
 
 
@@ -388,8 +408,16 @@ def hero_image(ctx):
         if not name:
             return {"ok": False, "reason": "no_article_to_attach_hero"}
         tmp_article = os.path.join(work, "stage-article.md")
+        old_text = read(ctx, name)
+        new_text = hero.insert_hero(old_text, prep.side)
+        # the hero may add its own image reference and nothing else: no new link, no other new image target
+        bad = check_cited_sources(ctx, new_text, "hero_image", before=old_text)
+        new_imgs = set(re.findall(r"!\[[^\]]*\]\(([^)\s]+)", new_text)) - set(re.findall(r"!\[[^\]]*\]\(([^)\s]+)", old_text))
+        if bad or new_imgs - {prep.side["file"]}:
+            return {"ok": False, "reason": "invented_sources: hero_image would add %s" % (
+                ", ".join([b["url"] for b in bad[:5]] + sorted(new_imgs - {prep.side["file"]})[:5]))}
         with open(tmp_article, "w") as fh:
-            fh.write(hero.insert_hero(read(ctx, name), prep.side))
+            fh.write(new_text)
         if expired():
             return {"ok": False, "reason": "hero_deadline: stage deadline passed before the hero was moved into place; earlier hero kept"}
         hero.commit_hero(prep)
@@ -540,13 +568,18 @@ def dry_intake(ctx):
 
 
 def dry_research(ctx):
-    """Offline: as many fake https sources, over as many fake domains, as the gate config asks for, so the real gate passes."""
+    """Offline: as many fake https sources, over as many fake domains, as the gate config asks for, each with a snapshot that
+    holds its quote, so the real gate passes. The hosts are never fetched."""
     cfg = research_mod.load_config(ctx.runner.research_config)
     g = cfg["gate"]
     now = research_mod.now_iso()
     n, d = g["min_sources"], g["min_domains"]
-    srcs = [{"url": "https://dry%d.invalid/item/%d" % (i % d, i), "title": "Dry source %d" % i, "fetched_at": now,
-             "quote": "A fake verbatim extract for dry source number %d." % i, "provider": "dry_run", "platform": "web"} for i in range(n)]
+    srcs = []
+    for i in range(n):
+        quote = "A fake verbatim extract for dry source number %d." % i
+        srcs.append({"url": "https://dry%d-example.com/item/%d" % (i % d, i), "title": "Dry source %d" % i, "fetched_at": now,
+                     "quote": quote, "provider": "dry_run", "platform": "web",
+                     "snapshot": {"text": "Dry run page %d.\n%s\n" % (i, quote), "fetched_at": now, "method": "dry_run", "final_url": None}})
     req = {"question": "dry run", "queries": ["dry run"]}
     chain = {"sources": srcs, "rejected": [], "attempts": [], "partial": False, "sufficient": True, "seconds": 0.0,
              "cap": cfg["research_cap_seconds"]}

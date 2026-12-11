@@ -319,6 +319,28 @@ class StageWiring(unittest.TestCase):
         order = [x["stage"] for x in log_rows(self.pkg)]
         self.assertLess(order.index("hero_gate"), order.index("judge"))
 
+    def _hero_adds(self, extra):
+        from unittest import mock
+        real = hero.insert_hero
+        with mock.patch.object(hero, "insert_hero", lambda md, side, alt=None: real(md, side, alt) + extra):
+            summary = self.runner(self.good_chain()).run()
+        return summary
+
+    def test_hero_image_may_add_its_own_image_reference_and_no_link(self):
+        summary = self._hero_adds("\nSee [more](https://invented.example.org/a) here.\n")
+        self.assertEqual(summary["status"], "failed", summary)
+        self.assertIn("invented_sources: hero_image would add", summary["detail"])
+        self.assertIn("invented.example.org", summary["detail"])
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "assets", "hero.json")))  # nothing was committed
+        with open(os.path.join(self.pkg, "article-v1.md")) as fh:
+            self.assertNotIn("invented.example.org", fh.read())
+
+    def test_hero_image_may_not_add_another_image(self):
+        summary = self._hero_adds("\n![tracker](https://tracker.example.org/p.png)\n")
+        self.assertEqual(summary["status"], "failed", summary)
+        self.assertIn("tracker.example.org/p.png", summary["detail"])
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "assets", "hero.json")))
+
     def test_a_failing_hero_gate_blocks_every_model_review_stage(self):
         def break_caption(pkg):
             p = os.path.join(pkg, "assets", "hero.json")

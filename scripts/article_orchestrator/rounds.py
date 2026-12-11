@@ -490,9 +490,19 @@ SOURCE_LIST_FILES = ("brief.yaml", "claim-ledger.yaml", "sources/claim-ledger.ya
 _URL_IN_FILE = re.compile(r"https?://[^\s<>\"'`\[\]\\]+")
 
 
-def package_source_urls(pkg):
+def link_allowlist(pkg):
+    """(allowed URLs, strict). With a gated sources file: its accepted entries plus the video page (research.allowed_source_urls,
+    bound to the gate), strict = True. A package without one (older package, revision-only graph): the old broad list
+    (legacy_source_urls), strict = False. The rejected list, research notes, brief.yaml and claim-ledger.yaml are never
+    sources of a package that has a sources file."""
+    if bodies.research_mod.sources_file_exists(pkg):
+        return bodies.research_mod.allowed_source_urls(pkg), True
+    return legacy_source_urls(pkg), False
+
+
+def legacy_source_urls(pkg):
     """URLs the package itself lists as sources (brief, claim ledger, source manifest, video metadata and description,
-    research notes and batches), normalised. A revision may link these; any other link it adds is invented."""
+    research notes and batches), normalised. Only for packages that have no gated sources file."""
     jh, _ = harness()
     paths = [os.path.join(pkg, rel) for rel in SOURCE_LIST_FILES]
     for sub in ("research",):
@@ -558,6 +568,8 @@ def revise(ctx):
         return {"ok": False, "reason": "revise_unchanged: the reviser returned the article as it was"}
     if "assets/hero." in md0 and "assets/hero." not in md1:
         return {"ok": False, "reason": "revise_dropped_hero: the image line is gone from the revised text"}
+    # links the reviser added are judged by the links_retained gate that follows (strict against the gated sources), whose
+    # link_fix repair removes them; nothing here writes them anywhere a gated stage reads before that gate ran
     new_name = next_article_name(ctx.pkg)
     bodies.write(ctx, new_name, md1)
     _jwrite(ctx, "evals/revise-r%d.json" % n, {
@@ -580,8 +592,12 @@ def links_retained(ctx):
     if before is None or not name:
         return {"ok": False, "reason": "gate_error_no_pre_revision_text"}
     after = bodies.read(ctx, name)
-    res = jh.check_links_retained(before, after, package_source_urls(ctx.pkg))
-    missing, added = res["missing"], res["added"]
+    allowed, strict = link_allowlist(ctx.pkg)
+    res = jh.check_links_retained(before, after, allowed)
+    missing, added = res["missing"], list(res["added"])
+    if strict:  # nothing is exempt because the earlier text showed it: every link of the revised text must be a gated source
+        seen = {a["url"] for a in added}
+        added += [a for a in jh.check_links_retained("", after, allowed)["added"] if a["url"] not in seen]
     ok = not missing and not added
     report = {"gate": "links_retained", "round": n, "ok": ok, "articleFile": name, "articleHash": h,
               "beforeSha256": sha(before), "links_before": res["before"], "links_after": res["after"],
@@ -617,6 +633,8 @@ def link_fix(ctx):
     if bad:
         return {"ok": False, "reason": "invalid_model_output: link_fix: " + bad,
                 "extra": {"round": n, "provider": res.provider, "family": res.family, "chars": len(fixed.strip())}}
+    # a link this fix leaves or adds is judged by the links_retained gate that regates the repaired text (strict against the
+    # gated sources); a second failure there stops the run needs_human
     bodies.write(ctx, "evals/link-fix/r%d-before.md" % n, revised)
     bodies.write(ctx, name, fixed)
     return {"extra": {"round": n, "restored": [m["url"] for m in missing], "removed_added": [a["url"] for a in added]}}

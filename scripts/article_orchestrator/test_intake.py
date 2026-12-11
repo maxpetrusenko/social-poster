@@ -115,9 +115,11 @@ class GateChecks(Pkg):
 
 
 class RunIntake(Pkg):
-    def make_run(self, calls, vtt_text=None, rc=0, timeout_on=None, no_info=False, no_vtt=False):
+    def make_run(self, calls, vtt_text=None, rc=0, timeout_on=None, no_info=False, no_vtt=False, title="How Apple Accidentally Won", argvs=None):
         def run(argv, t, env=None, **kw):
             calls.append((os.path.basename(argv[0]), t, sorted(env or {})))
+            if argvs is not None:
+                argvs.append(list(argv))
             if os.path.basename(argv[0]) == "yt-dlp":
                 if timeout_on == "yt-dlp":
                     raise procutil.ProcTimeout("t")
@@ -125,7 +127,7 @@ class RunIntake(Pkg):
                 work = os.path.dirname(out)
                 if rc == 0:
                     if not no_info:
-                        put(os.path.join(work, VID + ".info.json"), json.dumps({"id": VID, "title": "How Apple Accidentally Won",
+                        put(os.path.join(work, VID + ".info.json"), json.dumps({"id": VID, "title": title,
                             "channel": "c", "upload_date": "20260918", "duration": 300, "language": "en",
                             "webpage_url": "https://www.youtube.com/watch?v=" + VID, "description": "d"}))
                     if not no_vtt:
@@ -156,6 +158,23 @@ class RunIntake(Pkg):
             self.assertTrue(set(env) <= set(intake.ENV_KEEP), env)
         with open(os.path.join(self.pkg, intake.METADATA_REL)) as fh:
             self.assertEqual(json.load(fh)["intake_source"], "fetched:yt-dlp")
+
+    def test_a_title_that_looks_like_an_option_is_passed_as_a_value_and_the_video_id_is_checked_first(self):
+        self.pick()
+        argvs = []
+        res = intake.run_intake(self.pkg, self.cfg_with_tools(), 60, run=self.make_run([], title="--output=/tmp/x -rf", argvs=argvs))
+        self.assertTrue(res["ok"], res)
+        yt = [a for a in argvs if os.path.basename(a[0]) == "yt-dlp"][0]
+        self.assertEqual(yt[-2], "--")  # the URL cannot be read as an option
+        v2m = [a for a in argvs if a[1].endswith("vtt2md.py")][0]
+        self.assertIn("--title=--output=/tmp/x -rf", v2m)  # value glued to its option, never a separate argv item
+        self.assertNotIn("--title", v2m)
+        self.assertTrue(all(a.startswith("--") or not a.startswith("-") for a in v2m[2:]))
+        for bad in ("-oEvil1234", "abc", "KSRsR7eSu7A;ls", "", None, "KSRsR7eSu7A\n"):
+            ran = []
+            with self.assertRaises(intake.IntakeError):
+                intake.fetch(bad, self.cfg_with_tools(), 60, os.path.join(self.root, "w"), run=lambda *a, **k: ran.append(a))
+            self.assertEqual(ran, [], bad)
 
     def test_typed_failures(self):
         self.pick()

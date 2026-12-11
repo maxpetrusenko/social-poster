@@ -36,6 +36,12 @@ class FakeClock(object):
         self.t += s
 
 
+def snap_for(s, extra=""):
+    """The fetch step's record for source s: page text that contains the quote, and the same fetched_at."""
+    return {"text": "Heading of %s.\n%s %s\nFooter line.\n" % (s["url"], s["quote"], extra), "fetched_at": s["fetched_at"],
+            "method": "test_fetch", "final_url": s["url"]}
+
+
 def srcs(n, domains=None, prefix="a", provider=None):
     """n usable sources over `domains` distinct registrable domains."""
     domains = domains or n
@@ -43,6 +49,7 @@ def srcs(n, domains=None, prefix="a", provider=None):
     for i in range(n):
         s = {"url": "https://site%s%d.com/post/%s%d" % (prefix, i % domains, prefix, i), "title": "Title %s%d" % (prefix, i),
              "fetched_at": NOW, "quote": "A verbatim extract number %s%d of the page." % (prefix, i)}
+        s["snapshot"] = snap_for(s)
         if provider:
             s["provider"] = provider
         out.append(s)
@@ -333,6 +340,26 @@ class Question(unittest.TestCase):
         self.assertTrue(all(len(q) <= 160 for q in req["queries"]))
 
 
+def fake_page(url, t=None, text=None, title="A page"):
+    """What web_fetch.fetch_page returns for `url`, with a text that holds real sentences."""
+    body = text or ("%s was written by a person and says several concrete things.\nApple will pay about a billion dollars a year "
+                    "for a custom Gemini model according to the report.\nThe model is roughly eight times larger than the one "
+                    "Apple built itself and it runs on private servers.\n" % url)
+    return {"url": url, "final_url": url, "title": title, "text": body, "fetched_at": NOW, "status": 200, "bytes": len(body),
+            "method": "fake_fetch"}
+
+
+class FakeFetch(object):
+    def __init__(self, fail=(), pages=None):
+        self.calls, self.fail, self.pages = [], set(fail), pages or {}
+
+    def __call__(self, url, t=None):
+        self.calls.append(url)
+        if any(f in url for f in self.fail):
+            raise research.web_fetch.FetchError("http_404", url)
+        return self.pages.get(url) or fake_page(url)
+
+
 def which_all(name):
     return "/fake/bin/" + name
 
@@ -383,17 +410,21 @@ class FleetAdapterTests(unittest.TestCase):
         rows = {"hn": [self.row("https://news.ycombinator.com/item?id=1"), self.row("https://news.ycombinator.com/item?id=2", status="snippet")],
                 "reddit": [self.row("https://www.reddit.com/r/apple/comments/1/x/", "reddit", quote="see %s for the story and %s too" % (
                     link, "https://www.reddit.com/r/apple/"))]}
-        web = [self.row(link, "web", status="snippet", quote="Apple launches a $599 MacBook powered by an iPhone chip.")]
-        run, calls = self.runner_for(clock, rows, web)
-        ad = research.FleetResearchAdapter(self.entry(), runner=run, which=which_all)
+        run, calls = self.runner_for(clock, rows)
+        fetch = FakeFetch()
+        ad = research.FleetResearchAdapter(self.entry(), runner=run, which=which_all, fetch=fetch)
         res = ad.run({"question": "Q", "queries": ["one", "two", "three"]}, out, 100, clock)
         self.assertEqual(res.status, OK, res.detail)
         urls = sorted(s["url"] for s in res.sources)
         self.assertEqual(sorted(set(urls)), sorted(["https://news.ycombinator.com/item?id=1", "https://www.reddit.com/r/apple/comments/1/x/", link]))
+        self.assertEqual(fetch.calls, [link])  # the listing link was not fetched, and nothing went through `rx web open`
+        self.assertFalse([c for c in calls if "web" in c[1]])
+        for s in res.sources:  # every source carries a snapshot that holds its quote
+            self.assertEqual(research.validate_source(s), [], s["url"])
         self.assertEqual(res.extra["fleet_validate"]["ok"], True)
         tools = [c[0] for c in calls]
         self.assertEqual(tools[0], "research-plan")
-        self.assertEqual(tools.count("rx"), 2 * 2 + 1)  # 2 platforms x 2 queries, 1 opened page (listing links are not opened)
+        self.assertEqual(tools.count("rx"), 2 * 2)  # 2 platforms x 2 queries
         plan_argv = calls[0][1]
         self.assertIn("--no-health", plan_argv)
         self.assertEqual(plan_argv[plan_argv.index("--platforms") + 1], "hn,reddit")
@@ -403,16 +434,39 @@ class FleetAdapterTests(unittest.TestCase):
             self.assertTrue(set(env) <= {"PATH", "HOME", "LANG", "TMPDIR", "RESEARCH_RUNS_DIR"}, env)
         ledger = os.path.join(out, "fleet-runs", "run1", "ledger.jsonl")
         with open(ledger) as fh:
-            self.assertEqual(len(fh.readlines()), 4)  # verified rows, the snippet row and the opened page
+            self.assertEqual(len(fh.readlines()), 3)  # the verified rows and the snippet row
         self.assertTrue(os.path.isfile(os.path.join(out, "fleet-runs", "run1", "report.md")))
 
-    def test_deepen_reads_comments_of_top_items_and_opens_the_links_they_quote(self):
+    def test_links_from_untrusted_thread_text_never_reach_the_fetch_unless_public(self):
+        clock = FakeClock()
+        out = tempfile.mkdtemp(prefix="fa-")
+        self.addCleanup(shutil.rmtree, out, True)
+        evil = ["http://127.0.0.1/admin", "http://10.0.0.5/secret/x", "http://localhost:8080/y", "http://169.254.169.254/latest/meta-data/",
+                "https://user:pw@evil.example.com/z", "http://[::1]/x", "http://192.168.1.1/router", "http://100.64.0.9/cgnat",
+                "https://intranet.corp.internal/doc/1", "http://printer.local/status", "http://nas.lan/files", "ftp://files.example.org/x",
+                "https://example.org:8443/odd-port/page", "http://2130706433/decimal-loopback", "http://wiki/page"]
+        good = "https://www.bloomberg.com/news/articles/apple-google-deal"
+        quote = "see " + " and ".join(evil + [good]) + " for the full story"
+        run, calls = self.runner_for(clock, {"hn": [self.row("https://news.ycombinator.com/item?id=1", quote=quote)]})
+        fetch = FakeFetch()
+        res = research.FleetResearchAdapter(self.entry(), runner=run, which=which_all, fetch=fetch).run(
+            {"question": "Q", "queries": ["a"]}, out, 100, clock)
+        self.assertEqual(res.status, OK, res.detail)
+        self.assertEqual(fetch.calls, [good])
+        dropped = res.extra["linked_pages"]["dropped"]
+        self.assertGreaterEqual(sum(dropped.values()), 9)  # the ones the URL regex extracts at all, each dropped with a reason
+        self.assertEqual(dropped.get("non_public_host"), 8)
+        self.assertEqual(dropped.get("userinfo_in_url"), 1)
+        self.assertEqual(dropped.get("non_default_port"), 1)
+        self.assertFalse([c for c in calls if "web" in c[1]])  # no rx web open of an attacker's URL
+
+    def test_deepen_reads_comments_of_top_items_and_fetches_the_links_they_quote(self):
         clock = FakeClock()
         out = tempfile.mkdtemp(prefix="fa-")
         self.addCleanup(shutil.rmtree, out, True)
         link = "https://www.bloomberg.com/news/articles/apple-google-deal"
         rows = {"hn": [self.row("https://news.ycombinator.com/item?id=77")]}
-        base, calls = self.runner_for(clock, rows, [self.row(link, "web", status="snippet", quote="Apple nears a deal with Google for Siri.")])
+        base, calls = self.runner_for(clock, rows)
 
         def run(argv, t, env=None, **kw):
             if os.path.basename(argv[0]) == "rx" and argv[3:5] == ["hn", "item"]:
@@ -420,7 +474,8 @@ class FleetAdapterTests(unittest.TestCase):
                 return 0, json.dumps(self.row("https://news.ycombinator.com/item?id=78", quote="Read %s for the details of it." % link)), ""
             return base(argv, t, env)
         entry = self.entry(deepen={"hn": {"args": ["hn", "item", "{id}"], "max": 2}})
-        res = research.FleetResearchAdapter(entry, runner=run, which=which_all).run({"question": "Q", "queries": ["a"]}, out, 100, clock)
+        res = research.FleetResearchAdapter(entry, runner=run, which=which_all, fetch=FakeFetch()).run(
+            {"question": "Q", "queries": ["a"]}, out, 100, clock)
         self.assertEqual(res.status, OK, res.detail)
         self.assertTrue([c for c in calls if c[1][2:4] == ["hn", "item"] and c[1][4] == "77"])
         self.assertIn(link, {s["url"] for s in res.sources})
@@ -492,169 +547,216 @@ class FleetAdapterTests(unittest.TestCase):
                 os.kill(pid, 0)
 
 
-class DeepResearchScript(object):
-    """A scripted research-lease / agent-browser / fleet-reserve pair."""
+class LeaseScript(object):
+    """A scripted research-lease and fleet-reserve. Every command is recorded; anything else (agent-browser, curl, a raw
+    eval) is a test failure."""
 
-    def __init__(self, clock, probe=None, states=None, port=9341, reserved=False, lease_ok=True, report=None, fail_step=None):
-        self.clock, self.port, self.reserved, self.lease_ok = clock, port, reserved, lease_ok
-        self.probe, self.states, self.report, self.fail_step = probe, list(states or []), report, fail_step
+    def __init__(self, clock, probe=None, report=None, port=9341, lane="general", reserved=False, lease_ok=True, open_error=None,
+                 reserve_out=None, reserve_rc=0):
+        self.clock, self.port, self.lane, self.reserved, self.lease_ok = clock, port, lane, reserved, lease_ok
+        self.probe, self.report, self.open_error = probe, report, open_error
+        self.reserve_out, self.reserve_rc = reserve_out, reserve_rc
         self.calls = []
 
     def __call__(self, argv, t, env=None, **kw):
         tool = os.path.basename(argv[0])
-        self.calls.append((tool, argv[1:], t))
+        self.calls.append((tool, list(argv[1:]), t))
         if tool == "fleet-reserve":
-            return 0, "reserved=%s" % str(self.reserved).lower(), ""
-        if tool == "research-lease":
-            if argv[1] == "acquire":
-                if not self.lease_ok:
-                    return 1, json.dumps({"ok": False, "error": "no_free_lane"}), ""
-                return 0, json.dumps({"ok": True, "lease_id": "lease123456", "port": self.port, "lane": "general"}), ""
-            return 0, json.dumps({"ok": True}), ""
-        assert tool == "agent-browser", argv
-        cmd = argv[3]
-        if cmd in ("connect", "open", "wait", "close"):
-            return 0, "done", ""
-        js = argv[4]
-        enc = lambda o: json.dumps(json.dumps(o))  # noqa: E731  (agent-browser prints the JSON text as a JSON string)
-        if js == research.JS_PROBE:
-            return 0, enc(self.probe), ""
-        if js == research.JS_SELECT:
-            return 0, enc({"tools": True, "deep": self.fail_step != "select"}), ""
-        if js.startswith("((p)"):
-            return 0, enc({"ok": True}), ""
-        if js == research.JS_SUBMIT:
-            return 0, enc({"ok": True}), ""
-        if js == research.JS_STATE:
-            return 0, enc(self.states.pop(0) if self.states else {"working": True}), ""
-        if js == research.JS_CLICK_START:
-            return 0, enc({"ok": True}), ""
-        if js == research.JS_EXTRACT:
-            return 0, enc(self.report or {"text": "", "links": []}), ""
-        raise AssertionError(js[:80])
+            if self.reserve_out is not None:
+                return self.reserve_rc, self.reserve_out, ""
+            return self.reserve_rc, json.dumps({"hosts": {"pro": {"reserved": self.reserved}}}), ""
+        assert tool == "research-lease", "the adapter ran %s" % argv
+        cmd = argv[1]
+        if cmd == "acquire":
+            if not self.lease_ok:
+                return 1, json.dumps({"ok": False, "error": "no_free_lane"}), ""
+            return 0, json.dumps({"ok": True, "lease_id": "lease123456", "port": self.port, "lane": self.lane}), ""
+        if cmd == "open":
+            if self.open_error:
+                return 1, json.dumps({"ok": False, "error": self.open_error}), ""
+            return 0, json.dumps({"ok": True, "target_id": "T1", "lease_id": argv[2], "port": self.port}), ""
+        if cmd == "extract":
+            name = argv[4]
+            val = self.probe if name == research.PROBE_EXTRACTOR else self.report
+            if val is None:
+                return 1, json.dumps({"ok": False, "error": "extract_failed:unknown extractor"}), ""
+            return 0, json.dumps({"ok": True, "value": json.dumps(val)}), ""
+        if cmd == "release":
+            return 0, json.dumps({"ok": True, "closed_targets": 1}), ""
+        raise AssertionError(argv)
+
+    def commands(self):
+        return [(c[0], c[1][0]) for c in self.calls]
 
 
-SIGNED_OUT = {"url": "https://gemini.google.com/app", "title": "Google Gemini", "signin": 3, "account": False, "consent": False, "textbox": True}
-SIGNED_IN = {"url": "https://gemini.google.com/app", "title": "Google Gemini", "signin": 0, "account": True, "consent": False, "textbox": True}
+SIGNED_OUT = {"signed_in": False, "consent": False}
+SIGNED_IN = {"signed_in": True, "consent": False}
+ALLOWED_TOOLS = {("fleet-reserve", "status"), ("research-lease", "acquire"), ("research-lease", "open"), ("research-lease", "extract"),
+                 ("research-lease", "release")}
 
 
 class DeepResearchAdapterTests(unittest.TestCase):
-    ENTRY = {"name": "gemini_deep_research", "lane": "general", "allowed_ports": [9341], "app_url": "https://gemini.google.com/app",
-             "poll_seconds": 15, "command_timeout_seconds": 45, "prompt_max_chars": 3500}
+    ENTRY = {"name": "gemini_deep_research", "command_timeout_seconds": 45, "prompt_max_chars": 3500}
 
-    def adapter(self, script, clock):
-        return research.GeminiDeepResearchAdapter(self.ENTRY, runner=script, which=which_all, sleep=clock.advance, reserve=6)
+    def adapter(self, script, clock, fetch=None):
+        return research.GeminiDeepResearchAdapter(self.ENTRY, runner=script, which=which_all, sleep=None, reserve=6, fetch=fetch or FakeFetch())
 
     def released(self, script):
-        tools = [(c[0], c[1][0]) for c in script.calls]
-        return ("agent-browser", "--session") in [(t, a) for t, a in tools] and any(
-            c[0] == "research-lease" and c[1][0] == "release" for c in script.calls) and any(
-            c[0] == "agent-browser" and c[1][2] == "close" for c in script.calls)
+        return ("research-lease", "release") in script.commands()
 
-    def test_signed_out_returns_unavailable_after_the_probe_and_cleans_up(self):
+    def only_the_wrapper(self, script):
+        """The adapter reached a browser only through research-lease acquire/open/extract/release."""
+        self.assertTrue(set(script.commands()) <= ALLOWED_TOOLS, script.commands())
+        for tool, argv, _ in script.calls:
+            self.assertNotIn("agent-browser", tool)
+            self.assertNotIn("eval", argv)
+            self.assertNotIn("connect", argv)
+
+    def test_the_wrapper_refusing_the_host_falls_through_as_lane_host_not_allowed(self):
         clock = FakeClock()
-        sc = DeepResearchScript(clock, probe=SIGNED_OUT)
+        for err in ("open_failed:not_on_allowlist:gemini.google.com", "open_failed:nav_denied:gemini.google.com"):
+            sc = LeaseScript(clock, probe=SIGNED_IN, open_error=err)
+            res = self.adapter(sc, clock).run({"prompt": "p"}, "/x", 400, clock)
+            self.assertEqual((res.status, res.reason), (UNAVAILABLE, "lane_host_not_allowed"), err)
+            self.assertTrue(self.released(sc))  # the wrapper's release closes whatever the lease opened
+            self.only_the_wrapper(sc)
+            self.assertNotIn(("research-lease", "extract"), sc.commands())  # nothing after the refusal
+        cfg = config()
+        fl = FakeAdapter("fleet_research", clock, OK, spend=1, sources=srcs(6, 3, "f"))
+        dr = self.adapter(LeaseScript(clock, open_error="open_failed:not_on_allowlist:gemini.google.com"), clock)
+        out = research.run_chain(cfg, REQ, "/x", 600, pairs(cfg, dr, fl), clock=clock)
+        self.assertEqual([(a["provider"], a["status"], a["reason"]) for a in out["attempts"]],
+                         [("gemini_deep_research", "unavailable", "lane_host_not_allowed"), ("fleet_research", "ok", None)])
+
+    def test_signed_out_and_consent_return_unavailable_and_release(self):
+        clock = FakeClock()
+        sc = LeaseScript(clock, probe=SIGNED_OUT)
         res = self.adapter(sc, clock).run({"prompt": "p"}, "/x", 400, clock)
         self.assertEqual((res.status, res.reason), (UNAVAILABLE, "signed_out"))
-        self.assertIn("signin_controls=3", res.detail)
         self.assertTrue(self.released(sc))
-        evals = [c for c in sc.calls if c[0] == "agent-browser" and c[1][2] == "eval"]
-        self.assertEqual(len(evals), 1, "nothing after the signed-in check ran")
-        for tool, argv, t in sc.calls:  # it never fills, clicks or types anything on a signed-out page
-            self.assertNotIn("fill", argv)
-            self.assertNotIn("click", argv)
-            self.assertNotIn("type", argv)
-
-    def test_every_non_positive_probe_is_signed_out_or_consent(self):
-        clock = FakeClock()
-        for probe in (dict(SIGNED_IN, account=False), dict(SIGNED_IN, textbox=False), dict(SIGNED_IN, url="https://accounts.google.com/v3/signin"),
-                      {}, dict(SIGNED_IN, signin=1)):
-            res = self.adapter(DeepResearchScript(clock, probe=probe), clock).run({"prompt": "p"}, "/x", 400, clock)
+        self.only_the_wrapper(sc)
+        self.assertEqual(sc.commands().count(("research-lease", "extract")), 1, "only the probe ran")
+        for probe in ({"signed_in": None}, {"signed_in": "yes"}, {"signed_in": 1}):
+            res = self.adapter(LeaseScript(clock, probe=probe), clock).run({"prompt": "p"}, "/x", 400, clock)
             self.assertEqual((res.status, res.reason), (UNAVAILABLE, "signed_out"), probe)
-        res = self.adapter(DeepResearchScript(clock, probe=dict(SIGNED_IN, consent=True)), clock).run({"prompt": "p"}, "/x", 400, clock)
+        res = self.adapter(LeaseScript(clock, probe={"signed_in": True, "consent": True}), clock).run({"prompt": "p"}, "/x", 400, clock)
         self.assertEqual((res.status, res.reason), (UNAVAILABLE, "consent_required"))
+        res = self.adapter(LeaseScript(clock, probe=None), clock).run({"prompt": "p"}, "/x", 400, clock)
+        self.assertEqual(res.status, UNAVAILABLE)  # the probe extractor does not exist: no answer, no guess
 
-    def test_only_the_allowed_lane_port_and_never_a_guarded_one(self):
+    def test_only_lane_general_port_9341(self):
         clock = FakeClock()
-        for port in (9333, 9334, 9339, 9444, 9999):
-            sc = DeepResearchScript(clock, probe=SIGNED_IN, port=port)
+        for port in (9340, 9342, 9333, 9334, 9339, 9444, 9999, 9343, 9222):
+            sc = LeaseScript(clock, probe=SIGNED_IN, port=port)
             res = self.adapter(sc, clock).run({"prompt": "p"}, "/x", 400, clock)
             self.assertEqual(res.status, ERROR, port)
-            self.assertFalse([c for c in sc.calls if c[0] == "agent-browser" and c[1][2] == "connect"], port)
-            self.assertTrue(any(c[0] == "research-lease" and c[1][0] == "release" for c in sc.calls))
-        with self.assertRaises(research.ResearchConfigError):
+            self.assertNotIn(("research-lease", "open"), sc.commands(), port)
+            self.assertTrue(self.released(sc))
+        sc = LeaseScript(clock, probe=SIGNED_IN, lane="reddit-auth")
+        self.assertEqual(self.adapter(sc, clock).run({"prompt": "p"}, "/x", 400, clock).status, ERROR)
+        acquire = [c for c in LeaseScript(clock, probe=SIGNED_OUT).calls]
+        sc = LeaseScript(clock, probe=SIGNED_OUT)
+        self.adapter(sc, clock).run({"prompt": "p"}, "/x", 400, clock)
+        acquire = [c for c in sc.calls if c[1][:1] == ["acquire"]][0]
+        self.assertEqual(acquire[1][acquire[1].index("--lane") + 1], research.GEMINI_LANE)
+        opened = [c for c in sc.calls if c[1][:1] == ["open"]][0]
+        self.assertEqual(opened[1][2], research.GEMINI_APP_URL)
+        self.assertEqual((research.GEMINI_LANE, research.GEMINI_PORT, research.GEMINI_HOST), ("general", 9341, "gemini.google.com"))
+
+    def test_config_cannot_override_the_pinned_lane_port_or_host(self):
+        for key, val in (("allowed_ports", [9340]), ("allowed_ports", [9342]), ("allowed_ports", [9333]), ("allowed_ports", [9341, 9340]),
+                         ("lane", "reddit-auth"), ("lane", "x-auth"), ("app_url", "https://evil.example.com/app"),
+                         ("app_url", "https://gemini.google.com.evil.com/app"), ("app_url", "https://gemini.google.com/app?x=1")):
             cfg = config()
-            cfg["providers"][0]["allowed_ports"] = [9333]
+            cfg["providers"][0][key] = val
             p = tempfile.mktemp(suffix=".json")
             put(p, json.dumps(cfg))
             self.addCleanup(os.unlink, p)
+            with self.assertRaises(research.ResearchConfigError, msg="%s=%r" % (key, val)):
+                research.load_config(p)
+        cfg = config()  # the pinned values themselves are accepted
+        cfg["providers"][0].update(lane="general", allowed_ports=[9341], app_url="https://gemini.google.com/app")
+        p = tempfile.mktemp(suffix=".json")
+        put(p, json.dumps(cfg))
+        self.addCleanup(os.unlink, p)
+        research.load_config(p)
+        cfg = config()
+        cfg["providers"][1]["lane"] = "general"  # lane keys on another adapter are an error too
+        put(p, json.dumps(cfg))
+        with self.assertRaises(research.ResearchConfigError):
             research.load_config(p)
 
-    def test_connects_to_the_leased_port_and_names_the_lane(self):
+    def test_desktop_reserve_check_fails_closed(self):
         clock = FakeClock()
-        sc = DeepResearchScript(clock, probe=SIGNED_OUT)
-        self.adapter(sc, clock).run({"prompt": "p"}, "/x", 400, clock)
-        connect = [c for c in sc.calls if c[0] == "agent-browser" and c[1][2] == "connect"][0]
-        self.assertEqual(connect[1][3], "9341")
-        acquire = [c for c in sc.calls if c[0] == "research-lease" and c[1][0] == "acquire"][0]
-        self.assertEqual(acquire[1][acquire[1].index("--lane") + 1], "general")
+        cases = [LeaseScript(clock, probe=SIGNED_IN, reserved=True),
+                 LeaseScript(clock, probe=SIGNED_IN, reserve_out="unparsable garbage"),
+                 LeaseScript(clock, probe=SIGNED_IN, reserve_out="", reserve_rc=0),
+                 LeaseScript(clock, probe=SIGNED_IN, reserve_out='{"hosts": {}}'),
+                 LeaseScript(clock, probe=SIGNED_IN, reserve_out='{"hosts": {"pro": {"reserved": false}}}', reserve_rc=2)]
+        for sc in cases:
+            res = self.adapter(sc, clock).run({"prompt": "p"}, "/x", 400, clock)
+            self.assertEqual((res.status, res.reason), (UNAVAILABLE, "desktop_reserved"), sc.reserve_out)
+            self.assertNotIn(("research-lease", "acquire"), sc.commands())  # never reached the lane
+        sc = LeaseScript(clock, probe=SIGNED_IN)
 
-    def test_desktop_reserved_lane_busy_and_tools_missing(self):
-        clock = FakeClock()
-        res = self.adapter(DeepResearchScript(clock, probe=SIGNED_IN, reserved=True), clock).run({"prompt": "p"}, "/x", 400, clock)
+        def reserve_hangs(argv, t, env=None, **kw):
+            if os.path.basename(argv[0]) == "fleet-reserve":
+                raise procutil.ProcTimeout("t")
+            return sc(argv, t, env)
+        res = research.GeminiDeepResearchAdapter(self.ENTRY, runner=reserve_hangs, which=which_all).run({"prompt": "p"}, "/x", 400, clock)
         self.assertEqual((res.status, res.reason), (UNAVAILABLE, "desktop_reserved"))
-        res = self.adapter(DeepResearchScript(clock, probe=SIGNED_IN, lease_ok=False), clock).run({"prompt": "p"}, "/x", 400, clock)
+
+        def no_reserve_tool(name):
+            return None if name == "fleet-reserve" else "/fake/bin/" + name
+        res = research.GeminiDeepResearchAdapter(self.ENTRY, runner=sc, which=no_reserve_tool).run({"prompt": "p"}, "/x", 400, clock)
+        self.assertEqual((res.status, res.reason), (UNAVAILABLE, "desktop_reserved"))
+        self.assertNotIn(("research-lease", "acquire"), sc.commands())
+
+    def test_lane_busy_and_wrapper_missing(self):
+        clock = FakeClock()
+        res = self.adapter(LeaseScript(clock, probe=SIGNED_IN, lease_ok=False), clock).run({"prompt": "p"}, "/x", 400, clock)
         self.assertEqual((res.status, res.reason), (UNAVAILABLE, "lane_unavailable"))
         a = research.GeminiDeepResearchAdapter(self.ENTRY, runner=lambda *x, **k: self.fail("ran"), which=lambda n: None)
         self.assertEqual(a.run({"prompt": "p"}, "/x", 400, clock).reason, "not_installed")
 
-    def test_signed_in_runs_submit_wait_and_export_into_sources(self):
+    def test_a_report_gives_candidates_only_each_fetched_and_verified(self):
         clock = FakeClock()
-        links = [{"href": "https://www.theverge.com/2026/a-story", "text": "The Verge", "ctx": "Apple agreed to pay about a billion a year [The Verge]."},
-                 {"href": "https://gemini.google.com/app", "text": "x", "ctx": "ignored google link that is not a source at all"},
-                 {"href": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/ABC", "text": "r", "ctx": "A redirect link the gate must reject."},
-                 {"href": "https://www.theverge.com/2026/a-story#again", "text": "dup", "ctx": "same page again, same canonical url"}]
-        sc = DeepResearchScript(clock, probe=SIGNED_IN, states=[{"start": True}, {"working": True}, {"working": True}, {"done": True}],
-                                report={"text": "R" * 100, "links": links})
-        res = self.adapter(sc, clock).run({"prompt": "p"}, "/x", 600, clock)
+        links = [{"href": "https://www.theverge.com/2026/a-story", "text": "The Verge", "ctx": "Apple agreed to pay about a billion a year."},
+                 {"href": "https://gemini.google.com/app", "text": "x"},
+                 {"href": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/ABC", "text": "r"},
+                 {"href": "http://10.0.0.5/secret", "text": "internal"},
+                 {"href": "https://www.theverge.com/2026/a-story#again", "text": "dup"}]
+        sc = LeaseScript(clock, probe=SIGNED_IN, report={"text": "THE MODEL SAID: Apple will pay ten billion", "links": links})
+        fetch = FakeFetch()
+        res = self.adapter(sc, clock, fetch).run({"prompt": "p"}, "/x", 600, clock)
         self.assertEqual(res.status, OK, res.detail)
-        self.assertEqual([s["url"] for s in res.sources][0], "https://www.theverge.com/2026/a-story")
-        self.assertEqual(len(res.sources), 2)  # the Google link is dropped, the redirect link is kept for the gate to reject
-        self.assertEqual(clock() - 1000.0, 15.0 * 3)  # three polls before done
+        self.only_the_wrapper(sc)
         self.assertTrue(self.released(sc))
-        self.assertTrue(any(c[0] == "agent-browser" and c[1][2] == "eval" and c[1][3] == research.JS_CLICK_START for c in sc.calls))
-        cfg = config()
-        out = research.run_chain(cfg, REQ, "/x", 600, pairs(cfg, self.adapter(DeepResearchScript(FakeClock(), probe=SIGNED_IN,
-                                 states=[{"done": True}], report={"text": "", "links": links}), clock), FakeAdapter("fleet_research", clock)),
-                                 clock=clock)
-        self.assertEqual([r["reasons"] for r in out["rejected"]], [["redirect_url"]])
+        self.assertEqual([s["url"] for s in res.sources], ["https://www.theverge.com/2026/a-story"])
+        self.assertNotIn("10.0.0.5", " ".join(fetch.calls))  # the internal address was never requested
+        self.assertNotIn("vertexaisearch", " ".join(fetch.calls))
+        s = res.sources[0]
+        self.assertNotIn("THE MODEL SAID", s["quote"])  # report text is never a quote
+        self.assertIn(research.norm_ws(s["quote"]), research.norm_ws(s["snapshot"]["text"]))
+        self.assertEqual(research.validate_source(s), [])
 
-    def test_not_finished_inside_the_sub_budget_is_a_timeout_with_cleanup(self):
+    def test_a_command_that_times_out_is_a_timeout_and_still_releases(self):
         clock = FakeClock()
-        sc = DeepResearchScript(clock, probe=SIGNED_IN, states=[{"working": True}] * 1000)
-        res = self.adapter(sc, clock).run({"prompt": "p"}, "/x", 100, clock)
-        self.assertEqual(res.status, TIMEOUT)
-        self.assertLessEqual(clock() - 1000.0, 100.0)
-        self.assertTrue(self.released(sc))
-
-    def test_process_timeout_inside_a_command_is_a_timeout_and_still_releases(self):
-        clock = FakeClock()
-        sc = DeepResearchScript(clock, probe=SIGNED_OUT)
+        sc = LeaseScript(clock, probe=SIGNED_OUT)
 
         def hanging(argv, t, env=None, **kw):
-            if os.path.basename(argv[0]) == "agent-browser" and argv[3] == "open":
+            if len(argv) > 1 and argv[1] == "open":
                 raise procutil.ProcTimeout("t")
             return sc(argv, t, env)
-        res = research.GeminiDeepResearchAdapter(self.ENTRY, runner=hanging, which=which_all, sleep=clock.advance, reserve=6).run(
-            {"prompt": "p"}, "/x", 400, clock)
+        res = research.GeminiDeepResearchAdapter(self.ENTRY, runner=hanging, which=which_all).run({"prompt": "p"}, "/x", 400, clock)
         self.assertEqual(res.status, TIMEOUT)
-        self.assertTrue(any(c[0] == "research-lease" and c[1][0] == "release" for c in sc.calls))
+        self.assertTrue(self.released(sc))
 
-    def test_selectors_that_do_not_match_are_an_error_not_a_hang(self):
-        clock = FakeClock()
-        sc = DeepResearchScript(clock, probe=SIGNED_IN, fail_step="select")
-        res = self.adapter(sc, clock).run({"prompt": "p"}, "/x", 400, clock)
-        self.assertEqual(res.status, ERROR)
+    def test_no_direct_browser_path_exists_in_the_module(self):
+        with open(research.__file__.replace(".pyc", ".py")) as fh:
+            code = "\n".join(l for l in fh.read().splitlines() if not l.lstrip().startswith("#"))
+        for needle in ("agent-browser", "agent_browser", "JS_PROBE", "JS_SUBMIT", "Runtime.evaluate", "remote-debugging"):
+            self.assertNotIn(needle, code, needle)
 
 
 class StageWiring(TmpCase):
@@ -760,7 +862,7 @@ class StageWiring(TmpCase):
         p = os.path.join(self.pkg, research.SOURCES_REL)
         with open(p) as fh:
             doc = json.load(fh)
-        doc["sources"].append(dict(srcs(1, 1, "z")[0], id="S7"))  # a source slipped in after the gate
+        doc["sources"][0]["title"] = "retitled after the gate"
         put(p, json.dumps(doc))
         with self.assertRaises(runner.GateRefused) as cm:
             seed.assert_inputs_ready("write_v1")
@@ -768,6 +870,27 @@ class StageWiring(TmpCase):
         self.assertEqual(self.dry(only="write_v1").run()["status"], "failed")
         self.assertEqual(self.stage_runner("research_gate", dr, fl).run()["status"], "ok")  # re-gating binds the new hash
         seed.assert_inputs_ready("write_v1")
+        # a source slipped in without a stored snapshot fails the gate
+        doc["sources"].append(dict(srcs(1, 1, "z")[0], id="S7"))
+        put(p, json.dumps(doc))
+        self.assertEqual(self.stage_runner("research_gate", dr, fl).run()["status"], "failed")
+        self.assertIn("snapshot_unreadable", [x for x in log_rows(self.pkg) if x["stage"] == "research_gate"][-1]["extra"]["reasons"])
+        with self.assertRaises(runner.GateRefused):
+            seed.assert_inputs_ready("write_v1")
+
+    def test_a_snapshot_edited_after_the_gate_is_refused(self):
+        dr, fl = self.adapters(dict(status=UNAVAILABLE, reason="signed_out"), dict(status=OK, spend=1, sources=srcs(6, 3, "f")))
+        self.go(dr, fl)
+        seed = self.dry(only="strategy_brief")
+        seed.assert_inputs_ready("strategy_brief")
+        with open(os.path.join(self.pkg, research.SOURCES_REL)) as fh:
+            snap = json.load(fh)["sources"][0]["snapshot"]
+        with open(os.path.join(self.pkg, snap["file"]), "a") as fh:
+            fh.write("a forged paragraph added to the stored page\n")
+        with self.assertRaises(runner.GateRefused):
+            seed.assert_inputs_ready("strategy_brief")
+        rep = research.gate_package(self.pkg, research.load_config(self.cfg_path))
+        self.assertIn("snapshot_hash_mismatch", rep["reasons"])
 
     def test_a_report_edited_to_look_ok_does_not_pass(self):
         dr, fl = self.adapters(dict(status=UNAVAILABLE, reason="signed_out"), dict(status=OK, spend=1, sources=srcs(2, 1, "f")))
@@ -808,7 +931,7 @@ class StageWiring(TmpCase):
 
 
 class CitedSources(TmpCase):
-    ALLOWED = "https://dry0.invalid/item/0"
+    ALLOWED = "https://dry0-example.com/item/0"
 
     def article(self, *links):
         return LONG + "\n" + "\n".join("See [source](%s) for that claim." % u for u in links) + "\n"
@@ -818,7 +941,7 @@ class CitedSources(TmpCase):
         return self.dry(only="write_v1", fake_texts={"write_v1": text}, **kw).run()
 
     def test_a_draft_that_cites_only_gated_sources_and_the_video_page_passes(self):
-        res = self.write(self.article(self.ALLOWED, "https://www.youtube.com/watch?v=FAKEVIDEO01", "https://dry1.invalid/item/1/"))
+        res = self.write(self.article(self.ALLOWED, "https://www.youtube.com/watch?v=FAKEVIDEO01", "https://dry1-example.com/item/1/"))
         self.assertEqual(res["status"], "ok", res)
         with open(os.path.join(self.pkg, "evals", "sources-cited.json")) as fh:
             rep = json.load(fh)
@@ -845,7 +968,7 @@ class CitedSources(TmpCase):
         self.assertNotIn("hidden.example.net", row["reason"])  # comments count on neither side, same as links_retained
 
     def test_a_url_with_a_changed_path_case_is_an_invented_source(self):
-        res = self.write(self.article("https://dry0.invalid/ITEM/0"))
+        res = self.write(self.article("https://dry0-example.com/ITEM/0"))
         self.assertEqual(res["status"], "failed")
 
     def test_the_writer_prompt_lists_the_gated_sources_only(self):
@@ -860,21 +983,125 @@ class CitedSources(TmpCase):
         from unittest import mock
         with mock.patch.object(bodies, "fill", spy):
             self.dry(only="write_v1", fake_texts={"write_v1": self.article(self.ALLOWED)}).run()
-        self.assertTrue(seen and "[S1] https://dry0.invalid/item/0" in seen[0])
+        self.assertTrue(seen and "[S1] https://dry0-example.com/item/0" in seen[0])
         self.assertNotIn("invented", seen[0])
 
 
+class OnlyGatedSourcesAreLinkable(TmpCase):
+    """M3: the allowed link set is the accepted entries of the gated sources file, bound to its hash, and nothing else in the
+    package: not the rejected list, not research/* notes, not the claim ledger, not the brief."""
+    GOOD = "https://dry0-example.com/item/0"
+    REJECTED = "https://www.google.com/search?q=evil"
+    LEDGER_ONLY = "https://invented.example.org/made-up"
+
+    def article(self, *links):
+        return LONG + "\n" + "\n".join("See [source](%s) for that claim." % u for u in links) + "\n"
+
+    def put_rel(self, rel, text):
+        path = os.path.join(self.pkg, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        put(path, text)
+
+    def seeded(self):
+        seed_inputs(self.pkg)
+        self.put_rel("research/fleet-runs/r/ledger.jsonl", json.dumps({"url": "https://ledgerrow.example.net/x"}) + "\n")
+        put(os.path.join(self.pkg, "evals", "research-rejected.json"), json.dumps({"rejected": [{"url": self.REJECTED, "reasons": ["search_result_url"]},
+                                                                                                   {"url": "https://bit.ly/abc", "reasons": ["redirect_url"]}]}))
+        put(os.path.join(self.pkg, "claim-ledger.yaml"), "- id: c1\n  support: %s\n" % self.LEDGER_ONLY)
+        put(os.path.join(self.pkg, "brief.yaml"), "sources: %s\n" % self.LEDGER_ONLY)
+        put(os.path.join(self.pkg, "research", "notes.md"), "see %s and %s\n" % (self.REJECTED, self.LEDGER_ONLY))
+
+    def test_allowed_urls_are_the_gated_entries_and_the_video_page_only(self):
+        self.seeded()
+        allowed = research.allowed_source_urls(self.pkg)
+        self.assertIn(self.GOOD, allowed)
+        self.assertIn("https://www.youtube.com/watch?v=FAKEVIDEO01", allowed)
+        for url in (self.REJECTED, self.LEDGER_ONLY, "https://bit.ly/abc", "https://ledgerrow.example.net/x"):
+            self.assertNotIn(url, allowed)
+        from article_orchestrator import rounds
+        urls, strict = rounds.link_allowlist(self.pkg)
+        self.assertTrue(strict)
+        self.assertEqual(urls, allowed)
+        self.assertIn(self.LEDGER_ONLY, rounds.legacy_source_urls(self.pkg))  # what the old, looser list would have allowed
+
+    def test_the_allowed_set_is_bound_to_the_gate_and_the_file_hash(self):
+        self.seeded()
+        self.assertIn(self.GOOD, research.allowed_source_urls(self.pkg))
+        p = os.path.join(self.pkg, research.SOURCES_REL)
+        with open(p) as fh:
+            doc = json.load(fh)
+        doc["sources"].append(dict(doc["sources"][0], id="S99", url="https://slipped-in.example.net/x"))
+        put(p, json.dumps(doc))
+        allowed = research.allowed_source_urls(self.pkg)  # the file no longer matches its gate report: nothing is a source
+        self.assertNotIn("https://slipped-in.example.net/x", allowed)
+        self.assertNotIn(self.GOOD, allowed)
+        self.assertEqual(allowed, ["https://www.youtube.com/watch?v=FAKEVIDEO01"])
+
+    def test_write_v1_rejects_a_rejected_list_url_and_a_ledger_only_url(self):
+        for bad in (self.REJECTED, self.LEDGER_ONLY, "https://bit.ly/abc"):
+            self.setUp()
+            self.seeded()
+            res = self.dry(only="write_v1", fake_texts={"write_v1": self.article(self.GOOD, bad)}).run()
+            self.assertEqual(res["status"], "failed", bad)
+            row = [x for x in log_rows(self.pkg) if x["stage"] == "write_v1"][-1]
+            self.assertIn("invented_sources", row["reason"])
+            self.assertIn(bad.split("?")[0], row["reason"])
+            self.assertFalse(os.path.exists(os.path.join(self.pkg, "article-v1.md")))
+
+    def test_gate_fix_that_adds_a_link_is_rejected_and_the_article_is_kept(self):
+        self.seeded()
+        fail = LONG + "[[FAIL]]\n"
+        r = self.dry(fake_texts={"write_v1": fail, "gate_fix": self.article(self.LEDGER_ONLY)})
+        summary = r.run()
+        self.assertEqual(summary["status"], "failed", summary)
+        row = [x for x in log_rows(self.pkg) if x["stage"] == "gate_fix"][-1]
+        self.assertTrue(row["reason"].startswith("invented_sources: gate_fix added 1 link(s)"), row["reason"])
+        with open(os.path.join(self.pkg, "article-v1.md")) as fh:
+            self.assertNotIn("invented.example.org", fh.read())  # the in-place article was not overwritten
+        self.assertTrue(os.path.exists(os.path.join(self.pkg, "evals", "gate-fix", "1-rejected.md")))
+        with open(os.path.join(self.pkg, "evals", "sources-cited-gate_fix.json")) as fh:
+            self.assertEqual(json.load(fh)["added_links"][0]["url"], self.LEDGER_ONLY)
+
+    def test_gate_fix_that_keeps_only_gated_links_passes(self):
+        self.seeded()
+        fail = self.article(self.GOOD) + "[[FAIL]]\n"
+        r = self.dry(fake_texts={"write_v1": fail})
+        self.assertEqual(r.run()["status"], "ok")
+        self.assertTrue(os.path.exists(os.path.join(self.pkg, "evals", "sources-cited-gate_fix.json")))
+
+    def test_the_package_gate_catches_a_link_in_the_final_draft_whatever_put_it_there(self):
+        from article_orchestrator import bodies as b
+        self.seeded()
+        with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
+            fh.write(self.article(self.GOOD, self.REJECTED))
+        ctx = type("C", (), {})()
+        ctx.pkg = self.pkg
+        ctx.path = lambda rel: os.path.join(self.pkg, rel)
+        ctx.runner = type("R", (), {"stages": {}, "log_path": "x"})()
+        res = b.package_gate(ctx)
+        self.assertIs(res["ok"], False)
+        self.assertIn("invented_sources", res["reason"])
+        self.assertIn("google.com/search", res["reason"])
+
+
 class Config(unittest.TestCase):
-    def test_shipped_config_is_valid_and_orders_deep_research_first(self):
+    def test_shipped_config_is_valid_and_ships_deep_research_disabled(self):
         cfg = research.load_config()
-        self.assertEqual([p["name"] for p in cfg["providers"]], ["gemini_deep_research", "fleet_research"])
-        self.assertEqual(cfg["providers"][0]["share"], 0.6)
-        self.assertEqual(cfg["providers"][0]["allowed_ports"], [9341])
+        self.assertEqual([p["name"] for p in cfg["providers"]], ["gemini_deep_research", "fleet_research", "web_discovery"])
+        gem = cfg["providers"][0]
+        self.assertIs(gem["enabled"], False)  # shipped disabled: the wrapper's allowlist excludes gemini.google.com
+        self.assertEqual(gem["disabled_reason"], "lease_allowlist_excludes_gemini_owner_decision_pending")
+        self.assertTrue(gem["reenable_after"])
+        for pinned in ("lane", "allowed_ports", "app_url"):
+            self.assertNotIn(pinned, gem)  # pinned in code, not config
+        self.assertEqual(cfg["gate"], {"min_sources": 20, "min_domains": 8, "min_quote_chars": 20})  # default minimums unchanged
+        shares = [p.get("share") for p in cfg["providers"]]
+        self.assertEqual(shares[1], 0.4)
         self.assertGreaterEqual(cfg["gate"]["min_sources"], 20)
         # the stage timeout leaves the cap plus a margin
         st = runner.load_graph()["stages"]["research"]
         self.assertGreaterEqual(st["timeout_s"], cfg["research_cap_seconds"] + 30)
-        self.assertEqual(research.build_adapters(cfg)[0][0]["name"], "gemini_deep_research")
+        self.assertEqual([e["name"] for e, _ in research.build_adapters(cfg)], ["gemini_deep_research", "fleet_research", "web_discovery"])
 
     def test_bad_config_is_rejected(self):
         for mutate in (lambda c: c.update(research_cap_seconds=0), lambda c: c["gate"].update(min_sources=0),

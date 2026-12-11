@@ -30,7 +30,7 @@ METADATA_REL = "sources/youtube/metadata.json"
 GATE_REL = "evals/intake-gate.json"
 PICK_REL = "sources/pick.json"
 WORK_REL = "sources/.intake-work"
-VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}\Z")  # \Z: "$" would also accept a trailing newline
 ENV_KEEP = ("PATH", "HOME", "LANG", "TMPDIR")
 STOPWORDS = frozenset("the of and to a in is that it for on was with as are this be at by have from or not but they you we "
                       "he she his her their our an so if what when which who how about there been will would can just "
@@ -166,6 +166,8 @@ def locate(video_id, roots):
 def fetch(video_id, cfg, deadline_s, work_dir, run=None):
     """yt-dlp captions + info.json, then vtt2md.py. Returns (transcript text, metadata dict). Raises IntakeError."""
     run = run or procutil.run_group
+    if not isinstance(video_id, str) or not VIDEO_ID_RE.match(video_id):  # before any command line is built
+        raise IntakeError("no_pick", "video id %r does not match %s" % (str(video_id)[:20], VIDEO_ID_RE.pattern))
     yt = _first_existing(cfg.get("yt_dlp_candidates"))
     v2m = _first_existing(cfg.get("vtt2md_candidates"), which=False)
     if not yt:
@@ -175,7 +177,7 @@ def fetch(video_id, cfg, deadline_s, work_dir, run=None):
     os.makedirs(work_dir, exist_ok=True)
     url = "https://www.youtube.com/watch?v=%s" % video_id
     argv = [yt, "--skip-download", "--no-playlist", "--write-subs", "--write-auto-subs", "--sub-langs", "en",
-            "--sub-format", "vtt", "--write-info-json", "-o", os.path.join(work_dir, "%(id)s"), url]
+            "--sub-format", "vtt", "--write-info-json", "-o", os.path.join(work_dir, "%(id)s"), "--", url]
     try:
         rc, out, err = run(argv, min(deadline_s, cfg["fetch_timeout_s"]), env=_env())
     except procutil.ProcTimeout:
@@ -193,8 +195,8 @@ def fetch(video_id, cfg, deadline_s, work_dir, run=None):
     if not meta["language"]:
         meta["language"] = "en"  # an English track was requested and found
     out_md = os.path.join(work_dir, "transcript.md")
-    argv = [sys.executable, v2m, os.path.join(work_dir, vtts[0]), out_md, "--title", meta["title"],
-            "--url", meta["webpage_url"], "--id", video_id]
+    argv = [sys.executable, v2m, os.path.join(work_dir, vtts[0]), out_md, "--title=" + meta["title"],
+            "--url=" + meta["webpage_url"], "--id=" + video_id]
     try:
         rc, out, err = run(argv, 60, env=_env())
     except procutil.ProcTimeout:
