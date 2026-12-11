@@ -20,3 +20,7 @@ Run it where the data lives (the Mac mini), from a copy of the script outside th
 - Subagent sessions are linked through `sessions.parent_session_id`. Parent totals do not include them when the parent is smaller than the sum of its children in any dimension (checked on Dec 7 and Nov 23 runs); otherwise both totals are reported as unproven.
 
 Tests: `npm run test:stage-report`, also run by `npm run test:unit` through `src/lib/__tests__/stage-report.test.ts`.
+
+## Stage log first
+
+If the package has `evals/stage-log.jsonl` (written by `scripts/article_orchestrator`), the report uses it as the first source for stage times and tokens (`token_source: stage_log`) and `--state-db` / `--claude-projects` are not needed. Stages are keyed by stage-log id with a `compare_id` that maps to the marker ids above (`hero_image` to `video_hero`, `judge` to `review_v1`, `revise` to `revise_v2`, `verify_score` to `review_v2`), so an old and a new run can sit in one comparison. Usage a provider did not report stays null with its reason.

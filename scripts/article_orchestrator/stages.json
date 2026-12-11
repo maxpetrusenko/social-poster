@@ -1,0 +1,20 @@
+{
+  "_doc": "Stage graph as data. needs = dependencies; timeout_s = hard cap per attempt (process group killed); kind = code | model; role = key in roles.json (model stages); outputs = files (globs relative to the package dir) that must exist after the stage, same paths as scripts/stage-report.markers.json where a marker exists; fallback = null, a stage id (alternate body run in place) or a provider list from roles.json; on_timeout = fallback | fail. fallback_only = true keeps a stage out of the schedule (it only runs as another stage's fallback). trigger = this stage only runs as the repair for the named stage (never scheduled on its own), max_runs is capped at 2 in code. regate = after this stage succeeds the named gate stage is run again for the new article text. Gate rule (code, not graph): judge, taste and verifier model stages never start unless the newest pre_review_gate row for the current article hash is ok.",
+  "version": 1,
+  "stages": {
+    "pick": {"needs": [], "timeout_s": 120, "kind": "code", "outputs": ["sources/pick.json"], "fallback": null, "on_timeout": "fail"},
+    "intake": {"needs": ["pick"], "timeout_s": 300, "kind": "code", "outputs": ["sources/youtube/metadata.json", "sources/youtube/transcript.md"], "fallback": null, "on_timeout": "fail"},
+    "research": {"needs": ["pick"], "timeout_s": 900, "kind": "code", "outputs": ["research/batch*.json"], "fallback": null, "on_timeout": "fail"},
+    "hero_brief": {"needs": ["pick"], "timeout_s": 240, "kind": "model", "role": "writer", "outputs": ["assets/hero-brief.md"], "fallback": ["hermes_deepseek"], "on_timeout": "fallback"},
+    "strategy_brief": {"needs": ["intake", "research"], "timeout_s": 300, "kind": "model", "role": "writer", "prompt": "prompts/strategy_brief.txt", "outputs": ["brief.yaml", "claim-ledger.yaml"], "fallback": ["hermes_deepseek"], "on_timeout": "fallback"},
+    "write_v1": {"needs": ["strategy_brief"], "timeout_s": 600, "kind": "model", "role": "writer", "prompt": "prompts/write_v1.txt", "outputs": ["article-v1.md"], "fallback": ["hermes_deepseek"], "on_timeout": "fallback"},
+    "pre_review_gate": {"needs": ["write_v1"], "timeout_s": 120, "kind": "code", "outputs": ["evals/pre-review-gate.json"], "fallback": null, "on_timeout": "fail"},
+    "gate_fix": {"needs": ["write_v1"], "trigger": "pre_review_gate", "max_runs": 2, "timeout_s": 300, "kind": "model", "role": "writer", "prompt": "prompts/gate_fix.txt", "outputs": [], "fallback": ["hermes_deepseek"], "on_timeout": "fallback"},
+    "judge": {"needs": ["pre_review_gate"], "timeout_s": 300, "kind": "model", "role": "judge", "outputs": ["evals/review-v1-raw.txt"], "fallback": ["hermes_gemini"], "on_timeout": "fallback"},
+    "hero_image": {"needs": ["pre_review_gate", "hero_brief"], "timeout_s": 300, "kind": "code", "outputs": ["assets/hero.jpg"], "fallback": null, "on_timeout": "fail"},
+    "revise": {"needs": ["judge"], "regate": "pre_review_gate", "timeout_s": 600, "kind": "model", "role": "writer", "outputs": ["article-v2.md"], "fallback": ["hermes_deepseek"], "on_timeout": "fallback"},
+    "verify_score": {"needs": ["revise"], "timeout_s": 300, "kind": "model", "role": "verifier", "outputs": ["evals/rating-v2.json"], "fallback": ["claude_opus"], "on_timeout": "fallback"},
+    "package_gate": {"needs": ["verify_score", "hero_image"], "timeout_s": 120, "kind": "code", "outputs": ["evals/gate-pass.json"], "fallback": null, "on_timeout": "fail"},
+    "preview": {"needs": ["package_gate"], "off_in_shadow": true, "timeout_s": 600, "kind": "code", "outputs": ["version.json"], "fallback": null, "on_timeout": "fail"}
+  }
+}

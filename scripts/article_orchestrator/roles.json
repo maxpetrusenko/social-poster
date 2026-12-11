@@ -1,0 +1,20 @@
+{
+  "_doc": "Roles as data. Each role is an ordered provider list; the first enabled provider runs, QuotaExceeded or AuthRequired moves to the next one. kind claude_cli = `claude -p --output-format json` (usage from the JSON envelope); kind exec = any command: argv templates with {prompt_file} {prompt} {model} {usage_file}, prompt_via stdin|file|arg, optional usage_file (Hermes --usage-file JSON). family is what the independence check compares (writer family must differ from judge and verifier family). enabled false = not proven today (route-probe 2026-12-11, judge pilot route inventory). Subscription routes only: the runner refuses a provider call if ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY is set; DEEPSEEK_API_KEY is only passed to a provider named deepseek.",
+  "version": 1,
+  "providers": {
+    "claude_opus": {"kind": "claude_cli", "model": "opus", "family": "claude", "enabled": true, "proof": "claude -p opus 3 s on mini, 7 s on pro"},
+    "claude_sonnet": {"kind": "claude_cli", "model": "sonnet", "family": "claude", "enabled": true, "proof": "claude -p sonnet 2 s on mini"},
+    "hermes_gpt": {"kind": "exec", "model": "gpt-5.6-terra", "family": "gpt", "enabled": true, "prompt_via": "arg", "cmd": ["hermes", "-z", "{prompt}", "--ignore-user-config", "--provider", "openai-codex", "-m", "{model}", "--usage-file", "{usage_file}"], "proof": "pilot route inventory: 8 s on mini, Hermes OAuth pool"},
+    "hermes_gemini": {"kind": "exec", "model": "gemini-4-hydrogen", "family": "gemini", "enabled": true, "prompt_via": "arg", "cmd": ["hermes", "-z", "{prompt}", "--ignore-user-config", "--provider", "google-ai-ultra", "-m", "{model}", "--usage-file", "{usage_file}"], "proof": "pilot route inventory: 23 s on mini, Google AI Ultra OAuth"},
+    "hermes_deepseek": {"kind": "exec", "model": "deepseek-flash", "family": "deepseek", "enabled": true, "prompt_via": "arg", "cmd": ["hermes", "-z", "{prompt}", "--ignore-user-config", "--provider", "deepseek", "-m", "{model}", "--usage-file", "{usage_file}"], "proof": "pilot route inventory: 4 s on mini; the allowed paid backup"},
+    "codex_cli": {"kind": "exec", "model": "gpt-5.6-luna", "family": "gpt", "enabled": false, "prompt_via": "stdin", "cmd": ["codex", "exec", "--skip-git-repo-check", "-s", "read-only", "-m", "{model}", "-"], "proof": "UNPROVEN: mini not logged in, pro usage limit until 2027-01-09"},
+    "agy": {"kind": "exec", "model": "gemini-4-neon", "family": "gemini", "enabled": false, "prompt_via": "arg", "cmd": ["agy", "-p", "{prompt}", "--model", "{model}", "--output-format", "text"], "proof": "UNPROVEN: pro TLS error, mini auth required, Antigravity quota out until about 2026-12-15"},
+    "gemini_cli": {"kind": "exec", "model": "gemini-3.5-flash", "family": "gemini", "enabled": false, "prompt_via": "arg", "cmd": ["gemini", "-m", "{model}", "--skip-trust", "-p", "{prompt}"], "proof": "UNPROVEN: -p hangs on pro, not installed on mini"}
+  },
+  "roles": {
+    "writer": ["hermes_gpt", "hermes_deepseek", "claude_sonnet"],
+    "judge": ["claude_opus", "hermes_gemini", "codex_cli", "agy"],
+    "taste": ["hermes_gemini", "claude_opus", "gemini_cli"],
+    "verifier": ["hermes_deepseek", "claude_opus"]
+  }
+}

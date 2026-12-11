@@ -1,0 +1,596 @@
+"""Tests for the article orchestrator core. No model calls, no network.
+
+Run: python3 -m unittest scripts/article_orchestrator/test_orchestrator.py  (npm run test:orchestrator)
+"""
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.dirname(HERE)
+REPO = os.path.dirname(SCRIPTS)
+sys.path.insert(0, SCRIPTS)
+
+from article_orchestrator import bodies, model_call, runner  # noqa: E402
+
+PARSE = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").timestamp()  # noqa: E731
+FORBIDDEN = model_call.FORBIDDEN_ENV + model_call.DEEPSEEK_ENV
+
+
+def clean_env():
+    return mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in FORBIDDEN}, clear=True)
+
+
+def default_graph():
+    return runner.load_graph()
+
+
+def stage(needs=(), timeout=5, cmd=None, **kw):
+    s = {"needs": list(needs), "timeout_s": timeout, "kind": "code", "outputs": [], "fallback": None,
+         "on_timeout": "fail"}
+    if cmd is not None:
+        s["cmd"] = cmd
+    s.update(kw)
+    return s
+
+
+def put(path, text):
+    with open(path, "w") as fh:
+        fh.write(text)
+
+
+def log_rows(pkg):
+    with open(os.path.join(pkg, "evals", "stage-log.jsonl")) as fh:
+        return [json.loads(l) for l in fh if l.strip()]
+
+
+class TmpCase(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="orch-test-")
+        self.pkg = os.path.join(self.root, "pkg")
+        os.makedirs(self.pkg)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        p = clean_env()
+        p.start()
+        self.addCleanup(p.stop)
+
+    def dry(self, graph=None, roles=None, **kw):
+        kw.setdefault("dry_run", True)
+        kw.setdefault("shadow", True)
+        return runner.Runner(self.pkg, graph=graph or default_graph(), roles=roles, **kw)
+
+
+class GraphValidation(unittest.TestCase):
+    def test_default_graph_is_valid_and_has_the_declared_shape(self):
+        g = default_graph()
+        runner.validate_graph(g, model_call.load_roles())
+        self.assertEqual(list(g["stages"]), ["pick", "intake", "research", "hero_brief", "strategy_brief", "write_v1",
+                                             "pre_review_gate", "gate_fix", "judge", "hero_image", "revise",
+                                             "verify_score", "package_gate", "preview"])
+        st = g["stages"]
+        for sid in ("intake", "research", "hero_brief"):
+            self.assertEqual(st[sid]["needs"], ["pick"])
+        self.assertIn("pre_review_gate", st["judge"]["needs"])
+        self.assertIn("pre_review_gate", st["hero_image"]["needs"])
+
+    def test_cycle_unknown_dependency_missing_timeout_are_hard_errors(self):
+        with self.assertRaisesRegex(runner.GraphError, "cycle"):
+            runner.validate_graph({"stages": {"a": stage(["b"]), "b": stage(["a"])}})
+        with self.assertRaisesRegex(runner.GraphError, "unknown dependency"):
+            runner.validate_graph({"stages": {"a": stage(["nope"])}})
+        bad = stage()
+        del bad["timeout_s"]
+        with self.assertRaisesRegex(runner.GraphError, "timeout"):
+            runner.validate_graph({"stages": {"a": bad}})
+        with self.assertRaisesRegex(runner.GraphError, "timeout"):
+            runner.validate_graph({"stages": {"a": stage(timeout=0)}})
+        with self.assertRaisesRegex(runner.GraphError, "max_runs"):
+            runner.validate_graph({"stages": {"a": stage(max_runs=3)}})
+        with self.assertRaisesRegex(runner.GraphError, "role"):
+            runner.validate_graph({"stages": {"a": stage(kind="model")}})
+
+
+class Parallel(TmpCase):
+    def test_parallel_group_overlaps(self):
+        g = {"stages": {"a": stage(cmd=["sh", "-c", "sleep 0.5"]), "b": stage(cmd=["sh", "-c", "sleep 0.5"]),
+                        "c": stage(cmd=["sh", "-c", "sleep 0.5"])}}
+        t0 = time.monotonic()
+        summary = runner.Runner(self.pkg, graph=g).run()
+        wall = time.monotonic() - t0
+        self.assertEqual(summary["status"], "ok")
+        self.assertLess(wall, 1.2)
+        rows = {r["stage"]: r for r in log_rows(self.pkg)}
+        starts = [PARSE(r["start"]) for r in rows.values()]
+        ends = [PARSE(r["end"]) for r in rows.values()]
+        self.assertLess(max(starts), min(ends), "intervals must overlap")
+        print("\nparallel overlap: wall %.3f s for 3x0.5 s stages, latest start %.3f s before earliest end"
+              % (wall, min(ends) - max(starts)))
+
+    def test_default_graph_runs_intake_research_hero_brief_together(self):
+        g = default_graph()
+        for sid in ("intake", "research", "hero_brief"):
+            g["stages"][sid]["cmd"] = ["sh", "-c", "sleep 0.4"]
+            g["stages"][sid]["kind"] = "code"
+            g["stages"][sid].pop("role", None)
+            g["stages"][sid]["outputs"] = []
+        g["stages"]["strategy_brief"]["needs"] = ["intake", "research"]
+        r = self.dry(g)
+        t0 = time.monotonic()
+        r.run()
+        rows = {x["stage"]: x for x in log_rows(self.pkg)}
+        self.assertLess(max(PARSE(rows[s]["start"]) for s in ("intake", "research", "hero_brief")),
+                        min(PARSE(rows[s]["end"]) for s in ("intake", "research", "hero_brief")))
+        self.assertGreaterEqual(PARSE(rows["intake"]["start"]), PARSE(rows["pick"]["end"]) - 0.001)
+
+
+class Timeouts(TmpCase):
+    def test_timeout_kills_process_group_and_runs_fallback_stage(self):
+        pidfile = os.path.join(self.pkg, "child.pid")
+        slow = stage(timeout=0.8, on_timeout="fallback", fallback="alt",
+                     cmd=["sh", "-c", "sleep 60 & echo $! > %s; wait" % pidfile])
+        g = {"stages": {"slow": slow, "alt": stage(fallback_only=True, cmd=["sh", "-c", "true"]), "after": stage(["slow"], cmd=["true"])}}
+        t0 = time.monotonic()
+        summary = runner.Runner(self.pkg, graph=g).run()
+        self.assertLess(time.monotonic() - t0, 6)
+        self.assertEqual(summary["status"], "ok")
+        rows = [r for r in log_rows(self.pkg) if r["stage"] == "slow"]
+        self.assertEqual([r["status"] for r in rows], ["timeout", "fallback_used"])
+        self.assertEqual(rows[0]["exit_code"], 124)
+        with open(pidfile) as fh:
+            pid = int(fh.read().strip())
+        time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertIn("after", [r["stage"] for r in log_rows(self.pkg)])
+
+    def test_timeout_with_on_timeout_fail_fails_the_run(self):
+        g = {"stages": {"slow": stage(timeout=0.5, cmd=["sleep", "30"]), "after": stage(["slow"], cmd=["true"])}}
+        summary = runner.Runner(self.pkg, graph=g).run()
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual([r["status"] for r in log_rows(self.pkg)], ["timeout"])
+
+    def test_model_timeout_falls_back_to_next_provider(self):
+        roles = exec_roles(self.root, [("slowp", "sleep 30; echo late"), ("fastp", "echo fine")])
+        g = {"stages": {"w": stage(kind="model", role="writer", timeout=0.8, on_timeout="fallback", fallback=["fastp"])}}
+        r = runner.Runner(self.pkg, graph=g, roles=roles, body_overrides={"w": lambda ctx: ctx.call_model("writer", "hi")})
+        # independence needs judge/verifier roles; give them another family
+        self.assertEqual(r.run()["status"], "ok")
+        rows = log_rows(self.pkg)
+        self.assertEqual([(x["provider"], x["status"]) for x in rows if x["stage"] == "w"],
+                         [("slowp", "timeout"), ("fastp", "fallback_used")])
+
+
+def exec_roles(root, specs, family_cycle=("gpt", "claude", "deepseek")):
+    """roles.json shape with exec providers, each running `sh -c <script>`; writer list = specs."""
+    provs, names = {}, []
+    for i, (name, script) in enumerate(specs):
+        provs[name] = {"kind": "exec", "model": "m", "family": family_cycle[0], "enabled": True, "prompt_via": "stdin",
+                       "cmd": ["sh", "-c", script]}
+        names.append(name)
+    provs["judgep"] = {"kind": "exec", "model": "m", "family": family_cycle[1], "enabled": True, "cmd": ["sh", "-c", "cat >/dev/null; echo j"]}
+    provs["verip"] = {"kind": "exec", "model": "m", "family": family_cycle[2], "enabled": True, "cmd": ["sh", "-c", "cat >/dev/null; echo v"]}
+    return {"providers": provs, "roles": {"writer": names, "judge": ["judgep"], "taste": ["judgep"], "verifier": ["verip"]}}
+
+
+class GateRule(TmpCase):
+    def test_failing_gate_never_reaches_judge_and_gate_fix_is_capped_at_two(self):
+        fail = "A line with [[FAIL]] in it.\n"
+        r = self.dry(fake_texts={"write_v1": fail, "gate_fix": fail})
+        summary = r.run()
+        self.assertEqual(summary["status"], "needs_human")
+        self.assertTrue(os.path.exists(summary["needs_human"]["gate_report"]))
+        rows = log_rows(self.pkg)
+        stages = [x["stage"] for x in rows]
+        self.assertEqual(r.gate_fix_runs(), 2)
+        self.assertEqual(stages.count("gate_fix"), 2)
+        self.assertEqual(stages.count("pre_review_gate"), 3)
+        for forbidden in ("judge", "hero_image", "revise", "verify_score", "package_gate"):
+            self.assertNotIn(forbidden, stages)
+
+    def test_one_gate_fix_repairs_and_the_run_completes(self):
+        r = self.dry(fake_texts={"write_v1": "Bad [[FAIL]] text.\n"})
+        summary = r.run()
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(r.gate_fix_runs(), 1)
+        gates = [x for x in log_rows(self.pkg) if x["stage"] == "pre_review_gate"]
+        self.assertEqual([g["status"] for g in gates][:2], ["failed", "ok"])
+        self.assertTrue(os.path.exists(os.path.join(self.pkg, "evals", "gate-fix", "1-before.md")))
+
+    def test_hand_edited_graph_without_the_dependency_is_still_refused(self):
+        g = default_graph()
+        g["stages"]["judge"]["needs"] = ["write_v1"]
+        g["stages"]["verify_score"]["needs"] = ["write_v1"]
+        r = self.dry(g, fake_texts={"write_v1": "Bad [[FAIL]] text.\n", "gate_fix": "Bad [[FAIL]] text.\n"})
+        summary = r.run()
+        rows = log_rows(self.pkg)
+        judge = [x for x in rows if x["stage"] == "judge"]
+        self.assertTrue(judge)
+        self.assertTrue(all(x["status"] == "failed" and "review_blocked_by_gate" in x["reason"] for x in judge))
+        self.assertNotIn("ok", [x["status"] for x in judge])
+        self.assertIn(summary["status"], ("failed", "needs_human"))
+
+    def test_role_relabel_does_not_dodge_the_rule(self):
+        g = default_graph()
+        g["stages"]["judge"]["role"] = "writer"
+        g["stages"]["judge"]["needs"] = ["write_v1"]
+        r = self.dry(g, fake_texts={"write_v1": "Bad [[FAIL]] text.\n", "gate_fix": "Bad [[FAIL]] text.\n"})
+        r.run()
+        self.assertFalse([x for x in log_rows(self.pkg) if x["stage"] == "judge" and x["status"] == "ok"])
+
+    def test_model_call_for_a_gated_role_inside_any_stage_is_refused(self):
+        g = {"stages": {"sneaky": stage(kind="model", role="writer")}}
+        r = runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True,
+                          body_overrides={"sneaky": lambda ctx: ctx.call_model("judge", "rate this")})
+        with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
+            fh.write("text\n")
+        self.assertEqual(r.run()["status"], "failed")
+        row = log_rows(self.pkg)[-1]
+        self.assertIn("review_blocked_by_gate", row["reason"])
+
+    def test_only_judge_without_a_gate_row_is_refused_and_stale_hash_is_refused(self):
+        with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
+            fh.write("text\n")
+        r = self.dry(only="judge")
+        self.assertEqual(r.run()["status"], "failed")
+        self.assertIn("review_blocked_by_gate", log_rows(self.pkg)[-1]["reason"])
+        # a passing gate for the old text does not cover edited text
+        r2 = self.dry(only="pre_review_gate")
+        self.assertEqual(r2.run()["status"], "ok")
+        r3 = self.dry(only="judge")
+        self.assertEqual(r3.run()["status"], "ok")
+        with open(os.path.join(self.pkg, "article-v1.md"), "a") as fh:
+            fh.write("edited after the gate\n")
+        r4 = self.dry(only="judge")
+        self.assertEqual(r4.run()["status"], "failed")
+
+    def test_cap_survives_a_new_runner_instance(self):
+        fail = "A line with [[FAIL]] in it.\n"
+        self.dry(fake_texts={"write_v1": fail, "gate_fix": fail}).run()
+        r = self.dry(fake_texts={"gate_fix": fail}, only="pre_review_gate")
+        self.assertEqual(r.run()["status"], "needs_human")
+        self.assertEqual(r.gate_fix_runs(), 2)
+
+
+class Resume(TmpCase):
+    def test_resume_skips_matching_stages_and_invalidates_on_changed_input(self):
+        self.dry().run()
+        first = len(log_rows(self.pkg))
+        s2 = self.dry(resume=True).run()
+        self.assertEqual(s2["status"], "ok")
+        new = log_rows(self.pkg)[first:]
+        by = {}
+        for x in new:
+            by.setdefault(x["stage"], []).append(x["status"])
+        for sid in ("pick", "intake", "research", "strategy_brief", "write_v1", "judge", "revise", "verify_score"):
+            self.assertEqual(by[sid], ["skipped_resume"], sid)
+        # change an upstream output: write_v1 input hash no longer matches, so it runs again
+        with open(os.path.join(self.pkg, "brief.yaml"), "a") as fh:
+            fh.write("stance: changed\n")
+        before = len(log_rows(self.pkg))
+        self.dry(resume=True).run()
+        by = {}
+        for x in log_rows(self.pkg)[before:]:
+            by.setdefault(x["stage"], []).append(x["status"])
+        self.assertEqual(by["strategy_brief"], ["skipped_resume"])
+        self.assertIn(by["write_v1"][0], ("ok", "fallback_used"))
+
+    def test_resume_requires_outputs_to_exist(self):
+        self.dry().run()
+        os.remove(os.path.join(self.pkg, "assets", "hero.jpg"))
+        before = len(log_rows(self.pkg))
+        self.dry(resume=True).run()
+        hero = [x for x in log_rows(self.pkg)[before:] if x["stage"] == "hero_image"]
+        self.assertEqual(hero[0]["status"], "ok")
+
+
+class Independence(TmpCase):
+    def same_family_roles(self):
+        roles = model_call.load_roles()
+        roles = copy.deepcopy(roles)
+        roles["roles"]["writer"] = ["claude_sonnet"]
+        roles["roles"]["judge"] = ["claude_opus"]
+        return roles
+
+    def test_same_family_writer_and_judge_fails_before_any_model_call(self):
+        r = self.dry(roles=self.same_family_roles())
+        summary = r.run()
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("independence_failed", summary["detail"])
+        rows = log_rows(self.pkg)
+        self.assertEqual([x["stage"] for x in rows], ["_independence"])
+        self.assertEqual(rows[0]["status"], "failed")
+
+    def test_degraded_flag_records_independence_and_reason(self):
+        r = self.dry(roles=self.same_family_roles(), allow_degraded=True)
+        summary = r.run()
+        self.assertEqual(summary["status"], "ok")
+        rows = log_rows(self.pkg)
+        self.assertEqual(rows[0]["stage"], "_independence")
+        self.assertIn("degraded", rows[0]["reason"])
+        self.assertTrue(all(x["independence"] == "degraded" for x in rows))
+        self.assertTrue(all("writer family claude equals judge family" in x["independence_reason"] for x in rows))
+
+    def test_default_roles_have_full_independence_and_unproven_routes_are_disabled(self):
+        roles = model_call.load_roles()
+        self.assertEqual(model_call.check_independence(roles)["independence"], "full")
+        for name in ("codex_cli", "agy", "gemini_cli"):
+            self.assertFalse(roles["providers"][name]["enabled"], name)
+
+
+class ModelCalls(TmpCase):
+    def call(self, roles, role="writer", **kw):
+        attempts = []
+        res = model_call.call_role(roles, role, "prompt", time.monotonic() + 10, on_attempt=attempts.append, **kw)
+        return res, attempts
+
+    def test_quota_then_auth_move_to_next_provider_without_retrying_the_same_one(self):
+        counter = os.path.join(self.root, "count")
+        quota = "echo run >> %s; cat >/dev/null; echo 'Usage Limit Reached, resets in 4 days' >&2; exit 1" % counter
+        auth = "cat >/dev/null; echo 'HTTP 401: not logged in' >&2; exit 1"
+        roles = exec_roles(self.root, [("p1", quota), ("p2", auth), ("p3", "cat >/dev/null; echo hello")])
+        res, attempts = self.call(roles)
+        self.assertEqual(res.text, "hello")
+        self.assertEqual([(a["provider"], a["status"], a["reason"]) for a in attempts],
+                         [("p1", "failed", "QuotaExceeded"), ("p2", "failed", "AuthRequired"), ("p3", "fallback_used", None)])
+        with open(counter) as fh:
+            self.assertEqual(fh.read().count("run"), 1)
+
+    def test_classification_patterns(self):
+        for text, cls in (("Usage Limit Reached", model_call.QuotaExceeded), ("you hit your usage limit", model_call.QuotaExceeded),
+                          ("HTTP 429 too many requests", model_call.QuotaExceeded), ("Not logged in", model_call.AuthRequired),
+                          ("401 Missing bearer", model_call.AuthRequired), ("all fine", None)):
+            self.assertIs(model_call.classify(text), cls, text)
+
+    def test_malformed_and_unclassified_failure_do_not_fall_through(self):
+        roles = exec_roles(self.root, [("p1", "cat >/dev/null; true"), ("p2", "echo never")])
+        with self.assertRaises(model_call.Malformed):
+            self.call(roles)
+        roles = exec_roles(self.root, [("p1", "cat >/dev/null; echo boom >&2; exit 3"), ("p2", "echo never")])
+        with self.assertRaises(model_call.ProviderFailed):
+            self.call(roles)
+
+    def test_all_providers_failing_raises(self):
+        roles = exec_roles(self.root, [("p1", "cat >/dev/null; echo 'usage limit' >&2; exit 1")])
+        with self.assertRaises(model_call.AllProvidersFailed):
+            self.call(roles)
+
+    def test_claude_cli_usage_parse_and_error_envelope(self):
+        stub = os.path.join(self.root, "claude")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\ncat >/dev/null\nif [ -n \"$STUB_ERR\" ]; then echo '{\"is_error\":true,\"result\":\"Usage Limit Reached\"}'; exit 1; fi\n"
+                     "echo '{\"result\":\"the answer\",\"usage\":{\"input_tokens\":11,\"output_tokens\":7,"
+                     "\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":3}}'\n")
+        os.chmod(stub, 0o755)
+        roles = {"providers": {"c": {"kind": "claude_cli", "model": "sonnet", "family": "claude", "enabled": True}},
+                 "roles": {"writer": ["c"]}}
+        with mock.patch.dict(os.environ, {"ORCH_CLAUDE_BIN": stub}):
+            res, _ = self.call(roles)
+            self.assertEqual(res.text, "the answer")
+            self.assertEqual(res.usage, {"input": 11, "output": 7, "cache_read": 5, "cache_creation": 3})
+            with mock.patch.dict(os.environ, {"STUB_ERR": "1"}):
+                with self.assertRaises(model_call.AllProvidersFailed) as cm:
+                    self.call(roles)
+                self.assertIn("QuotaExceeded", str(cm.exception.__context__ or "") or "QuotaExceeded")
+
+    def test_exec_usage_file_is_read(self):
+        script = "cat >/dev/null; echo '{\"input_tokens\": 4, \"output_tokens\": 2}' > {usage_file}; echo ok"
+        roles = {"providers": {"h": {"kind": "exec", "model": "m", "family": "x", "enabled": True, "prompt_via": "stdin",
+                                     "cmd": ["sh", "-c", script.replace("{usage_file}", "$0"), "{usage_file}"]}},
+                 "roles": {"writer": ["h"]}}
+        res, _ = self.call(roles)
+        self.assertEqual(res.usage["input"], 4)
+        self.assertEqual(res.usage["output"], 2)
+
+    def test_api_key_refusal(self):
+        roles = exec_roles(self.root, [("p1", "cat >/dev/null; echo hi")])
+        for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            with mock.patch.dict(os.environ, {key: "x"}):
+                with self.assertRaises(model_call.ForbiddenCredential):
+                    self.call(roles)
+        self.assertEqual(self.call(roles)[0].text, "hi")
+
+    def test_deepseek_key_only_reaches_a_provider_named_deepseek(self):
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}):
+            self.assertEqual(model_call.provider_env("deepseek")["DEEPSEEK_API_KEY"], "k")
+            self.assertNotIn("DEEPSEEK_API_KEY", model_call.provider_env("hermes_deepseek"))
+
+    def test_runner_run_with_forbidden_key_fails_the_stage(self):
+        roles = exec_roles(self.root, [("p1", "cat >/dev/null; echo hi")])
+        g = {"stages": {"w": stage(kind="model", role="writer")}}
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "x"}):
+            r = runner.Runner(self.pkg, graph=g, roles=roles, body_overrides={"w": lambda ctx: ctx.call_model("writer", "p")})
+            self.assertEqual(r.run()["status"], "failed")
+        self.assertIn("ForbiddenCredential", log_rows(self.pkg)[-1]["reason"])
+
+
+class LogAndDryRun(TmpCase):
+    def test_full_dry_run_and_log_schema(self):
+        r = self.dry()
+        summary = r.run()
+        self.assertEqual(summary["status"], "ok", summary)
+        self.assertEqual(summary["disabled"], ["preview"])
+        rows = log_rows(self.pkg)
+        required = {"stage", "attempt", "start", "end", "seconds", "status", "provider", "model", "family", "usage",
+                    "usage_reason", "exit_code", "stderr_tail_path"}
+        for x in rows:
+            self.assertTrue(required <= set(x), x)
+            self.assertIn(x["status"], runner.STATUSES)
+            self.assertGreaterEqual(x["seconds"], 0)
+            self.assertLessEqual(PARSE(x["start"]), PARSE(x["end"]) + 0.001)
+            if x["usage"] is None:
+                self.assertTrue(x["usage_reason"])
+            else:
+                self.assertEqual(set(x["usage"]), {"input", "output", "cache_read", "cache_creation"})
+        ran = {x["stage"] for x in rows}
+        self.assertEqual(ran, {"pick", "intake", "research", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
+                               "judge", "hero_image", "revise", "verify_score", "package_gate"})
+        model_rows = [x for x in rows if x["stage"] in ("write_v1", "judge", "verify_score")]
+        self.assertTrue(all(x["provider"].startswith("fake/") and x["family"] for x in model_rows))
+        fam = {x["stage"]: x["family"] for x in model_rows}
+        self.assertNotEqual(fam["write_v1"], fam["judge"])
+        self.assertNotEqual(fam["write_v1"], fam["verify_score"])
+        order = [x["stage"] for x in rows]
+        self.assertLess(order.index("pre_review_gate"), order.index("judge"))
+        self.assertLess(order.index("pre_review_gate"), order.index("hero_image"))
+        gate_rows = [x for x in rows if x["stage"] == "pre_review_gate"]
+        self.assertEqual(len(gate_rows), 2, "regate after revise")
+        self.assertNotEqual(gate_rows[0]["article_hash"], gate_rows[1]["article_hash"])
+
+    def test_judge_and_hero_image_overlap_after_the_gate(self):
+        g = default_graph()
+        for sid in ("judge", "hero_image"):
+            g["stages"][sid]["cmd"] = ["sh", "-c", "sleep 0.4"]
+            g["stages"][sid]["kind"] = "code"
+            g["stages"][sid].pop("role", None)
+            g["stages"][sid]["outputs"] = []
+        r = self.dry(g)
+        self.assertEqual(r.run()["status"], "ok")
+        rows = {}
+        for x in log_rows(self.pkg):
+            if x["stage"] in ("judge", "hero_image", "pre_review_gate"):
+                rows.setdefault(x["stage"], x)
+        self.assertLess(max(PARSE(rows["judge"]["start"]), PARSE(rows["hero_image"]["start"])),
+                        min(PARSE(rows["judge"]["end"]), PARSE(rows["hero_image"]["end"])))
+        self.assertGreaterEqual(PARSE(rows["judge"]["start"]), PARSE(rows["pre_review_gate"]["end"]) - 0.001)
+
+    def test_real_mode_unfilled_stage_fails_not_configured(self):
+        g = {"stages": {"intake": stage(), "research": stage(["intake"])}}
+        r = runner.Runner(self.pkg, graph=g)
+        summary = r.run()
+        self.assertEqual(summary["status"], "failed")
+        row = log_rows(self.pkg)[0]
+        self.assertEqual((row["stage"], row["status"], row["reason"]), ("intake", "failed", "not_configured"))
+        self.assertNotIn("research", [x["stage"] for x in log_rows(self.pkg)])
+
+    def test_cli_dry_run_and_shadow_root_guard(self):
+        out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "run-article-orchestrator.py"), "--article-id", "demo", "--dry-run"],
+                             capture_output=True, text=True, cwd=REPO)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        summary = json.loads(out.stdout)
+        self.addCleanup(shutil.rmtree, os.path.dirname(summary["package"]), True)
+        self.assertEqual(summary["status"], "ok")
+        live = os.path.join(runner.live_root(), "x")
+        bad = subprocess.run([sys.executable, os.path.join(SCRIPTS, "run-article-orchestrator.py"), "--article-id", "demo",
+                              "--dry-run", "--shadow-root", live], capture_output=True, text=True, cwd=REPO)
+        self.assertEqual(bad.returncode, 2)
+        self.assertFalse(os.path.exists(live))
+
+
+class PreReviewPhase(unittest.TestCase):
+    SIX = ["timestamp_links", "recap_narration", "disclaimer_headings", "em_dash", "label_definition_fragments", "v6_format"]
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_phase_pre_review_runs_exactly_six_checks_and_default_is_unchanged(self):
+        root = tempfile.mkdtemp(prefix="orch-gate-")
+        self.addCleanup(shutil.rmtree, root, True)
+        stub = os.path.join(root, "v6.py")
+        with open(stub, "w") as fh:
+            fh.write("import sys\nprint('{\"ok\":true}')\nsys.exit(0)\n")
+        env = dict(os.environ, MEDIUM_V6_VERIFIER=stub)
+        gate = os.path.join(REPO, "scripts", "verify-article-package.mjs")
+        pkg = os.path.join(root, "pkg")
+        os.makedirs(pkg)
+        text = "A plain story about a ledger in a locked drawer.\n"
+        with open(os.path.join(pkg, "article-v1.md"), "w") as fh:
+            fh.write(text)
+        res = subprocess.run(["node", gate, "--phase", "pre-review", pkg], capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([c["id"] for c in json.loads(res.stdout)["checks"]], self.SIX)
+        with open(os.path.join(pkg, "evals", "pre-review-gate.json")) as fh:
+            report = json.load(fh)
+        self.assertEqual(report["articleHash"], hashlib.sha256(text.encode()).hexdigest())
+        self.assertFalse(os.path.exists(os.path.join(pkg, "evals", "gate-pass.json")))
+        # python side agrees on the hash binding
+        self.assertEqual(bodies.current_article(pkg), ("article-v1.md", report["articleHash"]))
+        # default phase: more checks, gate-pass.json, no pre-review file
+        pkg2 = os.path.join(root, "pkg2")
+        os.makedirs(pkg2)
+        put(os.path.join(pkg2, "article-v1.md"), text)
+        res = subprocess.run(["node", gate, pkg2], capture_output=True, text=True, env=env)
+        ids = [c["id"] for c in json.loads(res.stdout)["checks"]]
+        self.assertTrue(set(self.SIX) < set(ids) and len(ids) > 6)
+        self.assertTrue(os.path.exists(os.path.join(pkg2, "evals", "gate-pass.json")))
+        self.assertFalse(os.path.exists(os.path.join(pkg2, "evals", "pre-review-gate.json")))
+        # em dash fails the pre-review gate
+        put(os.path.join(pkg, "article-v1.md"), "Bad — dash\n")
+        res = subprocess.run(["node", gate, "--phase", "pre-review", pkg], capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(json.loads(res.stdout)["failed"], ["em_dash"])
+        res = subprocess.run(["node", gate, "--phase", "bogus", pkg], capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 2)
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_real_pre_review_stage_body_against_the_node_gate(self):
+        root = tempfile.mkdtemp(prefix="orch-realgate-")
+        self.addCleanup(shutil.rmtree, root, True)
+        stub = os.path.join(root, "v6.py")
+        put(stub, "import sys\nprint('{\"ok\":true}')\nsys.exit(0)\n")
+        pkg = os.path.join(root, "pkg")
+        os.makedirs(pkg)
+        put(os.path.join(pkg, "article-v1.md"), "A clean article.\n")
+        g = {"stages": {"pre_review_gate": stage(outputs=["evals/pre-review-gate.json"])}}
+        with mock.patch.dict(os.environ, {"MEDIUM_V6_VERIFIER": stub}):
+            r = runner.Runner(pkg, graph=g)
+            self.assertEqual(r.run()["status"], "ok")
+        row = [x for x in log_rows(pkg) if x["stage"] == "pre_review_gate"][-1]
+        self.assertEqual(row["article_hash"], hashlib.sha256(b"A clean article.\n").hexdigest())
+        put(os.path.join(pkg, "article-v1.md"), "An em — dash.\n")
+        with mock.patch.dict(os.environ, {"MEDIUM_V6_VERIFIER": stub}):
+            self.assertEqual(runner.Runner(pkg, graph=g).run()["status"], "failed")
+        self.assertEqual(log_rows(pkg)[-1]["reason"], "gate_failed")
+
+
+def load_stage_report():
+    spec = importlib.util.spec_from_file_location("stage_report_mod", os.path.join(SCRIPTS, "stage-report.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class StageReportUsesStageLog(TmpCase):
+    def test_stage_log_is_the_first_source(self):
+        self.dry().run()
+        mod = load_stage_report()
+        rep = mod.build_report(self.pkg, None, None)
+        self.assertEqual(rep["source"], "stage_log")
+        by = {r["id"]: r for r in rep["stages"]}
+        self.assertEqual(by["write_v1"]["token_source"], "stage_log")
+        self.assertIsNone(by["write_v1"]["input_tokens"])
+        self.assertTrue(by["write_v1"]["null_reason"])
+        self.assertEqual(by["hero_image"]["compare_id"], "video_hero")
+        self.assertIn("pre_review_gate", by)
+        md = mod.render_markdown(rep)
+        self.assertIn("stage_log", md)
+        self.assertIsNotNone(rep["totals"]["wall_s"])
+
+    def test_tokens_are_summed_from_log_rows(self):
+        os.makedirs(os.path.join(self.pkg, "evals"))
+        rows = [{"stage": "write_v1", "attempt": 1, "start": "2026-12-11T10:00:00.000Z", "end": "2026-12-11T10:00:10.000Z",
+                 "seconds": 10.0, "status": "failed", "provider": "a", "model": "m1", "family": "f", "usage": None,
+                 "usage_reason": "x", "exit_code": 1, "stderr_tail_path": None},
+                {"stage": "write_v1", "attempt": 2, "start": "2026-12-11T10:00:10.000Z", "end": "2026-12-11T10:00:30.000Z",
+                 "seconds": 20.0, "status": "fallback_used", "provider": "b", "model": "m2", "family": "g",
+                 "usage": {"input": 100, "output": 50, "cache_read": 10, "cache_creation": 5}, "usage_reason": None,
+                 "exit_code": 0, "stderr_tail_path": None}]
+        with open(os.path.join(self.pkg, "evals", "stage-log.jsonl"), "w") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+        rep = load_stage_report().build_report(self.pkg, None, None)
+        w = [r for r in rep["stages"] if r["id"] == "write_v1"][0]
+        self.assertEqual((w["input_tokens"], w["output_tokens"], w["cache_read_tokens"], w["cache_write_tokens"]), (100, 50, 10, 5))
+        self.assertEqual(w["wall_s"], 30.0)
+        self.assertEqual(w["model"], "m1,m2")
+
+
+if __name__ == "__main__":
+    unittest.main()

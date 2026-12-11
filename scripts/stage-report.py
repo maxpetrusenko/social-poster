@@ -8,6 +8,9 @@ plus a markdown table. Read-only on every input. Python 3 stdlib only.
   stage-report.py PKG_DIR --state-db PATH --claude-projects DIR [--session ID]
                   [--out-dir DIR] [--markers FILE]
 
+If PKG_DIR/evals/stage-log.jsonl exists (written by scripts/article_orchestrator) it is the first source for
+stage times and tokens (token_source: stage_log) and --state-db / --claude-projects are not needed.
+
 Exit 0 ok, 2 missing stage marker (lists each stage and the patterns tried),
 3 session not found or ambiguous, 4 bad input path.
 Unknown values are null and carry a reason; nothing is guessed silently.
@@ -483,11 +486,121 @@ def split_reviews(reviews, lo, hi, slack=2.0):
     return inside, outside
 
 
+
+# ---------- orchestrator stage log (first source when present) ----------
+
+# stage-log ids that differ from the marker ids above, so old and new runs line up in one comparison
+STAGE_LOG_COMPARE = {"hero_image": "video_hero", "judge": "review_v1", "revise": "revise_v2", "verify_score": "review_v2"}
+USAGE_KEYS = (("input", "input_tokens"), ("output", "output_tokens"), ("cache_read", "cache_read_tokens"),
+              ("cache_creation", "cache_write_tokens"))
+
+
+def load_stage_log(pkg_dir):
+    path = os.path.join(pkg_dir, "evals", "stage-log.jsonl")
+    if not os.path.isfile(path):
+        return None
+    rows = []
+    with open(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+    return rows or None
+
+
+def _log_ts(value):
+    if not value:
+        return None
+    for f in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return calendar.timegm(datetime.strptime(value, f).timetuple()) + (
+                datetime.strptime(value, f).microsecond / 1e6)
+        except ValueError:
+            continue
+    return None
+
+
+def report_from_stage_log(pkg_dir, log_rows):
+    groups, order = {}, []
+    for r in log_rows:
+        sid = r.get("stage")
+        if not sid or sid.startswith("_"):
+            continue
+        if sid not in groups:
+            groups[sid] = []
+            order.append(sid)
+        groups[sid].append(r)
+    rows = []
+    for sid in order:
+        g = groups[sid]
+        starts = [t for t in (_log_ts(r.get("start")) for r in g) if t is not None]
+        ends = [t for t in (_log_ts(r.get("end")) for r in g) if t is not None]
+        start, end = (min(starts) if starts else None), (max(ends) if ends else None)
+        models = []
+        for r in g:
+            if r.get("model") and r["model"] not in models:
+                models.append(r["model"])
+        with_usage = [r for r in g if isinstance(r.get("usage"), dict)]
+        row = {"id": sid, "compare_id": STAGE_LOG_COMPARE.get(sid, sid), "start": iso(start), "end": iso(end),
+               "wall_s": None if start is None or end is None else round(end - start, 1), "exclusive_s": None,
+               "model": ",".join(models) or None, "attempts": len(g), "status": g[-1].get("status"),
+               "api_calls": len(with_usage) or None, "api_calls_parent": None, "token_source": "stage_log",
+               "partial": bool(with_usage) and len(with_usage) < len([r for r in g if r.get("provider")]),
+               "notes": []}
+        for key, out in USAGE_KEYS:
+            vals = [r["usage"].get(key) for r in with_usage if r["usage"].get(key) is not None]
+            row[out] = sum(vals) if vals else None
+        if not with_usage:
+            reasons = [r.get("usage_reason") for r in g if r.get("usage_reason")]
+            row["null_reason"] = reasons[0] if reasons else "stage log rows carry no usage"
+        else:
+            row["null_reason"] = None
+        rows.append(row)
+    all_start = min((_log_ts(x.get("start")) for x in log_rows if _log_ts(x.get("start")) is not None), default=None)
+    all_end = max((_log_ts(x.get("end")) for x in log_rows if _log_ts(x.get("end")) is not None), default=None)
+    wall = None if all_start is None or all_end is None else round(all_end - all_start, 1)
+    stage_sum = round(sum(r["wall_s"] or 0 for r in rows), 1)
+    def tot(k):
+        vals = [r[k] for r in rows if r[k] is not None]
+        return sum(vals) if vals else None
+    return {"source": "stage_log", "package": os.path.abspath(pkg_dir), "generated_at": iso(time.time()),
+            "session": None, "children": [], "stages": rows,
+            "totals": {"wall_s": wall, "stage_wall_sum_s": stage_sum,
+                       "parallel_saved_s": None if wall is None else round(max(0.0, stage_sum - wall), 1),
+                       "input_tokens": tot("input_tokens"), "output_tokens": tot("output_tokens"),
+                       "cache_read_tokens": tot("cache_read_tokens"), "cache_write_tokens": tot("cache_write_tokens")},
+            "unassigned_usage": [], "out_of_window_usage": [], "warnings": [
+                "tokens are the sum of usage in stage-log rows; null where a provider reported none (see null_reason)"]}
+
+
+def render_stage_log_markdown(rep):
+    t = rep["totals"]
+    lines = ["# stage-report (stage log): %s" % os.path.basename(rep["package"]), "",
+             "Wall %s s, sum of stage spans %s s, saved by parallel groups %s s. Tokens in/out/cache_read/cache_write: %s / %s / %s / %s."
+             % (fmt(t["wall_s"]), fmt(t["stage_wall_sum_s"]), fmt(t["parallel_saved_s"]), fmt(t["input_tokens"]),
+                fmt(t["output_tokens"]), fmt(t["cache_read_tokens"]), fmt(t["cache_write_tokens"])), "",
+             "| stage | compare id | start | end | wall s | attempts | status | model | in | out | cache read | cache write | token_source | null reason |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rep["stages"]:
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            r["id"], r["compare_id"], fmt(r["start"]), fmt(r["end"]), fmt(r["wall_s"]), r["attempts"], r["status"],
+            fmt(r["model"]), fmt(r["input_tokens"]), fmt(r["output_tokens"]), fmt(r["cache_read_tokens"]),
+            fmt(r["cache_write_tokens"]), r["token_source"], r.get("null_reason") or ""))
+    return "\n".join(lines) + "\n"
+
 # ---------- report ----------
 
-def build_report(pkg_dir, state_db, claude_projects, session_id=None, markers_path=DEFAULT_MARKERS):
+def build_report(pkg_dir, state_db=None, claude_projects=None, session_id=None, markers_path=DEFAULT_MARKERS):
     if not os.path.isdir(pkg_dir):
         raise BadInput("package dir not found: %s" % pkg_dir)
+    log_rows = load_stage_log(pkg_dir)
+    if log_rows:
+        return report_from_stage_log(pkg_dir, log_rows)
+    if not state_db or not claude_projects:
+        raise BadInput("--state-db and --claude-projects are required when the package has no evals/stage-log.jsonl")
     stages_def = load_stages(markers_path)
     conn = open_ro(state_db)
     try:
@@ -547,6 +660,8 @@ def fmt(v, kind="int"):
 
 
 def render_markdown(rep):
+    if rep.get("source") == "stage_log":
+        return render_stage_log_markdown(rep)
     s, t = rep["session"], rep["totals"]
     cost = t["hermes_estimated_cost_usd"]
     lines = ["# stage-report: %s" % os.path.basename(rep["package"]), "",
@@ -577,8 +692,8 @@ def render_markdown(rep):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("package_dir")
-    ap.add_argument("--state-db", required=True)
-    ap.add_argument("--claude-projects", required=True)
+    ap.add_argument("--state-db")
+    ap.add_argument("--claude-projects")
     ap.add_argument("--session")
     ap.add_argument("--out-dir", default=".")
     ap.add_argument("--markers", default=DEFAULT_MARKERS)

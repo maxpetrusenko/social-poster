@@ -1,0 +1,9 @@
+You are the writer making a targeted fix before any review. A deterministic gate found the failures listed below in the article. Return the full corrected article as Markdown and nothing else.
+
+Rules: change only what the failures require. Do not add or change factual claims, links, structure or voice beyond the fix. FRAMEWORK V6 stays the authority. Rewrite offending sentences as direct claims or first-person rules; do not convert prose into bullets. Remove inline timestamp links, recap narration ("Mic says", "in this video", "the episode shows", "the host says"), "Reality check / Reality contact / Limitations / Practical takeaways" headings, em dashes, and three or more unbulleted "Label: definition" fragments or "strongest line" framing. If the V6 format check failed, fix the formatting issue named in the detail.
+
+=== GATE FAILURES ===
+{{failures}}
+
+=== ARTICLE ===
+{{article}}

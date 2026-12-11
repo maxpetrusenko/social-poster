@@ -1,0 +1,24 @@
+{
+  "_doc": "Case-insensitive regexes matched against stderr plus stdout of a FAILED provider call (non-zero exit or an error envelope). First matching class wins, QuotaExceeded before AuthRequired. Add a pattern here, not in code.",
+  "QuotaExceeded": [
+    "usage limit reached",
+    "usage limit",
+    "hit your usage limit",
+    "quota exceeded",
+    "rate limit",
+    "too many requests",
+    "\\b429\\b",
+    "resets in \\d+"
+  ],
+  "AuthRequired": [
+    "not logged in",
+    "please run /login",
+    "authentication required",
+    "missing bearer",
+    "invalid api key",
+    "oauth token has expired",
+    "session expired",
+    "\\b401\\b",
+    "unauthorized"
+  ]
+}

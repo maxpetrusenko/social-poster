@@ -1,0 +1,582 @@
+"""Stage runner for the personal Medium article create path.
+
+Runs the stages declared in stages.json in parallel groups (a thread pool over stages whose dependencies are
+done), kills the whole process group of a stage on timeout, then applies on_timeout. Writes
+<package>/evals/stage-log.jsonl (one row per attempt) and refuses to start a judge, taste or verifier model
+stage until the newest pre_review_gate row for the current article hash is ok. That rule lives in the runner
+(execute_stage and StageCtx.call_model), not in the graph, so a hand-edited graph cannot remove it.
+"""
+import argparse
+import concurrent.futures as cf
+import glob
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import uuid
+
+try:
+    from . import bodies, model_call, procutil
+except ImportError:  # pragma: no cover
+    import bodies
+    import model_call
+    import procutil
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+GATED_ROLES = ("judge", "taste", "verifier")
+GATED_STAGE_IDS = ("judge", "verify_score")
+GATE_STAGE = "pre_review_gate"
+GATE_FIX_CAP = 2
+KINDS = ("code", "model")
+STATUSES = ("ok", "failed", "timeout", "skipped_resume", "fallback_used")
+
+
+class GraphError(Exception):
+    pass
+
+
+class GateRefused(Exception):
+    reason = "review_blocked_by_gate"
+
+
+# ---------------------------------------------------------------- graph
+
+def load_graph(path=None):
+    with open(path or os.path.join(HERE, "stages.json")) as fh:
+        return json.load(fh)
+
+
+def validate_graph(graph, roles=None):
+    """Hard errors: unknown dependency, cycle, missing timeout, bad kind or role, bad fallback."""
+    stages = graph.get("stages")
+    if not isinstance(stages, dict) or not stages:
+        raise GraphError("graph has no stages")
+    for sid, s in stages.items():
+        t = s.get("timeout_s")
+        if not isinstance(t, (int, float)) or isinstance(t, bool) or t <= 0:
+            raise GraphError("stage %s: missing or invalid timeout_s" % sid)
+        if s.get("kind") not in KINDS:
+            raise GraphError("stage %s: kind must be one of %s" % (sid, KINDS))
+        for d in s.get("needs", []):
+            if d not in stages:
+                raise GraphError("stage %s: unknown dependency %s" % (sid, d))
+            if d == sid:
+                raise GraphError("stage %s depends on itself" % sid)
+        if s["kind"] == "model":
+            role = s.get("role")
+            if not role:
+                raise GraphError("stage %s: model stage needs a role" % sid)
+            if roles is not None and role not in roles["roles"]:
+                raise GraphError("stage %s: unknown role %s" % (sid, role))
+        if not isinstance(s.get("outputs", []), list):
+            raise GraphError("stage %s: outputs must be a list" % sid)
+        ot = s.get("on_timeout", "fail")
+        if ot not in ("fallback", "fail"):
+            raise GraphError("stage %s: on_timeout must be fallback or fail" % sid)
+        fb = s.get("fallback")
+        if ot == "fallback" and not fb:
+            raise GraphError("stage %s: on_timeout fallback needs a fallback" % sid)
+        if isinstance(fb, str) and (fb not in stages or fb == sid):
+            raise GraphError("stage %s: fallback stage %s unknown" % (sid, fb))
+        if isinstance(fb, list) and roles is not None:
+            for p in fb:
+                if p not in roles["providers"]:
+                    raise GraphError("stage %s: fallback provider %s not in roles.json" % (sid, p))
+        if s.get("trigger") is not None and s["trigger"] not in stages:
+            raise GraphError("stage %s: trigger %s unknown" % (sid, s["trigger"]))
+        if s.get("regate") is not None and s["regate"] not in stages:
+            raise GraphError("stage %s: regate %s unknown" % (sid, s["regate"]))
+        mr = s.get("max_runs", GATE_FIX_CAP)
+        if not isinstance(mr, int) or mr < 1 or mr > GATE_FIX_CAP:
+            raise GraphError("stage %s: max_runs must be 1..%d" % (sid, GATE_FIX_CAP))
+    # cycle check (Kahn)
+    indeg = {sid: len(s.get("needs", [])) for sid, s in stages.items()}
+    queue = [sid for sid, n in indeg.items() if n == 0]
+    seen = 0
+    while queue:
+        cur = queue.pop()
+        seen += 1
+        for sid, s in stages.items():
+            if cur in s.get("needs", []):
+                indeg[sid] -= 1
+                if indeg[sid] == 0:
+                    queue.append(sid)
+    if seen != len(stages):
+        raise GraphError("graph has a cycle among: %s" % ", ".join(sorted(s for s, n in indeg.items() if n > 0)))
+    return True
+
+
+# ---------------------------------------------------------------- context
+
+class StageCtx(object):
+    def __init__(self, runner, sid, stage, deadline, invocation, provider_only=None, exclude=(), after_fallback=False):
+        self.runner = runner
+        self.sid = sid
+        self.stage = stage
+        self.deadline = deadline
+        self.invocation = invocation
+        self.provider_only = provider_only
+        self.exclude = tuple(exclude)
+        self.after_fallback = after_fallback
+        self.pkg = runner.pkg
+        self.rows = []  # statuses of rows written by this attempt
+        self.tried = []  # providers tried
+
+    def path(self, rel):
+        return os.path.join(self.pkg, rel)
+
+    def run(self, argv, input_text=None, cwd=None, env=None):
+        return procutil.run_group(argv, self.deadline - time.monotonic(), input_text=input_text,
+                                  env=env if env is not None else dict(os.environ), cwd=cwd)
+
+    def call_model(self, role, prompt, fake_text=None):
+        r = self.runner
+        if role in GATED_ROLES or self.sid in GATED_STAGE_IDS:
+            r.assert_review_allowed(self.sid)
+        skip = ()
+        if (role in ("judge", "verifier") and not r.degraded):
+            wf = r.writer_family()
+            if wf:
+                skip = (wf,)
+        candidates = model_call.role_providers(r.roles, role, only=self.provider_only, exclude=self.exclude)
+        if skip and not [p for p in candidates if p.get("family") not in skip] and not r.dry_run:
+            raise model_call.IndependenceError("every %s provider shares the writer family %s" % (role, skip[0]))
+
+        def on_attempt(a):
+            self.tried.append(a["provider"])
+            self.rows.append(a["status"])
+            r.log_attempt(self, a)
+
+        return model_call.call_role(r.roles, role, prompt, self.deadline, on_attempt=on_attempt,
+                                    only=self.provider_only, exclude=self.exclude, skip_families=skip,
+                                    fake=r.dry_run, fake_text=fake_text, cwd=r.repo_root,
+                                    after_fallback=self.after_fallback)
+
+
+# ---------------------------------------------------------------- runner
+
+class Runner(object):
+    def __init__(self, package_dir, graph=None, roles=None, dry_run=False, resume=False, only=None,
+                 shadow=False, with_preview=False, allow_degraded=False, repo_root=None, fake_texts=None,
+                 max_workers=8, extra_inputs=None, body_overrides=None):
+        self.pkg = os.path.abspath(package_dir)
+        self.graph = graph if graph is not None else load_graph()
+        self.roles = roles if roles is not None else model_call.load_roles()
+        validate_graph(self.graph, self.roles)
+        self.stages = self.graph["stages"]
+        self.dry_run = dry_run
+        self.resume = resume
+        self.only = only
+        self.shadow = shadow
+        self.with_preview = with_preview
+        self.allow_degraded = allow_degraded
+        self.repo_root = repo_root or REPO
+        self.fake_texts = fake_texts or {}
+        self.max_workers = max_workers
+        self.extra_inputs = extra_inputs or {}
+        self.body_overrides = body_overrides or {}
+        self.degraded = False
+        self.independence = None
+        self.run_id = uuid.uuid4().hex[:12]
+        self.lock = threading.RLock()
+        self.log_path = os.path.join(self.pkg, "evals", "stage-log.jsonl")
+        self.needs_human = None
+        self.results = {}
+        self.repair_for = {}
+        for sid, s in self.stages.items():
+            if s.get("trigger"):
+                self.repair_for[s["trigger"]] = sid
+        if only and only not in self.stages:
+            raise GraphError("--only: unknown stage %s" % only)
+
+    # ----- log
+    def read_log(self):
+        rows = []
+        try:
+            with open(self.log_path) as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line:
+                        try:
+                            rows.append(json.loads(line))
+                        except ValueError:
+                            pass
+        except OSError:
+            pass
+        return rows
+
+    def article_hash(self):
+        return bodies.current_article(self.pkg)[1]
+
+    def _append(self, row):
+        with self.lock:
+            os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+            with open(self.log_path, "a") as fh:
+                fh.write(json.dumps(row, sort_keys=False) + "\n")
+                fh.flush()
+
+    def _next_invocation(self, sid):
+        with self.lock:
+            mx = 0
+            for r in self.read_log():
+                if r.get("stage") == sid and isinstance(r.get("invocation"), int):
+                    mx = max(mx, r["invocation"])
+            return mx + 1
+
+    def _attempt_no(self, key):
+        with self.lock:
+            self._attempts = getattr(self, "_attempts", {})
+            self._attempts[key] = self._attempts.get(key, 0) + 1
+            return self._attempts[key]
+
+    def _stderr_path(self, sid, invocation, attempt, text):
+        if not text or not text.strip():
+            return None
+        rel = os.path.join("evals", "stderr", "%s-%d-%d.txt" % (sid, invocation, attempt))
+        p = os.path.join(self.pkg, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as fh:
+            fh.write(text[-4000:])
+        return rel
+
+    def log_row(self, sid, invocation, **f):
+        attempt = self._attempt_no((sid, invocation))
+        row = {"run_id": self.run_id, "stage": sid, "invocation": invocation, "attempt": attempt,
+               "start": f.get("start"), "end": f.get("end"), "seconds": f.get("seconds"),
+               "status": f["status"], "provider": f.get("provider"), "model": f.get("model"),
+               "family": f.get("family"), "usage": f.get("usage"), "usage_reason": f.get("usage_reason"),
+               "exit_code": f.get("exit_code"),
+               "stderr_tail_path": self._stderr_path(sid, invocation, attempt, f.get("stderr")),
+               "input_hash": f.get("input_hash"), "article_hash": f.get("article_hash") or self.article_hash(),
+               "reason": f.get("reason"), "independence": (self.independence or {}).get("independence"),
+               "independence_reason": (self.independence or {}).get("reason") if self.degraded else None}
+        if row["status"] not in STATUSES:
+            raise ValueError("bad status %s" % row["status"])
+        if row["usage"] is None and not row["usage_reason"]:
+            row["usage_reason"] = "stage ran no model call" if self.stages.get(sid, {}).get("kind") != "model" \
+                else "provider reported no usage"
+        self._append(row)
+        return row
+
+    def log_attempt(self, ctx, a):
+        self.log_row(ctx.sid, ctx.invocation, start=a["start"], end=a["end"], seconds=a["seconds"],
+                     status=a["status"], provider=a["provider"], model=a["model"], family=a["family"],
+                     usage=a["usage"], usage_reason=a["usage_reason"], exit_code=a["exit_code"],
+                     stderr=a.get("stderr"), reason=a.get("reason"), input_hash=getattr(ctx, "input_hash", None))
+
+    # ----- rules
+    def fake_text(self, sid, default):
+        return self.fake_texts.get(sid, default)
+
+    def assert_review_allowed(self, sid):
+        """The hard ordering rule: no judge/taste/verifier model stage without an ok gate row for this article."""
+        name, h = bodies.current_article(self.pkg)
+        if not name:
+            raise GateRefused("no article text; pre_review_gate cannot have passed")
+        rows = [r for r in self.read_log() if r.get("stage") == GATE_STAGE and r.get("article_hash") == h]
+        if not rows or rows[-1].get("status") not in ("ok", "skipped_resume"):
+            last = rows[-1].get("status") if rows else "no row"
+            raise GateRefused("stage %s refused: newest %s row for article hash %s is %s"
+                              % (sid, GATE_STAGE, h[:12], last))
+
+    def is_gated(self, sid):
+        s = self.stages[sid]
+        return (s["kind"] == "model" and s.get("role") in GATED_ROLES) or sid in GATED_STAGE_IDS
+
+    def gate_fix_runs(self):
+        inv = set()
+        for r in self.read_log():
+            if r.get("stage") == "gate_fix" and r.get("status") != "skipped_resume":
+                inv.add((r.get("run_id"), r.get("invocation")))
+        return len(inv)
+
+    def writer_family(self):
+        for r in reversed(self.read_log()):
+            if r.get("stage") in ("write_v1", "gate_fix", "revise") and r.get("status") in ("ok", "fallback_used") \
+                    and r.get("family"):
+                return r["family"]
+        return None
+
+    # ----- hashing / resume
+    def input_hash(self, sid):
+        """Hash of what the stage reads: its definition, prompt, roles, extra inputs and the output files of its
+        dependencies. A dependency on the gate stands for the article the gate checked (the gate's own inputs),
+        so a later regate does not invalidate the judge. The gate and package_gate also hash the current article."""
+        s = self.stages[sid]
+        parts = {"stage": sid, "def": s, "extra": self.extra_inputs, "deps": {}}
+        for d in s.get("needs", []):
+            srcs = self.stages[d].get("needs", []) if d == GATE_STAGE else [d]
+            files = {}
+            for src in srcs:
+                for pat in self.stages[src].get("outputs", []):
+                    for p in sorted(glob.glob(os.path.join(self.pkg, pat))):
+                        with open(p, "rb") as fh:
+                            files[os.path.relpath(p, self.pkg)] = hashlib.sha256(fh.read()).hexdigest()
+            parts["deps"][d] = files
+        if s.get("prompt"):
+            try:
+                with open(os.path.join(HERE, s["prompt"]), "rb") as fh:
+                    parts["prompt"] = hashlib.sha256(fh.read()).hexdigest()
+            except OSError:
+                parts["prompt"] = None
+        if s["kind"] == "model":
+            parts["role"] = self.roles["roles"].get(s.get("role"))
+        if sid in (GATE_STAGE, "package_gate"):
+            parts["article"] = self.article_hash()
+        return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+    def outputs_exist(self, sid):
+        outs = self.stages[sid].get("outputs", [])
+        return all(glob.glob(os.path.join(self.pkg, p)) for p in outs)
+
+    def resumable(self, sid, ihash):
+        if not self.resume or self.stages[sid].get("trigger") or self.stages[sid].get("fallback_only"):
+            return None
+        rows = [r for r in self.read_log() if r.get("stage") == sid and r.get("status") in ("ok", "fallback_used", "skipped_resume")]
+        if rows and rows[-1].get("input_hash") == ihash and self.stages[sid].get("outputs") and self.outputs_exist(sid):
+            return rows[-1]
+        return None
+
+    # ----- body resolution
+    def body_for(self, sid):
+        s = self.stages[sid]
+        if sid in self.body_overrides:
+            return self.body_overrides[sid]
+        if s.get("cmd"):
+            return self._cmd_body(s)
+        table = bodies.DRY if self.dry_run else bodies.REAL
+        if sid in table:
+            return table[sid]
+        if self.dry_run:
+            return bodies.dry_generic
+
+        def not_configured(ctx):
+            raise bodies.NotConfigured("stage %s is not configured in this slice" % sid)
+        return not_configured
+
+    def _cmd_body(self, s):
+        def body(ctx):
+            argv = [a.replace("{pkg}", ctx.pkg) for a in s["cmd"]]
+            rc, out, err = ctx.run(argv)
+            if rc != 0:
+                return {"ok": False, "reason": s.get("fail_reason", "exit_%s" % rc), "exit_code": rc, "stderr": err}
+            return {"exit_code": rc, "stderr": err}
+        return body
+
+    # ----- executing one stage
+    def _attempt(self, sid, body, invocation, ihash, provider_only=None, exclude=(), after_fallback=False,
+                 timeout_override=None):
+        s = self.stages[sid]
+        ctx = StageCtx(self, sid, s, time.monotonic() + (timeout_override or s["timeout_s"]), invocation,
+                       provider_only, exclude, after_fallback)
+        ctx.input_hash = ihash
+        t0, w0 = time.monotonic(), time.time()
+        status, reason, res, exc = "ok", None, {}, None
+        try:
+            out = body(ctx)
+            res = out if isinstance(out, dict) else {}
+            if res.get("ok") is False:
+                status, reason = "failed", res.get("reason") or "failed"
+            else:
+                missing = [p for p in s.get("outputs", []) if not glob.glob(os.path.join(self.pkg, p))]
+                if missing:
+                    status, reason = "failed", "missing_outputs: " + ", ".join(missing)
+        except procutil.ProcTimeout as ex:
+            status, reason, exc = "timeout", "Timeout", ex
+        except GateRefused as ex:
+            status, reason, exc = "failed", ex.reason + ": " + str(ex), ex
+        except bodies.NotConfigured as ex:
+            status, reason, exc = "failed", "not_configured", ex
+        except model_call.ModelError as ex:
+            status, reason, exc = "failed", ex.reason + ": " + str(ex)[:200], ex
+        except Exception as ex:  # a broken body must not kill the pool
+            status, reason, exc = "failed", "exception: %s" % ex, ex
+            res = {"stderr": traceback.format_exc()}
+        # rows: model attempts logged themselves; write one for code stages or when the stage failed after an ok call
+        last = ctx.rows[-1] if ctx.rows else None
+        need_row = (not ctx.rows) or (status != "ok" and last in ("ok", "fallback_used"))
+        if need_row:
+            end = model_call.now_iso()
+            row_status = status
+            if status == "ok" and after_fallback:
+                row_status = "fallback_used"
+            self.log_row(sid, invocation, start=model_call.now_iso(w0), end=end,
+                         seconds=round(time.monotonic() - t0, 3), status=row_status,
+                         exit_code=res.get("exit_code", 124 if status == "timeout" else None),
+                         stderr=res.get("stderr") or (getattr(exc, "stderr", "") if exc else "") or (str(exc) if exc and status == "failed" else ""),
+                         reason=reason, input_hash=ihash,
+                         article_hash=res.get("article_hash"))
+        elif ctx.rows and status == "ok":
+            pass
+        return {"status": status, "reason": reason, "ctx": ctx, "res": res, "article_hash": res.get("article_hash")}
+
+    def execute_stage(self, sid):
+        s = self.stages[sid]
+        invocation = self._next_invocation(sid)
+        ihash = self.input_hash(sid)
+        if self.is_gated(sid):
+            try:
+                self.assert_review_allowed(sid)
+            except GateRefused as ex:
+                now = model_call.now_iso()
+                self.log_row(sid, invocation, start=now, end=now, seconds=0.0, status="failed",
+                             reason=ex.reason + ": " + str(ex), input_hash=ihash)
+                return {"status": "failed", "reason": ex.reason}
+        hit = self.resumable(sid, ihash)
+        if hit:
+            now = model_call.now_iso()
+            self.log_row(sid, invocation, start=now, end=now, seconds=0.0, status="skipped_resume",
+                         provider=hit.get("provider"), model=hit.get("model"), family=hit.get("family"),
+                         input_hash=ihash, article_hash=hit.get("article_hash"), reason="outputs exist, input hash matches")
+            return {"status": "ok", "reason": "skipped_resume"}
+        body = self.body_for(sid)
+        r = self._attempt(sid, body, invocation, ihash)
+        if r["status"] == "timeout" and s.get("on_timeout") == "fallback":
+            fb = s.get("fallback")
+            if isinstance(fb, list):
+                r2 = self._attempt(sid, body, invocation, ihash, provider_only=fb, exclude=r["ctx"].tried,
+                                   after_fallback=True)
+            else:
+                r2 = self._attempt(sid, self.body_for(fb), invocation, ihash, after_fallback=True,
+                                   timeout_override=self.stages[fb]["timeout_s"])
+            r = r2
+        return {"status": "ok" if r["status"] == "ok" else "failed", "reason": r["reason"]}
+
+    def run_with_repair(self, sid):
+        """Run a stage; on a gate failure run its repair stage (cap 2, runner-enforced) and re-run it."""
+        s = self.stages[sid]
+        res = self.execute_stage(sid)
+        repair = self.repair_for.get(sid)
+        while res["status"] == "failed" and repair and (res["reason"] or "").startswith("gate_failed"):
+            cap = min(self.stages[repair].get("max_runs", GATE_FIX_CAP), GATE_FIX_CAP)
+            if self.gate_fix_runs() >= cap:
+                self.needs_human = {"stage": sid, "reason": "gate_failed_after_%d_%s_runs" % (cap, repair),
+                                    "gate_report": os.path.join(self.pkg, "evals", "pre-review-gate.json")}
+                return {"status": "needs_human", "reason": self.needs_human["reason"]}
+            fx = self.execute_stage(repair)
+            if fx["status"] != "ok":
+                return fx
+            res = self.execute_stage(sid)
+        if res["status"] == "ok" and s.get("regate") and not res.get("reason") == "skipped_resume":
+            return self.run_with_repair(s["regate"])
+        return res
+
+    # ----- whole run
+    def run(self):
+        os.makedirs(os.path.join(self.pkg, "evals"), exist_ok=True)
+        t_start = time.time()
+        try:
+            self.independence = model_call.check_independence(self.roles, self.allow_degraded)
+        except model_call.IndependenceError as ex:
+            self.independence = {"independence": "failed", "reason": str(ex)}
+            now = model_call.now_iso()
+            self.log_row("_independence", 1, start=now, end=now, seconds=0.0, status="failed", reason=str(ex))
+            return self._finish("failed", t_start, "independence_failed: %s" % ex)
+        self.degraded = self.independence["independence"] == "degraded"
+        if self.degraded:
+            now = model_call.now_iso()
+            self.log_row("_independence", 1, start=now, end=now, seconds=0.0, status="ok",
+                         reason="independence: degraded: %s" % self.independence["reason"])
+        order = [sid for sid in self.stages if not self.stages[sid].get("trigger") and not self.stages[sid].get("fallback_only")]
+        targets = [self.only] if self.only else order
+        disabled = set()
+        for sid in targets:
+            if self.stages[sid].get("off_in_shadow") and self.shadow and not self.with_preview and self.only != sid:
+                disabled.add(sid)
+        done, failed, started = set(disabled), {}, set()
+        if self.only:
+            done |= set(order) - set(targets)
+        running = {}
+        stop = False
+        with cf.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            while True:
+                if not stop:
+                    for sid in targets:
+                        if sid in started or sid in done:
+                            continue
+                        if all(d in done for d in self.stages[sid].get("needs", [])):
+                            started.add(sid)
+                            running[pool.submit(self.run_with_repair, sid)] = sid
+                if not running:
+                    break
+                fin, _ = cf.wait(list(running), return_when=cf.FIRST_COMPLETED)
+                for f in fin:
+                    sid = running.pop(f)
+                    try:
+                        res = f.result()
+                    except Exception as ex:  # pragma: no cover
+                        res = {"status": "failed", "reason": "exception: %s" % ex}
+                    self.results[sid] = res
+                    if res["status"] == "ok":
+                        done.add(sid)
+                    else:
+                        failed[sid] = res
+                        stop = True
+        status = "ok"
+        if self.needs_human:
+            status = "needs_human"
+        elif failed:
+            status = "failed"
+        unreached = [s for s in targets if s not in done and s not in failed]
+        detail = "; ".join("%s: %s" % (k, v["reason"]) for k, v in failed.items())
+        return self._finish(status, t_start, detail, disabled=sorted(disabled), unreached=unreached)
+
+    def _finish(self, status, t_start, detail="", disabled=(), unreached=()):
+        summary = {"run_id": self.run_id, "status": status, "detail": detail, "package": self.pkg,
+                   "dry_run": self.dry_run, "shadow": self.shadow, "independence": self.independence,
+                   "stages": {k: v for k, v in self.results.items()}, "disabled": list(disabled),
+                   "not_reached": list(unreached), "needs_human": self.needs_human,
+                   "wall_s": round(time.time() - t_start, 3), "stage_log": self.log_path}
+        os.makedirs(os.path.join(self.pkg, "evals"), exist_ok=True)
+        with open(os.path.join(self.pkg, "evals", "orchestrator-run.json"), "w") as fh:
+            json.dump(summary, fh, indent=2, default=str)
+            fh.write("\n")
+        return summary
+
+
+# ---------------------------------------------------------------- cli
+
+def live_root(repo_root=REPO):
+    return os.path.join(os.environ.get("ARTICLE_WORKSPACE_DIR") or os.path.join(repo_root, "data", "article-workspace"), "articles")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Personal Medium article stage runner (slice 1).")
+    ap.add_argument("--article-id", required=True, help="package directory name, e.g. youtube-<slug>-<videoId>")
+    ap.add_argument("--shadow-root", help="write the package under this root instead of the live article workspace")
+    ap.add_argument("--graph")
+    ap.add_argument("--roles")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--only")
+    ap.add_argument("--dry-run", action="store_true", help="fake providers, no network, no live workspace")
+    ap.add_argument("--with-preview", action="store_true", help="run the preview stage even under --shadow-root")
+    ap.add_argument("--allow-degraded-independence", action="store_true")
+    a = ap.parse_args(argv)
+    live = os.path.realpath(live_root())
+    shadow_root = a.shadow_root
+    if a.dry_run and not shadow_root:
+        shadow_root = tempfile.mkdtemp(prefix="orch-dry-")
+    root = os.path.realpath(shadow_root) if shadow_root else live
+    if shadow_root and (root == live or root.startswith(live + os.sep)):
+        print("refusing: --shadow-root must not be inside the live article workspace %s" % live, file=sys.stderr)
+        return 2
+    pkg = os.path.join(root, a.article_id)
+    try:
+        runner = Runner(pkg, graph=load_graph(a.graph), roles=model_call.load_roles(a.roles), dry_run=a.dry_run,
+                        resume=a.resume, only=a.only, shadow=bool(shadow_root), with_preview=a.with_preview,
+                        allow_degraded=a.allow_degraded_independence, extra_inputs={"article_id": a.article_id})
+    except GraphError as ex:
+        print("graph error: %s" % ex, file=sys.stderr)
+        return 2
+    summary = runner.run()
+    print(json.dumps(summary, indent=2, default=str))
+    return {"ok": 0, "failed": 1, "needs_human": 3}[summary["status"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

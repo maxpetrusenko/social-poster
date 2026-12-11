@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-// Usage: node scripts/verify-article-package.mjs <packageDir> [--no-write]
+// Usage: node scripts/verify-article-package.mjs <packageDir> [--no-write] [--phase pre-review]
+// --phase pre-review runs only the text-only checks (timestamp_links, recap_narration, disclaimer_headings,
+// em_dash, label_definition_fragments, v6_format) and writes evals/pre-review-gate.json bound to the article
+// sha256 instead of gate-pass.json. Without the flag nothing changes.
 // Prints JSON { ok, packageDir, failed, skipped, checks }.
 // Exit 0 when every applicable check passes, 1 when any fails, 2 on usage or read errors.
 // Writes evals/gate-pass.json (article file, article hash, ok, check ids) so side-effect
@@ -7,11 +10,17 @@
 // Env: MEDIUM_V6_VERIFIER (python checker), MEDIUM_FRAMEWORK_PATH (FRAMEWORK.md).
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { loadPackage, runChecks } from "./lib/article-package-gate.mjs";
+import { PRE_REVIEW_CHECKS, loadPackage, runChecks } from "./lib/article-package-gate.mjs";
 
 const args = process.argv.slice(2);
 const noWrite = args.includes("--no-write");
-const target = args.find((a) => !a.startsWith("--"));
+const phaseIdx = args.indexOf("--phase");
+const phase = phaseIdx >= 0 ? args[phaseIdx + 1] : "";
+const target = args.find((a, i) => !a.startsWith("--") && !(phaseIdx >= 0 && i === phaseIdx + 1));
+if (phaseIdx >= 0 && phase !== "pre-review") {
+  console.error("verify-article-package: --phase must be pre-review");
+  process.exit(2);
+}
 const packageDir = target ? path.resolve(target) : "";
 if (!packageDir || !existsSync(packageDir) || !statSync(packageDir).isDirectory()) {
   console.error("usage: verify-article-package.mjs <packageDir> [--no-write]");
@@ -20,13 +29,33 @@ if (!packageDir || !existsSync(packageDir) || !statSync(packageDir).isDirectory(
 
 let report;
 try {
-  report = runChecks(loadPackage(packageDir));
+  report = runChecks(loadPackage(packageDir), phase === "pre-review" ? { checks: PRE_REVIEW_CHECKS } : {});
 } catch (error) {
   console.error(`verify-article-package: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(2);
 }
 
-if (!noWrite) {
+if (!noWrite && phase === "pre-review") {
+  const evalsDir = path.join(packageDir, "evals");
+  mkdirSync(evalsDir, { recursive: true });
+  writeFileSync(
+    path.join(evalsDir, "pre-review-gate.json"),
+    `${JSON.stringify(
+      {
+        phase,
+        ok: report.ok,
+        articleFile: report.articleFile,
+        articleHash: report.articleHash,
+        checkedAt: new Date().toISOString(),
+        passed: report.checks.filter((c) => c.ok).map((c) => c.id),
+        failed: report.failed,
+        checks: report.checks,
+      },
+      null,
+      2
+    )}\n`
+  );
+} else if (!noWrite) {
   const evalsDir = path.join(packageDir, "evals");
   mkdirSync(evalsDir, { recursive: true });
   writeFileSync(

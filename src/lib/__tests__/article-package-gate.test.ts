@@ -359,3 +359,41 @@ describe("CLI", () => {
     expect(out.ok).toBe(true);
   });
 });
+
+describe("--phase pre-review", () => {
+  const SIX = ["timestamp_links", "recap_narration", "disclaimer_headings", "em_dash", "label_definition_fragments", "v6_format"];
+
+  it("runs exactly the six text-only checks and writes evals/pre-review-gate.json bound to the article hash", () => {
+    const dir = tmp("pre-review-");
+    mkdirSync(dir, { recursive: true });
+    const text = "A plain story about a ledger in a locked drawer.\n";
+    writeFileSync(join(dir, "article-v1.md"), text);
+    const res = spawnSync("node", [GATE, "--phase", "pre-review", dir], { encoding: "utf8", env: { ...process.env, MEDIUM_V6_VERIFIER: OK_V6() } });
+    expect(res.status).toBe(0);
+    const out = JSON.parse(res.stdout);
+    expect(out.checks.map((c: { id: string }) => c.id)).toEqual(SIX);
+    const report = JSON.parse(readFileSync(join(dir, "evals/pre-review-gate.json"), "utf8"));
+    expect(report.articleHash).toBe(sha256(Buffer.from(text)));
+    expect(report.phase).toBe("pre-review");
+    expect(() => readFileSync(join(dir, "evals/gate-pass.json"))).toThrow();
+  });
+
+  it("fails on an em dash and rejects an unknown phase", () => {
+    const dir = tmp("pre-review-bad-");
+    writeFileSync(join(dir, "article-v1.md"), "A line — with a dash.\n");
+    const res = spawnSync("node", [GATE, "--phase", "pre-review", dir], { encoding: "utf8", env: { ...process.env, MEDIUM_V6_VERIFIER: OK_V6() } });
+    expect(res.status).toBe(1);
+    expect(JSON.parse(res.stdout).failed).toEqual(["em_dash"]);
+    expect(spawnSync("node", [GATE, "--phase", "nope", dir], { encoding: "utf8" }).status).toBe(2);
+  });
+
+  it("without the flag writes gate-pass.json and no pre-review file", () => {
+    const dir = tmp("default-phase-");
+    cpSync(FIXTURE, dir, { recursive: true });
+    const res = spawnSync("node", [GATE, dir], { encoding: "utf8", env: { ...process.env, MEDIUM_V6_VERIFIER: OK_V6() } });
+    expect(res.status).toBe(0);
+    expect(JSON.parse(res.stdout).checks.length).toBeGreaterThan(6);
+    expect(() => readFileSync(join(dir, "evals/gate-pass.json"))).not.toThrow();
+    expect(() => readFileSync(join(dir, "evals/pre-review-gate.json"))).toThrow();
+  });
+});
