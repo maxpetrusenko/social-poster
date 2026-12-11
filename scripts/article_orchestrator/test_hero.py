@@ -5,6 +5,7 @@ import os
 import copy
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -385,6 +386,39 @@ class Timeouts(unittest.TestCase):
         if not seen:
             self.assertIn("deadline", attempts[1]["detail"])
 
+    def test_a_timed_out_attempt_leaves_an_earlier_good_hero_untouched(self):
+        pkg = os.path.join(self.tmp, "pkg2")
+        os.makedirs(os.path.join(pkg, "assets"))
+        with open(os.path.join(pkg, "assets", "hero-brief.json"), "w") as fh:
+            json.dump(BRIEF, fh)
+        raw = os.path.join(self.tmp, "good.png")
+        hero.write_png(raw, 1600, 900, rgb=(1, 2, 3))
+        side = hero.write_hero(pkg, hero.ok("claude_post_media", raw, "m", "r"), BRIEF)
+        art = os.path.join(pkg, "article-v1.md")
+        with open(art, "w") as fh:
+            fh.write(hero.insert_hero("# T\n\nBody.\n", side))
+        snap = {}
+        for rel in ("assets/hero.png", "assets/hero.json", "article-v1.md"):
+            with open(os.path.join(pkg, rel), "rb") as fh:
+                snap[rel] = fh.read()
+
+        class Late(FakeAdapter):
+            def generate(self, brief, out_dir, deadline_s):
+                time.sleep(2.5)
+                return FakeAdapter.generate(self, brief, out_dir, deadline_s)
+        g = copy.deepcopy(runner.load_graph())
+        g["stages"]["hero_image"]["timeout_s"] = 2
+        with clean_env(), mock.patch.object(bodies, "HERO_WRITE_RESERVE_S", 0.0):
+            runner.Runner(pkg, graph=g, dry_run=True, shadow=True, only="hero_image",
+                          hero_adapters=lambda cfg: pairs(Late("claude_post_media", size=(1800, 1000))),
+                          body_overrides={"hero_image": bodies.hero_image}).run()
+        for rel, data in snap.items():
+            with open(os.path.join(pkg, rel), "rb") as fh:
+                self.assertEqual(fh.read(), data, rel)
+        self.assertTrue(os.path.isfile(os.path.join(pkg, "assets", "hero.png")))
+        self.assertFalse(os.path.exists(os.path.join(pkg, "assets", ".hero-work")))
+        self.assertIsNotNone(hero.hero_binding(pkg))
+
     def test_no_file_is_kept_after_the_stage_deadline(self):
         pkg = os.path.join(self.tmp, "pkg")
         os.makedirs(pkg)
@@ -411,6 +445,38 @@ class Timeouts(unittest.TestCase):
         with open(os.path.join(pkg, "article-v1.md")) as fh:
             self.assertNotIn("assets/hero", fh.read())
         self.assertIn([x["status"] for x in log_rows(pkg) if x["stage"] == "hero_image"][-1], ("failed", "timeout"))
+
+
+class CaptionsPassTheGate(unittest.TestCase):
+    """The caption each provider adapter's output gets must pass the real gate, whatever words the headline has."""
+
+    HEADLINES = ("Do not trust AI agents with your ledger", "Why no one reviews AI output", "A desk with no machine in sight",
+                 "No AI, not here, never")
+
+    def test_every_provider_caption_passes_for_headlines_with_not_no_and_ai(self):
+        root = tempfile.mkdtemp(prefix="hero-cap-")
+        self.addCleanup(shutil.rmtree, root, True)
+        n = 0
+        for provider in ("gemini_antigravity", "gpt_codex_imagegen", "claude_post_media"):
+            for headline in self.HEADLINES:
+                n += 1
+                pkg = os.path.join(root, "p%d" % n)
+                os.makedirs(os.path.join(pkg, "evals"))
+                raw = os.path.join(root, "raw%d.png" % n)
+                hero.write_png(raw, 1600, 900)
+                brief = {**BRIEF, "headline": headline, "caption": "A desk with no machine in sight"}
+                res, _ = hero.run_chain({"providers": []}, brief, os.path.join(root, "w%d" % n), 30,
+                                        adapters=pairs(FakeAdapter(provider)))
+                side = hero.write_hero(pkg, res, brief)
+                with open(os.path.join(pkg, "article-v1.md"), "w") as fh:
+                    fh.write(hero.insert_hero("# T\n\nBody.\n", side))
+                with open(os.path.join(pkg, "evals", "stage-log.jsonl"), "w") as fh:
+                    fh.write(json.dumps({"stage": "hero_image", "status": "ok", "provider": provider,
+                                         "hero_binding": {"image_sha256": side["sha256"]}}) + "\n")
+                out = subprocess.run(["node", os.path.join(os.path.dirname(SCRIPTS), "scripts", "verify-article-package.mjs"), pkg,
+                                      "--phase", "hero", "--no-write", "--stage-log", os.path.join(pkg, "evals", "stage-log.jsonl")],
+                                     capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, "%s / %s: %s" % (provider, headline, out.stdout[-400:]))
 
 
 class Hardening(unittest.TestCase):

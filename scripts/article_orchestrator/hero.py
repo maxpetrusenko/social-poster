@@ -370,15 +370,24 @@ def run_chain(cfg, brief, out_dir, deadline_s, adapters=None, on_attempt=None):
     return None, attempts
 
 
-def write_hero(pkg, res, brief, rights_basis=None, now=None):
-    """Move the image to assets/hero.<ext>, write the sidecar. Returns the sidecar dict."""
+class PreparedHero(object):
+    """A hero ready to be moved into place: temp files plus the sidecar dict (its `file` is the final relative path)."""
+
+    def __init__(self, side, tmp_image, tmp_sidecar, final_image, final_sidecar):
+        self.side, self.tmp_image, self.tmp_sidecar = side, tmp_image, tmp_sidecar
+        self.final_image, self.final_sidecar = final_image, final_sidecar
+
+
+def prepare_hero(pkg, res, brief, stage_dir, rights_basis=None, now=None):
+    """Build the image copy and the sidecar as temp files in stage_dir (inside the package, same filesystem) and
+    touch nothing under assets/hero.*. commit_hero moves them into place."""
     with open(res.path, "rb") as fh:
         ext = ".jpg" if fh.read(2) == b"\xff\xd8" else ".png"
     rel = "%s/hero%s" % (HERO_REL_DIR, ext)
-    dest = os.path.join(pkg, rel)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    shutil.copyfile(res.path, dest)
-    w, h = image_size(dest)
+    os.makedirs(stage_dir, exist_ok=True)
+    tmp_image = os.path.join(stage_dir, "stage-hero" + ext)
+    shutil.copyfile(res.path, tmp_image)
+    w, h = image_size(tmp_image)
     side = {
         "file": rel,
         "provider": res.provider,
@@ -388,7 +397,7 @@ def write_hero(pkg, res, brief, rights_basis=None, now=None):
         "typeset card, no image model: %s | %s" % (brief["headline"], brief.get("sub") or ""),
         "headline": brief["headline"],
         "created_at": (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "sha256": sha256_file(dest),
+        "sha256": sha256_file(tmp_image),
         "width": w,
         "height": h,
         "caption": final_caption(brief["caption"], res.provider, brief["headline"]),
@@ -396,10 +405,28 @@ def write_hero(pkg, res, brief, rights_basis=None, now=None):
         "rights_basis": rights_basis or "ai_generated_by_author_subscription_account",
         "c2pa": res.c2pa,
     }
-    with open(os.path.join(pkg, SIDECAR_REL), "w") as fh:
+    tmp_sidecar = os.path.join(stage_dir, "stage-hero.json")
+    with open(tmp_sidecar, "w") as fh:
         json.dump(side, fh, indent=2)
         fh.write("\n")
-    return side
+    return PreparedHero(side, tmp_image, tmp_sidecar, os.path.join(pkg, rel), os.path.join(pkg, SIDECAR_REL))
+
+
+def commit_hero(prep):
+    """Atomic renames (os.replace) of the prepared image and sidecar into assets/. Image first, sidecar last."""
+    os.makedirs(os.path.dirname(prep.final_image), exist_ok=True)
+    os.replace(prep.tmp_image, prep.final_image)
+    os.replace(prep.tmp_sidecar, prep.final_sidecar)
+    return prep.side
+
+
+def write_hero(pkg, res, brief, rights_basis=None, now=None):
+    """prepare + commit in one step. Returns the sidecar dict."""
+    stage_dir = tempfile.mkdtemp(prefix=".hero-stage-", dir=os.path.join(pkg, HERO_REL_DIR) if os.path.isdir(os.path.join(pkg, HERO_REL_DIR)) else None)
+    try:
+        return commit_hero(prepare_hero(pkg, res, brief, stage_dir, rights_basis, now))
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- article insertion

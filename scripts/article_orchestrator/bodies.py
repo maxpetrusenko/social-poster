@@ -221,9 +221,9 @@ def hero_image(ctx):
     so stages.json sets regate: pre_review_gate on this stage.
 
     One monotonic budget covers the whole chain (each provider gets what is left), providers run in their own
-    process group, and nothing is written or kept once ctx.deadline has passed. The checks are made before each
-    write; the window between a check and its write is the only gap left, and a write that lands inside it is
-    removed again by the check that follows it."""
+    process group, and the hero is moved into place only if ctx.deadline has not passed. Files are prepared as temp
+    files and renamed over the earlier hero at the end, so a timed-out attempt never damages a good earlier hero;
+    the only window left is the few renames after the last deadline check."""
     try:
         brief = json.loads(read(ctx, hero.BRIEF_REL))
         cfg = hero.load_config(ctx.runner.hero_config)
@@ -243,13 +243,6 @@ def hero_image(ctx):
                            reason=("%s:%s %s" % (rec["status"], rec["reason"], rec["detail"]))[:300],
                            input_hash=getattr(ctx, "input_hash", None))
 
-    def remove_hero():
-        for rel in (hero.SIDECAR_REL, "assets/hero.png", "assets/hero.jpg"):
-            try:
-                os.remove(ctx.path(rel))
-            except OSError:
-                pass
-
     adapters = ctx.runner.hero_adapters(cfg)
     work = os.path.join(ctx.pkg, "assets", ".hero-work")
     try:
@@ -260,23 +253,24 @@ def hero_image(ctx):
                 "%s=%s:%s" % (a["provider"], a["status"], a["reason"]) for a in attempts)}
         if expired():
             return {"ok": False, "reason": "hero_deadline: stage deadline passed before the image was kept"}
-        side = hero.write_hero(ctx.pkg, res, brief)
-        if expired():
-            remove_hero()
-            return {"ok": False, "reason": "hero_deadline: stage deadline passed while writing the image"}
+        # Everything is built as temp files first; an earlier good hero, its sidecar and the article are only replaced
+        # (atomic renames) when all of it is ready and the deadline has not passed. On a deadline trip the temp files
+        # go with the work dir and nothing else is touched.
+        prep = hero.prepare_hero(ctx.pkg, res, brief, work)
         name, _ = current_article(ctx.pkg)
         if not name:
             return {"ok": False, "reason": "no_article_to_attach_hero"}
+        tmp_article = os.path.join(work, "stage-article.md")
+        with open(tmp_article, "w") as fh:
+            fh.write(hero.insert_hero(read(ctx, name), prep.side))
         if expired():
-            remove_hero()
-            return {"ok": False, "reason": "hero_deadline: stage deadline passed before the article was edited"}
-        write(ctx, name, hero.insert_hero(read(ctx, name), side))
+            return {"ok": False, "reason": "hero_deadline: stage deadline passed before the hero was moved into place; earlier hero kept"}
+        hero.commit_hero(prep)
+        os.replace(tmp_article, ctx.path(name))
+        side = prep.side
         binding = hero.hero_binding(ctx.pkg)
         if binding is None:
             return {"ok": False, "reason": "hero_binding_unreadable_after_write"}
-        if expired():
-            remove_hero()
-            return {"ok": False, "reason": "hero_deadline: stage deadline passed after the article was edited"}
         ctx.rows.append("ok")
         ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(),
                            seconds=round(time.monotonic() - t0, 3), status="ok", provider=side["provider"],

@@ -109,7 +109,7 @@ describe("hero_caption_rights gate", () => {
     ["caption_no_ai_disclosure", () => makePackage({ side: { caption: "A closed ledger and a pen." } }), "caption_no_ai_disclosure"],
     ["caption_negated_without_suffix", () => makePackage({ side: { caption: "This is not AI-generated." } }), "caption_no_ai_disclosure"],
     ["caption_disclosure_for_another_provider", () => makePackage({ side: { caption: "A pen. Image made with AI (Gemini)." } }), "caption_no_ai_disclosure"],
-    ["caption_denies_ai_before_suffix", () => makePackage({ side: { caption: "A pen, not AI-generated. Image made with AI (Claude and HyperFrames)." } }), "caption_denies_ai"],
+    ["caption_negated_suffix", () => makePackage({ side: { caption: "Title card for this article: A pen. Image not made with AI (Claude and HyperFrames)." } }), "caption_no_ai_disclosure"],
     ["third_party_origin_without_license", () => makePackage({ side: { source_url: "https://example.com/photo.jpg" } }), "third_party_origin_without_license"],
     ["third_party_with_unlisted_license", () => makePackage({ side: { source_url: "https://example.com/p.jpg", license: "all-rights-reserved" } }), "third_party_origin_without_license"],
     ["article_missing_hero_reference", () => makePackage({ article: "# Title\n\nBody only.\n" }), "article_missing_hero_reference"],
@@ -210,6 +210,16 @@ describe("preview figcaption", () => {
     expect(html).toContain('<figure><img src="/medium/hero-test/assets/hero.png" alt="Alt"></figure>');
     expect(html).not.toContain("<figcaption");
   });
+});
+
+describe("headlines that contain negations are not a disclosure problem", () => {
+  for (const headline of ["Do not trust AI agents with your ledger", "Why no one reviews AI output", "A desk with no machine in sight"]) {
+    it(`passes the title-card caption for "${headline}"`, () => {
+      const caption = `Title card for this article: ${headline}. Image made with AI (Claude and HyperFrames).`;
+      const r = check(makePackage({ side: { caption }, article: `# Title\n\n![Alt](assets/hero.png)\n\n*${caption}*\n\nBody.\n` }), { requireHero: true });
+      expect(r).toMatchObject({ ok: true, reasons: [] });
+    });
+  }
 });
 
 describe("symlinks and image structure", () => {

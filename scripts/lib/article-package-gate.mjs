@@ -366,8 +366,6 @@ export const HERO_LICENSE_ALLOWLIST = ["cc0", "cc-by-4.0", "cc-by-sa-4.0", "publ
 const HERO_REQUIRED_FIELDS = ["file", "provider", "model", "route", "prompt", "created_at", "sha256", "width", "height", "caption", "ai_generated", "rights_basis", "c2pa"];
 const HERO_ORIGIN_FIELDS = ["source_url", "source", "origin", "third_party"];
 const HERO_FILE = /^assets\/[A-Za-z0-9._-]+\.(png|jpe?g)$/i;
-// A caption that denies the AI origin ("not AI-generated", "never made with AI") is rejected even when the suffix is there.
-const HERO_DISCLOSURE_NEGATION = /\b(?:not|never|no|non|without|isn['’]t|wasn['’]t|aren['’]t|weren['’]t)\b[\s-]+(?:[\w'’]+[\s-]+){0,2}(?:AI|A\.I\.|artificial|machine|generated)/i;
 // The disclosure rule is the repo's reading of Medium's AI-image policy (reported as updated 2026-12-02;
 // UNVERIFIED, no source for it is kept in this repo). It is an allowlisted phrase, not a judgment of intent.
 
@@ -582,9 +580,10 @@ export function checkHeroCaptionRights(pkg, options = {}) {
     if (caption.length > HERO_CAPTION_MAX) fail("caption_too_long");
     const label = HERO_DISCLOSURE_LABELS[side.provider];
     const suffix = label ? `Image made with AI (${label}).` : "";
+    // Only the fixed, code-owned suffix is judged. The text before it (a model-written scene caption, or the title-card
+    // headline) is never scanned for negations: a headline such as "Do not trust AI agents" is legitimate.
     const body = suffix && caption.endsWith(suffix) ? caption.slice(0, caption.length - suffix.length) : null;
     if (body === null || (body.length > 0 && !/\s$/.test(body))) fail("caption_no_ai_disclosure");
-    else if (HERO_DISCLOSURE_NEGATION.test(body)) fail("caption_denies_ai");
   }
 
   const origin = HERO_ORIGIN_FIELDS.filter((k) => side[k] !== undefined && side[k] !== null && side[k] !== "" && side[k] !== false);
