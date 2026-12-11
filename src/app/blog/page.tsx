@@ -48,7 +48,8 @@ export default async function BlogPage() {
   const session = await getSession();
   const posts = await getAllPublicBlogPosts(host);
   const keywordFirst = isVariant("seo_h013_keyword_placement", PATH);
-  const categories = Array.from(new Set(posts.map((post) => post.category))).slice(0, 4);
+  const allCategories = Array.from(new Set(posts.map((post) => post.category)));
+  const categories = allCategories.slice(0, 4);
   const related = isVariant("seo_h022_internal_links", PATH)
     ? [
         ...categories.map((category) => ({
@@ -83,6 +84,20 @@ export default async function BlogPage() {
                 {`This blog covers how ${brandName} drafts, schedules, and publishes social posts: source-backed writing, approval steps, platform formatting, and running an agent without constant supervision. Posts are grouped by category. Start with the newest, or browse a category.`}
               </SeoTldr>
             </div>
+          ) : null}
+
+          {allCategories.length ? (
+            <nav aria-label="Blog categories" className="mb-10 flex flex-wrap gap-3">
+              {allCategories.map((category) => (
+                <Link
+                  key={category}
+                  href={`/blog/category/${category.toLowerCase().replace(/\s+/g, "-")}`}
+                  className="px-3 py-1.5 rounded-full border border-[var(--line)] text-sm hover:border-[var(--accent-tech)]/30 transition-colors"
+                >
+                  {category}
+                </Link>
+              ))}
+            </nav>
           ) : null}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
