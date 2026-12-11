@@ -1,0 +1,297 @@
+{
+  "name": "medium-draft-rubric",
+  "version": "v2",
+  "derived_from": "FRAMEWORK V6 (evidence ledger and attribution, research delta, section purpose, example development, attribution, ending, title and subtitle rules) and the outside editor rubric (standalone article, supported and attributed claims, specific title, subtitle adds scope); not from any pilot draft. Prose bans are counted by code, not judged.",
+  "scale": "each criterion 0/1/2; total scaled to 10 = sum / (2 * criteria) * 10; category subscores scaled the same way",
+  "rules": [
+    "Judge only the text shown. Do not assume any fact is true because the text states it.",
+    "For every criterion return a list of verbatim quotes from the text. Each quote must be at least 20 characters, copied exactly, one passage per quote. This applies to every score including 0 and 2. For a 0, quote the passage closest to where the element should be.",
+    "A score of 2 needs the count of qualifying quoted instances stated in the criterion anchor; a score of 1 needs the lower count. Count only quotes that qualify. Do not count the same passage twice.",
+    "Score 0 when fewer than the count for 1 qualify."
+  ],
+  "categories": [
+    {
+      "id": "A",
+      "name": "Thesis and hook",
+      "criteria": [
+        {
+          "id": "A1",
+          "text": "Opening claim with concrete detail: quote the sentence in the first 120 words that states the central claim, and each concrete detail in that opening (a number, date, named actor, or named document).",
+          "counts": {
+            "2": 3,
+            "1": 2
+          },
+          "anchors": {
+            "2": "The claim sentence plus at least 2 concrete details, all within the first 120 words (3 quotes).",
+            "1": "The claim sentence plus 1 concrete detail within the first 120 words (2 quotes).",
+            "0": "No claim sentence in the first 120 words, or a claim with no concrete detail."
+          }
+        },
+        {
+          "id": "A2",
+          "text": "Reader stake: quote sentences in the first 200 words that name who is affected or what the reader can decide, check, or learn.",
+          "counts": {
+            "2": 2,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 2 quoted sentences, each naming a specific group, decision, or thing to check.",
+            "1": "1 quoted sentence naming a specific group, decision, or thing to check.",
+            "0": "No sentence in the first 200 words names a reader group, decision, or thing to check."
+          }
+        },
+        {
+          "id": "A3",
+          "text": "Support for the opening claim: quote one sentence from each distinct body section that supplies evidence for the central claim.",
+          "counts": {
+            "2": 3,
+            "1": 1
+          },
+          "anchors": {
+            "2": "Evidence sentences quoted from at least 3 distinct body sections.",
+            "1": "Evidence sentences quoted from 1 or 2 body sections.",
+            "0": "No body section supplies evidence for the central claim."
+          }
+        }
+      ]
+    },
+    {
+      "id": "B",
+      "name": "Structure",
+      "criteria": [
+        {
+          "id": "B1",
+          "text": "New content per section: for each body section, quote the sentence that states a fact, mechanism, implication, or action not stated in an earlier section.",
+          "counts": {
+            "2": 4,
+            "1": 2
+          },
+          "anchors": {
+            "2": "At least 4 sections each have a quoted new-content sentence.",
+            "1": "2 or 3 sections have a quoted new-content sentence.",
+            "0": "Fewer than 2 sections have new content."
+          }
+        },
+        {
+          "id": "B2",
+          "text": "Connected sections: quote sentences that link a section to the previous one by cause, sequence, or consequence.",
+          "counts": {
+            "2": 3,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 3 quoted linking sentences.",
+            "1": "1 or 2 quoted linking sentences.",
+            "0": "No linking sentences."
+          }
+        },
+        {
+          "id": "B3",
+          "text": "Developed paragraphs: quote the opening sentence of each paragraph that has at least 3 sentences and a single stated point.",
+          "counts": {
+            "2": 4,
+            "1": 2
+          },
+          "anchors": {
+            "2": "At least 4 such paragraphs quoted.",
+            "1": "2 or 3 such paragraphs quoted.",
+            "0": "Fewer than 2 such paragraphs."
+          }
+        }
+      ]
+    },
+    {
+      "id": "C",
+      "name": "Evidence and attribution",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "Sourced figures: quote each sentence containing a number or date that also names its source or carries a [source: host] marker.",
+          "counts": {
+            "2": 5,
+            "1": 2
+          },
+          "anchors": {
+            "2": "At least 5 quoted figure sentences with a named source or marker.",
+            "1": "2 to 4 quoted figure sentences with a named source or marker.",
+            "0": "Fewer than 2 figure sentences carry a named source or marker."
+          }
+        },
+        {
+          "id": "C2",
+          "text": "Attributed quotation: quote each place where a named speaker or document is quoted verbatim in the article, with the attribution.",
+          "counts": {
+            "2": 3,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 3 verbatim quotations with named attribution.",
+            "1": "1 or 2 verbatim quotations with named attribution.",
+            "0": "No verbatim quotation with named attribution."
+          }
+        },
+        {
+          "id": "C3",
+          "text": "Reported versus inferred: quote sentences that mark the writer's inference or uncertainty (for example 'suggests', 'may', 'does not show') next to the reported fact it rests on.",
+          "counts": {
+            "2": 3,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 3 quoted inference sentences each separated from the reported fact.",
+            "1": "1 or 2 quoted inference sentences separated from the reported fact.",
+            "0": "No sentence marks inference or uncertainty."
+          }
+        },
+        {
+          "id": "C4",
+          "text": "Provenance of facts: quote each statement of how a fact was obtained or dated (document name, filing, dataset, access date, test conditions).",
+          "counts": {
+            "2": 3,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 3 quoted provenance statements.",
+            "1": "1 or 2 quoted provenance statements.",
+            "0": "No provenance statement."
+          }
+        }
+      ]
+    },
+    {
+      "id": "D",
+      "name": "Specificity and original reporting",
+      "criteria": [
+        {
+          "id": "D1",
+          "text": "Named specifics: quote sentences that name a person or organization together with a date or an amount.",
+          "counts": {
+            "2": 6,
+            "1": 3
+          },
+          "anchors": {
+            "2": "At least 6 quoted sentences.",
+            "1": "3 to 5 quoted sentences.",
+            "0": "Fewer than 3 such sentences."
+          }
+        },
+        {
+          "id": "D2",
+          "text": "Value beyond summary: quote each computed comparison, cross-check between two sources, or document-level detail, and in the same quote list one clause stating what the reader learns from it.",
+          "counts": {
+            "2": 2,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 2 distinct items, each with its quoted passage.",
+            "1": "1 item with its quoted passage.",
+            "0": "No computed comparison, cross-check, or document-level detail."
+          }
+        },
+        {
+          "id": "D3",
+          "text": "Developed example: quote an example that shows all four of starting condition, action, result, and limitation (one quote per element).",
+          "counts": {
+            "2": 4,
+            "1": 3
+          },
+          "anchors": {
+            "2": "One example with all four elements quoted (4 quotes).",
+            "1": "One example with three of the four elements quoted (3 quotes).",
+            "0": "No example with at least three of the four elements."
+          }
+        }
+      ]
+    },
+    {
+      "id": "E",
+      "name": "Title and subtitle",
+      "criteria": [
+        {
+          "id": "E1",
+          "text": "Title delivers: quote the line starting 'TITLE:' and quote body sentences that deliver the subject and the payoff the title names.",
+          "counts": {
+            "2": 3,
+            "1": 2
+          },
+          "anchors": {
+            "2": "The title line plus at least 2 body sentences that deliver its subject and payoff.",
+            "1": "The title line plus 1 body sentence that delivers its subject or payoff.",
+            "0": "The title line quoted, with no body sentence delivering its payoff."
+          }
+        },
+        {
+          "id": "E2",
+          "text": "Subtitle adds: quote the line starting 'SUBTITLE:' and quote body sentences that support the scope or stakes the subtitle states and the title does not.",
+          "counts": {
+            "2": 3,
+            "1": 2
+          },
+          "anchors": {
+            "2": "The subtitle line plus at least 2 supporting body sentences.",
+            "1": "The subtitle line plus 1 supporting body sentence.",
+            "0": "No subtitle line, or no supporting body sentence."
+          }
+        },
+        {
+          "id": "E3",
+          "text": "Title accuracy: quote the body sentence supporting each factual assertion made in the title and subtitle.",
+          "counts": {
+            "2": 2,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 2 assertions each supported by a quoted body sentence.",
+            "1": "1 assertion supported by a quoted body sentence.",
+            "0": "No assertion in the title and subtitle is supported in the body."
+          }
+        }
+      ]
+    },
+    {
+      "id": "F",
+      "name": "Ending and reader value",
+      "criteria": [
+        {
+          "id": "F1",
+          "text": "New content at the end: quote sentences in the final section that state a fact, implication, or limit not stated earlier.",
+          "counts": {
+            "2": 3,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 3 quoted new-content sentences in the final section.",
+            "1": "1 or 2 quoted new-content sentences.",
+            "0": "The final section states nothing not stated earlier."
+          }
+        },
+        {
+          "id": "F2",
+          "text": "Takeaway: quote sentences stating a specific action, decision rule, or checkable thing to watch, naming the object.",
+          "counts": {
+            "2": 2,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 2 quoted sentences, each naming a specific action, rule, or checkable thing.",
+            "1": "1 quoted sentence naming a specific action, rule, or checkable thing.",
+            "0": "No such sentence."
+          }
+        },
+        {
+          "id": "F3",
+          "text": "Stated limits: quote sentences stating what the evidence does not show or what remains unresolved, naming the specific item.",
+          "counts": {
+            "2": 2,
+            "1": 1
+          },
+          "anchors": {
+            "2": "At least 2 quoted sentences naming specific unresolved items.",
+            "1": "1 quoted sentence naming a specific unresolved item.",
+            "0": "No such sentence."
+          }
+        }
+      ]
+    }
+  ]
+}

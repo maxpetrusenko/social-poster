@@ -2,11 +2,13 @@
 """Deterministic judge harness: how much does one feedback round improve a Medium draft?
 
 Protocol (see scripts/judge/README.md):
-  gates(v0) -> feedback(F) -> revise(R, one round) -> gates(v1)
-  verifier V scores v0 and v1 with a frozen rubric (N runs, shuffled criterion order, median + range)
-  plus a blind pairwise v0 vs v1, order-swapped, counted only when both orders agree.
+  gates(v0) -> feedback(F) -> revise(R, one round) -> gates(v1) + link-retention check
+  each verifier V scores v0 and v1 with a frozen rubric (N runs, same shuffled criterion order for v0 and v1
+  within a run index, every score backed by verbatim quotes), plus a blind pairwise v0 vs v1, order-swapped,
+  counted only when both orders agree. Gain is computed inside one verifier. A verifier of the same family as
+  the feedback giver is marked same_family and left out of that arm's headline number.
 
-Python 3 standard library only. Model calls go through Provider objects (CLI wrappers or a fake in tests).
+Python 3.9+ standard library only. Model calls go through Provider objects (CLI wrappers or a fake in tests).
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,16 +37,22 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_RUBRIC = HERE / "rubric.v1.json"
-DEFAULT_V6_CHECKER = Path("/Users/maxsmacmini/Desktop/Projects/medium-automation/scripts/verify-medium-v6.py")
+DEFAULT_RUBRIC = HERE / "rubric.v2.json"
+DEFAULT_V6_CHECKER = Path(os.environ.get("JUDGE_V6_CHECKER", "/Users/maxsmacmini/Desktop/Projects/medium-automation/scripts/verify-medium-v6.py"))
 
 JUDGE_SYSTEM = "You are a careful text judge. Follow the output format exactly. Output only what is asked."
+MIN_QUOTE_CHARS = 20
+BLOCKED_STATUSES = (401, 403, 429)
 
 
-# --------------------------------------------------------------------------- rubric
+# --------------------------------------------------------------------------- errors
 
 
 class RubricHashMismatch(Exception):
+    pass
+
+
+class HeaderMismatch(Exception):
     pass
 
 
@@ -53,6 +62,9 @@ class RoleViolation(Exception):
 
 class BudgetExceeded(Exception):
     pass
+
+
+# --------------------------------------------------------------------------- rubric
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -75,12 +87,22 @@ def flat_criteria(rubric: Dict[str, Any]) -> List[Dict[str, Any]]:
     return out
 
 
+def criterion_counts(c: Dict[str, Any]) -> Tuple[int, int]:
+    counts = c.get("counts") or {}
+    return int(counts.get("2", 1)), int(counts.get("1", 1))
+
+
 def seeded_order(ids: Sequence[str], seed: str) -> List[str]:
     """Deterministic shuffle: same seed string -> same order, on any machine."""
     rng = random.Random(int(hashlib.sha256(seed.encode("utf-8")).hexdigest(), 16))
     order = list(ids)
     rng.shuffle(order)
     return order
+
+
+def score_order_seed(seed: str, draft: str, run: int) -> str:
+    """The criterion order depends on the draft and the run index only, never on the version."""
+    return f"{seed}|{draft}|{run}"
 
 
 def scale_scores(scores: Dict[str, int], rubric: Dict[str, Any]) -> Dict[str, Any]:
@@ -106,7 +128,8 @@ def render_rubric_for_prompt(rubric: Dict[str, Any], order: Sequence[str]) -> st
     for cid in order:
         c = by_id[cid]
         a = c["anchors"]
-        lines.append(f"{cid}. {c['text']}\n   0 = {a['0']}\n   1 = {a['1']}\n   2 = {a['2']}")
+        n2, n1 = criterion_counts(c)
+        lines.append(f"{cid}. {c['text']}\n   2 = {a['2']} (needs {n2} distinct quotes)\n   1 = {a['1']} (needs {n1} distinct quotes)\n   0 = {a['0']}")
     return "\n".join(lines)
 
 
@@ -169,6 +192,14 @@ def quote_in_text(quote: str, text: str) -> bool:
     return bool(q) and q in norm_for_quote(text)
 
 
+def verify_quote(quote: Any, text: str) -> bool:
+    """Evidence rule: a string of at least MIN_QUOTE_CHARS characters that appears verbatim (whitespace-normalized)."""
+    if not isinstance(quote, str):
+        return False
+    q = norm_for_quote(quote).strip(" .…")
+    return len(q) >= MIN_QUOTE_CHARS and q in norm_for_quote(text)
+
+
 def extract_json(text: str) -> Optional[Any]:
     """First balanced JSON object in text (handles code fences and chatter around it)."""
     if not text:
@@ -203,15 +234,17 @@ def extract_json(text: str) -> Optional[Any]:
 
 # --------------------------------------------------------------------------- deterministic gates
 
+# Patterns follow FRAMEWORK V6 lists. They are heuristics; the checker is the authority for structure.
 BANNED_PATTERNS: List[Tuple[str, str]] = [
-    ("corrective_contrast", r"\b(?:isn't|is not|wasn't|was not|aren't|are not|weren't|were not)\s+(?:about\s+)?[^.?!;]{2,80}[;.]\s+(?:it|this|that|the (?:real|actual))\b"),
+    # "This is not X. It is Y." / "The problem isn't X; it's Y." (subject is a generic pronoun or abstract noun)
+    ("corrective_contrast", r"\b(?:this|that|it|these|those|the (?:problem|issue|story|question|point))\s+(?:isn't|is not|wasn't|was not|aren't|are not)\s+(?:about\s+)?[^.?!;]{2,80}[;.]\s+(?:it|this|that|the (?:real|actual))\b"),
     ("corrective_contrast", r"\bless about\b[^.?!]{0,80}\bmore about\b"),
     ("corrective_contrast", r"\bforget\b[^.?!]{1,60}[.!]\s+(?:focus|think|look)\b"),
-    ("corrective_contrast", r"\bnever (?:the issue|about)\b"),
-    ("corrective_contrast", r"\bthe real (?:problem|story|issue|question|point|lesson)\b"),
+    ("corrective_contrast", r"\bwas never the issue\b"),
+    ("corrective_contrast", r"\b(?:not|isn't|wasn't|aren't)\b[^.?!]{0,80}[.;,]\s+(?:the )?real (?:problem|story|issue|question|point)\b"),
     ("corrective_contrast", r"\bnot (?:just |only |merely )?[^.?!]{2,60},? but rather\b"),
-    ("announcing_phrase", r"\b(?:the key fact is|here'?s the twist|the lesson is|the important takeaway|the useful framing|the uncomfortable truth|a better way to think about|the important thing is|here'?s the thing|the truth is|what matters is)\b"),
-    ("ai_tell", r"\b(?:in a world where|at the end of the day|it is worth noting|it'?s worth noting|tapestry|delve|game-?changer|gradually, then suddenly)\b"),
+    ("announcing_phrase", r"\b(?:the key fact is|here'?s the twist|the lesson is (?:simple|clear)|the important takeaway|the useful framing|the uncomfortable truth|a better way to think about|the important thing is)\b"),
+    ("ai_tell", r"\b(?:in a world where|it is worth noting|it'?s worth noting|tapestry|delve|game-?changer)\b"),
 ]
 
 
@@ -253,11 +286,14 @@ ATTRIB_RE = re.compile(
     r"\b(?:according to|said|says|reported|reports|reporting|told|data from|figures from|estimates?|estimated|study|survey|filings?|filed|statement|announced|per the|found that|wrote|writes|published|analysis|poll)\b",
     re.I,
 )
+FIRST_PERSON_RE = re.compile(r"\b(?:I|I'm|I've|I'd|we|we've|my|our|me|us)\b")
+VERSION_RE = re.compile(r"\b(?:python|node|java|version|v|ios|android|windows|macos)\s?\d+(?:\.\d+)*\b", re.I)
 NUM_RE = re.compile(r"(?<![\w/.])(?:[$€£]\s?)?\d[\d,]*(?:\.\d+)?\s?(?:%|percent|million|billion|trillion|thousand|bn|m|k)?(?![\w/])", re.I)
 
 
 def _real_numbers(sentence: str) -> List[str]:
     s = re.sub(r"\]\(https?://[^)]*\)", "]", sentence)
+    s = VERSION_RE.sub(" ", s)
     found = []
     for m in NUM_RE.finditer(s):
         tok = m.group(0).strip()
@@ -271,22 +307,22 @@ def _real_numbers(sentence: str) -> List[str]:
 
 
 def check_numbers_attributed(md: str) -> Dict[str, Any]:
-    """Every sentence with a number must carry a link or attribution in the sentence or an adjacent one."""
+    """A sentence with a number needs a link in its paragraph or an attribution word in the sentence itself.
+    First-person measurements are exempt (they need a stated method, which the rubric judges)."""
     items = []
     total = 0
     for line, par in split_paragraphs(md):
         if re.match(r"^\s*(#{1,6}\s|!\[)", par):
             continue
-        sents = split_sentences(par)
-        for i, s in enumerate(sents):
+        par_has_link = bool(re.search(r"\]\(https?://", par))
+        for s in split_sentences(par):
             nums = _real_numbers(s)
             if not nums:
                 continue
             total += 1
-            window = sents[max(0, i - 1) : i + 2]
-            ok = any(re.search(r"\]\(https?://", w) or ATTRIB_RE.search(w) for w in window)
-            if not ok:
-                items.append({"line": line, "numbers": nums, "excerpt": s[:160]})
+            if FIRST_PERSON_RE.search(s) or par_has_link or ATTRIB_RE.search(s):
+                continue
+            items.append({"line": line, "numbers": nums, "excerpt": s[:160]})
     return {"sentences_with_numbers": total, "unattributed": items, "count": len(items)}
 
 
@@ -360,47 +396,106 @@ def extract_urls(md: str) -> List[str]:
     return out
 
 
-def http_status(url: str, timeout: int = 10, _depth: int = 0) -> int:
-    """HEAD then GET; follows 308 by hand (Python < 3.11 urllib does not)."""
+def fetch_link(url: str, timeout: int = 10, _depth: int = 0) -> Dict[str, Any]:
+    """HEAD then GET. Returns {"status": final status, "redirected": bool}. Follows 308 by hand (urllib < 3.11 does not)."""
     headers = {"User-Agent": "Mozilla/5.0 (compatible; judge-harness link check)"}
     last = 0
     for method in ("HEAD", "GET"):
         try:
             req = urllib.request.Request(url, method=method, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                code = r.getcode()
+                code, final = r.getcode(), r.geturl()
             if code == 200:
-                return 200
+                return {"status": 200, "redirected": final.rstrip("/") != url.rstrip("/")}
             last = code
         except urllib.error.HTTPError as e:
             last = e.code
             loc = e.headers.get("Location") if e.headers else None
             if e.code == 308 and loc and _depth < 5:
-                return http_status(urllib.parse.urljoin(url, loc), timeout, _depth + 1)
+                sub = fetch_link(urllib.parse.urljoin(url, loc), timeout, _depth + 1)
+                sub["redirected"] = True
+                return sub
         except Exception:
             last = 0
-    return last
+    return {"status": last, "redirected": False}
 
 
-def check_links(md: str, cache_path: Optional[Path] = None, fetch: Callable[[str], int] = http_status) -> Dict[str, Any]:
-    cache: Dict[str, int] = {}
+def http_status(url: str, timeout: int = 10) -> int:
+    return fetch_link(url, timeout)["status"]
+
+
+def _as_link_result(v: Any) -> Dict[str, Any]:
+    if isinstance(v, dict):
+        return {"status": int(v.get("status", 0)), "redirected": bool(v.get("redirected", False))}
+    return {"status": int(v), "redirected": False}
+
+
+def _cacheable(res: Dict[str, Any]) -> bool:
+    """Timeouts, DNS failures (status 0) and 5xx are transient and never cached."""
+    return res["status"] != 0 and res["status"] < 500
+
+
+def classify_link(res: Dict[str, Any]) -> str:
+    s = res["status"]
+    if s == 200:
+        return "redirect" if res["redirected"] else "ok"
+    if 300 <= s < 400:
+        return "redirect"
+    if s in BLOCKED_STATUSES:
+        return "blocked"
+    return "failed"
+
+
+def check_links(md: str, cache_path: Optional[Path] = None, fetch: Callable[[str], Any] = fetch_link) -> Dict[str, Any]:
+    """Only definite failures (404, 410, 5xx, no response) count. 401/403/429 are `blocked`, redirects are `redirect`."""
+    cache: Dict[str, Any] = {}
     if cache_path and cache_path.exists():
         try:
             cache = json.loads(cache_path.read_text())
         except ValueError:
             cache = {}
     urls = extract_urls(md)
-    results = {}
+    failed: Dict[str, int] = {}
+    blocked: List[str] = []
+    redirect: Dict[str, int] = {}
     for u in urls:
-        if u not in cache:
-            cache[u] = fetch(u)
-        results[u] = cache[u]
+        res = _as_link_result(cache[u]) if u in cache else None
+        if res is None:
+            res = _as_link_result(fetch(u))
+            if _cacheable(res):
+                cache[u] = res
+        kind = classify_link(res)
+        if kind == "failed":
+            failed[u] = res["status"]
+        elif kind == "blocked":
+            blocked.append(u)
+        elif kind == "redirect":
+            redirect[u] = res["status"]
     if cache_path:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(cache, indent=1, sort_keys=True))
-    bad = {u: c for u, c in results.items() if c != 200}
-    blocked = sorted(u for u, c in bad.items() if c in (401, 403, 429))  # likely bot blocks; still counted as non-200
-    return {"total": len(urls), "non_200": bad, "count": len(bad), "bot_blocked_subset": blocked}
+    return {"total": len(urls), "failed": failed, "non_200": failed, "blocked": blocked, "redirect": redirect, "count": len(failed)}
+
+
+def _norm_url(u: str) -> str:
+    return u.split("#")[0].rstrip("/").lower()
+
+
+def check_links_kept(md0: str, md1: str, defects: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Every source link in v0 must remain in v1 unless a feedback item cites that span (the URL or its anchor text)."""
+    anchors = {_norm_url(u): norm_for_quote(a) for a, u in re.findall(r"\[([^\]]+)\]\((https?://[^)\s]+)", md0)}
+    kept = {_norm_url(u) for u in extract_urls(md1)}
+    quotes = [norm_for_quote(d.get("quote", "")).lower() for d in defects]
+    removed = []
+    for u in extract_urls(md0):
+        n = _norm_url(u)
+        if n in kept:
+            continue
+        a = anchors.get(n, "").lower()
+        cited = any(n in q or u.lower() in q or (len(a) >= 4 and a in q) for q in quotes)
+        removed.append({"url": u, "anchor": anchors.get(n, ""), "cited": cited})
+    uncited = [r for r in removed if not r["cited"]]
+    return {"removed": removed, "count": len(uncited)}
 
 
 def run_v6_checker(path: Path, checker: Optional[Path] = DEFAULT_V6_CHECKER) -> Dict[str, Any]:
@@ -414,11 +509,21 @@ def run_v6_checker(path: Path, checker: Optional[Path] = DEFAULT_V6_CHECKER) -> 
         return {"available": True, "ok": None, "errors": [{"code": "checker_crash", "message": str(e)}]}
 
 
-HARD_GATES = ("v6_format", "em_dash", "banned_patterns", "numbers_attributed", "links_200", "duplicate_paragraphs")
+def word_count(md: str) -> int:
+    return len(re.findall(r"\w+", prose_only(md)))
+
+
+def prose_ban_score(report: Dict[str, Any], md: str) -> Dict[str, Any]:
+    """Deterministic prose-ban sub-score reported beside the judge score: bans counted by code, 10 - 2 per hit per 1000 words."""
+    v6_errors = len(report["v6_format"].get("errors", [])) if report["v6_format"].get("ok") is False else 0
+    n = report["em_dash"]["count"] + report["banned_patterns"]["count"] + v6_errors
+    words = max(word_count(md), 1)
+    per_k = round(n / words * 1000, 3)
+    return {"hits": n, "words": words, "hits_per_1000_words": per_k, "score10": round(max(0.0, 10 - 2 * per_k), 2)}
 
 
 def run_gates(md: str, path: Optional[Path] = None, cache_path: Optional[Path] = None,
-              fetch: Callable[[str], int] = http_status, checker: Optional[Path] = DEFAULT_V6_CHECKER,
+              fetch: Callable[[str], Any] = fetch_link, checker: Optional[Path] = DEFAULT_V6_CHECKER,
               check_net: bool = True) -> Dict[str, Any]:
     report: Dict[str, Any] = {}
     if path is not None:
@@ -428,7 +533,7 @@ def run_gates(md: str, path: Optional[Path] = None, cache_path: Optional[Path] =
     report["em_dash"] = check_em_dash(md)
     report["banned_patterns"] = check_banned(md)
     report["numbers_attributed"] = check_numbers_attributed(md)
-    report["links_200"] = check_links(md, cache_path, fetch) if check_net else {"total": 0, "non_200": {}, "count": 0, "skipped": True}
+    report["links_200"] = check_links(md, cache_path, fetch) if check_net else {"total": 0, "failed": {}, "non_200": {}, "blocked": [], "redirect": {}, "count": 0, "skipped": True}
     report["duplicate_paragraphs"] = check_duplicates(md)
     failed = []
     if report["v6_format"]["ok"] is False:
@@ -439,10 +544,12 @@ def run_gates(md: str, path: Optional[Path] = None, cache_path: Optional[Path] =
     report["failed_gates"] = failed
     report["failed_count"] = len(failed)
     report["hard_pass"] = not failed
+    report["prose_bans"] = prose_ban_score(report, md)
     return report
 
 
 def gate_summary_for_prompt(report: Dict[str, Any], limit: int = 12) -> str:
+    """Definite failures only. Blocked (401/403/429) and redirected links are not defects and are not shown."""
     lines = []
     if report["v6_format"].get("ok") is False:
         for e in report["v6_format"]["errors"][:5]:
@@ -452,8 +559,8 @@ def gate_summary_for_prompt(report: Dict[str, Any], limit: int = 12) -> str:
     for h in report["banned_patterns"]["hits"][:limit]:
         lines.append(f"- banned pattern {h['pattern']} line {h['line']}: \"{h['excerpt']}\"")
     for h in report["numbers_attributed"]["unattributed"][:limit]:
-        lines.append(f"- number without nearby link or attribution line {h['line']}: \"{h['excerpt']}\"")
-    for u, c in list(report["links_200"]["non_200"].items())[:limit]:
+        lines.append(f"- number without link in paragraph or attribution in sentence, line {h['line']}: \"{h['excerpt']}\"")
+    for u, c in list(report["links_200"]["failed"].items())[:limit]:
         lines.append(f"- link returned {c}: {u}")
     for d in report["duplicate_paragraphs"]["items"][:limit]:
         lines.append(f"- duplicate text line {d['line']} (first at {d['first_line']}): \"{d['excerpt']}\"")
@@ -471,17 +578,20 @@ class Route:
     spec: str            # "claude:opus" | "hermes:<provider>:<model>"
     family: str
     model: str
+    fallback: bool = False   # used only because a subscription route failed; logged as fallback
 
 
 def parse_route(name: str, spec: str) -> Route:
+    fallback = spec.endswith(",fallback")
+    spec = spec.replace(",fallback", "")
     parts = spec.split(":")
     if parts[0] == "claude" and len(parts) == 2:
-        return Route(name, spec, "claude", parts[1])
+        return Route(name, spec, "claude", parts[1], fallback)
     if parts[0] == "hermes" and len(parts) == 3:
         fam = FAMILY_OF_PROVIDER.get(parts[1])
         if fam is None:
             raise ValueError(f"unknown hermes provider family: {parts[1]}")
-        return Route(name, spec, fam, parts[2])
+        return Route(name, spec, fam, parts[2], fallback)
     raise ValueError(f"bad route spec: {spec}")
 
 
@@ -490,7 +600,8 @@ def check_roles(reviser: str, feedback: str, verifier: str, available_verifier_f
     """Families must differ pairwise: reviser != feedback != verifier (and reviser != verifier).
 
     A violation is 'avoidable' when another available verifier family would satisfy the constraint.
-    Avoidable violations raise RoleViolation unless allow_degraded; unavoidable ones are recorded as degraded.
+    Avoidable verifier violations raise RoleViolation; a feedback giver sharing the reviser family needs allow_degraded.
+    Result independence: full | degraded | unknown (writer family not recorded; never reported as full).
     """
     violations = []
     if feedback == reviser:
@@ -499,17 +610,43 @@ def check_roles(reviser: str, feedback: str, verifier: str, available_verifier_f
         violations.append(f"feedback family == verifier family ({feedback})")
     if reviser == verifier:
         violations.append(f"reviser family == verifier family ({verifier})")
-    if writer and writer != "unknown" and writer == verifier:
+    writer_known = bool(writer) and writer != "unknown"
+    if writer_known and writer == verifier:
         violations.append(f"writer family == verifier family ({verifier})")
-    if not violations:
-        return {"independence": "full", "reasons": []}
-    alt = [f for f in available_verifier_families if f not in (reviser, feedback, writer)]
-    verifier_violation = feedback == verifier or reviser == verifier or bool(writer and writer != "unknown" and writer == verifier)
-    if verifier_violation and alt:
-        raise RoleViolation("; ".join(violations) + f"; an independent verifier family is available: {alt}")
-    if not verifier_violation and not allow_degraded:
-        raise RoleViolation("; ".join(violations))
-    return {"independence": "degraded", "reasons": violations}
+    if violations:
+        alt = [f for f in available_verifier_families if f not in (reviser, feedback, writer)]
+        verifier_violation = feedback == verifier or reviser == verifier or (writer_known and writer == verifier)
+        if verifier_violation and alt:
+            raise RoleViolation("; ".join(violations) + f"; an independent verifier family is available: {alt}")
+        if not verifier_violation and not allow_degraded:
+            raise RoleViolation("; ".join(violations))
+        reasons = violations + ([] if writer_known else ["writer family unknown"])
+        return {"independence": "degraded", "reasons": reasons}
+    if not writer_known:
+        return {"independence": "unknown", "reasons": ["writer family unknown"]}
+    return {"independence": "full", "reasons": []}
+
+
+def arm_independence(writer: Optional[str], reviser: str, feedback: str, verifiers: Dict[str, str],
+                     allow_degraded: bool) -> Dict[str, Any]:
+    """Per-arm roles. verifiers: name -> family. A verifier of the feedback family is a same_family cell, not an error."""
+    cells: Dict[str, str] = {}
+    reasons: List[str] = []
+    if feedback == reviser:
+        if not allow_degraded:
+            raise RoleViolation(f"feedback family == reviser family ({feedback})")
+        reasons.append(f"feedback family == reviser family ({feedback})")
+    writer_known = bool(writer) and writer != "unknown"
+    for name, fam in verifiers.items():
+        if fam == reviser:
+            raise RoleViolation(f"verifier {name} family == reviser family ({fam})")
+        cells[name] = "same_family" if fam == feedback else "ok"
+        if writer_known and fam == writer:
+            reasons.append(f"verifier {name} family == writer family ({fam})")
+    if not writer_known:
+        reasons.append("writer family unknown")
+    independence = "degraded" if (feedback == reviser or any("== writer" in r for r in reasons)) else ("unknown" if not writer_known else "full")
+    return {"independence": independence, "reasons": reasons, "cells": cells}
 
 
 # --------------------------------------------------------------------------- providers
@@ -548,17 +685,26 @@ class FakeProvider(Provider):
         return CallResult(text, 0.01, {"input_tokens": len(prompt) // 4, "output_tokens": len(text) // 4}, None, self.model_id)
 
 
+def claude_cmd(model: str) -> List[str]:
+    return ["claude", "-p", "--model", model, "--tools", "", "--disable-slash-commands", "--no-session-persistence",
+            "--setting-sources", "", "--system-prompt", JUDGE_SYSTEM, "--output-format", "json"]
+
+
+def hermes_cmd(provider: str, model: str, prompt: str, usage_path: str) -> List[str]:
+    # --ignore-user-config drops the config.yaml fallback chain: without it a rate-limited provider is silently
+    # replaced by the next provider (observed: openai-codex calls were answered by deepseek-flash).
+    return ["hermes", "-z", prompt, "--provider", provider, "-m", model, "--usage-file", usage_path, "--ignore-user-config", "--ignore-rules"]
+
+
 class ClaudeCli(Provider):
     def __init__(self, model: str, workdir: Path):
         self.model, self.workdir = model, workdir
 
     def call(self, prompt: str, timeout: int = 600) -> CallResult:
-        cmd = ["claude", "-p", "--model", self.model, "--tools", "", "--disable-slash-commands", "--no-session-persistence",
-               "--setting-sources", "", "--system-prompt", JUDGE_SYSTEM, "--output-format", "json"]
         env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
         t0 = time.time()
         try:
-            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=str(self.workdir), env=env)
+            r = subprocess.run(claude_cmd(self.model), input=prompt, capture_output=True, text=True, timeout=timeout, cwd=str(self.workdir), env=env)
         except subprocess.TimeoutExpired:
             return CallResult("", time.time() - t0, {}, error=f"timeout {timeout}s", model_id=self.model)
         secs = time.time() - t0
@@ -573,7 +719,7 @@ class ClaudeCli(Provider):
         return CallResult(data.get("result", ""), secs, {
             "input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
             "cache_read_tokens": usage.get("cache_read_input_tokens"), "cache_write_tokens": usage.get("cache_creation_input_tokens"),
-            "cost_usd_list": data.get("total_cost_usd")}, None, model_id)
+            "cost_usd_list": data.get("total_cost_usd"), "served_provider": "claude"}, None, model_id)
 
 
 class HermesCli(Provider):
@@ -583,19 +729,20 @@ class HermesCli(Provider):
     def call(self, prompt: str, timeout: int = 600) -> CallResult:
         fd, usage_path = tempfile.mkstemp(prefix="hermes-usage-", suffix=".json", dir=str(self.workdir))
         os.close(fd)
-        cmd = ["hermes", "-z", prompt, "--provider", self.provider, "-m", self.model, "--usage-file", usage_path, "--ignore-rules"]
         t0 = time.time()
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(self.workdir))
+            r = subprocess.run(hermes_cmd(self.provider, self.model, prompt, usage_path), capture_output=True, text=True, timeout=timeout, cwd=str(self.workdir))
         except subprocess.TimeoutExpired:
             return CallResult("", time.time() - t0, {}, error=f"timeout {timeout}s", model_id=self.model)
         secs = time.time() - t0
         usage: Dict[str, Any] = {}
+        raw_u: Dict[str, Any] = {}
         try:
-            u = json.loads(Path(usage_path).read_text())
-            usage = {"input_tokens": u.get("input_tokens"), "output_tokens": u.get("output_tokens"),
-                     "cache_read_tokens": u.get("cache_read_tokens"), "cache_write_tokens": u.get("cache_write_tokens"),
-                     "reasoning_tokens": u.get("reasoning_tokens"), "cost_usd_est": u.get("estimated_cost_usd")}
+            raw_u = json.loads(Path(usage_path).read_text())
+            usage = {"input_tokens": raw_u.get("input_tokens"), "output_tokens": raw_u.get("output_tokens"),
+                     "cache_read_tokens": raw_u.get("cache_read_tokens"), "cache_write_tokens": raw_u.get("cache_write_tokens"),
+                     "reasoning_tokens": raw_u.get("reasoning_tokens"), "cost_usd_est": raw_u.get("estimated_cost_usd"),
+                     "served_provider": raw_u.get("provider"), "served_model": raw_u.get("model")}
         except Exception:
             pass
         finally:
@@ -603,9 +750,12 @@ class HermesCli(Provider):
                 os.unlink(usage_path)
             except OSError:
                 pass
-        if r.returncode != 0 or not r.stdout.strip():
-            return CallResult(r.stdout, secs, usage, error=f"rc={r.returncode} {(r.stderr or r.stdout)[-300:]}", model_id=self.model)
-        return CallResult(r.stdout.strip(), secs, usage, None, self.model)
+        served = usage.get("served_provider")
+        if r.returncode != 0 or not r.stdout.strip() or raw_u.get("failed"):
+            return CallResult(r.stdout, secs, usage, error=f"rc={r.returncode} failed={raw_u.get('failed')} {(r.stderr or r.stdout)[-300:]}", model_id=self.model)
+        if served != self.provider:
+            return CallResult(r.stdout, secs, usage, error=f"fallback: requested provider {self.provider}, served by {served}", model_id=usage.get("served_model") or self.model)
+        return CallResult(r.stdout.strip(), secs, usage, None, usage.get("served_model") or self.model)
 
 
 def make_provider(route: Route, workdir: Path) -> Provider:
@@ -621,7 +771,7 @@ def make_provider(route: Route, workdir: Path) -> Provider:
 class ExperimentStore:
     """Append-only results.jsonl; one rubric hash per experiment; call and wall-time budgets."""
 
-    def __init__(self, out_dir: Path, rubric_hash: str, max_calls: int = 80, max_wall_seconds: float = 2700.0):
+    def __init__(self, out_dir: Path, rubric_hash: str, max_calls: int = 130, max_wall_seconds: float = 3600.0):
         self.dir = Path(out_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / "raw").mkdir(exist_ok=True)
@@ -632,12 +782,24 @@ class ExperimentStore:
         self.calls = 0
         self.t_start = time.time()
         self.model_seconds = 0.0
+        self.header: Optional[Dict[str, Any]] = None
         if self.path.exists():
             for row in self.rows():
                 if row.get("rubric_hash") not in (None, rubric_hash):
                     raise RubricHashMismatch(f"results.jsonl holds rubric {row.get('rubric_hash')}, current {rubric_hash}")
                 if row.get("kind") == "model_call":
                     self.calls += 1
+                if row.get("kind") == "header":
+                    self.header = row.get("header")
+
+    def ensure_header(self, header: Dict[str, Any]) -> None:
+        """Seed, verifiers and runs are part of the experiment identity: refuse to resume with different ones."""
+        if self.header is not None:
+            if self.header != header:
+                raise HeaderMismatch(f"experiment header differs: stored {self.header}, now {header}")
+            return
+        self.header = header
+        self.append({"kind": "header", "header": header})
 
     def rows(self) -> List[Dict[str, Any]]:
         if not self.path.exists():
@@ -652,6 +814,10 @@ class ExperimentStore:
                 raise BudgetExceeded(f"wall-time cap {self.max_wall}s reached")
             self.calls += 1
             return self.calls
+
+    def add_seconds(self, s: float) -> None:
+        with self.lock:
+            self.model_seconds += s
 
     def append(self, row: Dict[str, Any]) -> None:
         if row.get("rubric_hash") not in (None, self.rubric_hash):
@@ -676,9 +842,16 @@ class Caller:
     def __init__(self, store: ExperimentStore, providers: Dict[str, Provider], routes: Dict[str, Route], timeout: int = 600):
         self.store, self.providers, self.routes, self.timeout = store, providers, routes, timeout
 
+    def _row(self, n: int, role: str, route: Route, res: CallResult, raw_path: str, draft: str, version: str, run: int, attempt: int) -> Dict[str, Any]:
+        return {"kind": "model_call", "call_no": n, "role": role, "route": route.name, "model": res.model_id or route.model,
+                "family": route.family, "route_kind": "fallback" if route.fallback else "primary",
+                "served_provider": (res.usage or {}).get("served_provider"),
+                "draft": draft, "version": version, "run": run, "attempt": attempt,
+                "seconds": round(res.seconds, 2), "usage": res.usage, "raw_path": raw_path}
+
     def call_json(self, role: str, route_name: str, prompt: str, validator: Callable[[Any, str], Any], *,
                   draft: str, version: str, run: int, extra: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Any], Dict[str, Any]]:
-        """One logical call: up to 2 attempts (retry once on provider error or malformed output). Never guesses."""
+        """One logical call: up to 2 attempts (retry once on provider error or malformed/invalid output). Never guesses."""
         route = self.routes[route_name]
         last_row: Dict[str, Any] = {}
         for attempt in (1, 2):
@@ -690,18 +863,13 @@ class Caller:
                 try:
                     parsed = validator(extract_json(res.text), res.text)
                 except ValueError as e:
-                    perr = f"malformed: {e}"
-            row = {
-                "kind": "model_call", "call_no": n, "role": role, "route": route.name, "model": res.model_id or route.model,
-                "family": route.family, "draft": draft, "version": version, "run": run, "attempt": attempt,
-                "seconds": round(res.seconds, 2), "usage": res.usage, "raw_path": raw_path,
-                "status": "ok" if (res.error is None and perr is None) else "error",
-                "error": res.error or perr, "parsed": parsed,
-            }
+                    perr = f"invalid: {e}"
+            row = self._row(n, role, route, res, raw_path, draft, version, run, attempt)
+            row.update({"status": "ok" if (res.error is None and perr is None) else "error", "error": res.error or perr, "parsed": parsed})
             if extra:
                 row.update(extra)
             self.store.append(row)
-            self.store.model_seconds += res.seconds
+            self.store.add_seconds(res.seconds)
             last_row = row
             if row["status"] == "ok":
                 return parsed, row
@@ -713,63 +881,79 @@ class Caller:
         n = self.store.reserve_call()
         res = self.providers[route_name].call(prompt, self.timeout)
         raw_path = self.store.write_raw(n, f"{role}-{draft}-{version}-r{run}", res.text or (res.error or ""))
-        row = {
-            "kind": "model_call", "call_no": n, "role": role, "route": route.name, "model": res.model_id or route.model,
-            "family": route.family, "draft": draft, "version": version, "run": run, "attempt": 1,
-            "seconds": round(res.seconds, 2), "usage": res.usage, "raw_path": raw_path,
-            "status": "ok" if (res.error is None and res.text.strip()) else "error",
-            "error": res.error or (None if res.text.strip() else "empty output"), "parsed": None,
-        }
+        row = self._row(n, role, route, res, raw_path, draft, version, run, 1)
+        ok = res.error is None and bool(res.text.strip())
+        row.update({"status": "ok" if ok else "error", "error": res.error or (None if res.text.strip() else "empty output"), "parsed": None})
         if extra:
             row.update(extra)
         self.store.append(row)
-        self.store.model_seconds += res.seconds
-        return (res.text if row["status"] == "ok" else None), row
+        self.store.add_seconds(res.seconds)
+        return (res.text if ok else None), row
 
 
 # --------------------------------------------------------------------------- prompts + validators
 
 
 def score_prompt(rubric: Dict[str, Any], order: Sequence[str], stripped_text: str) -> str:
-    ids_example = ", ".join(f'"{i}": {{"score": 0, "quote": ""}}' for i in order[:2]) + ", ..."
+    ex = ", ".join(f'"{i}": {{"score": 0, "quotes": ["<verbatim passage>"]}}' for i in order[:2]) + ", ..."
     rules = "\n".join(f"- {r}" for r in rubric["rules"])
     return (
         "You are an independent editor scoring one Medium article against a fixed rubric.\n"
-        "Score every criterion 0, 1, or 2 using its anchors.\n\n"
+        "Score every criterion 0, 1, or 2 using its anchors and quote counts.\n\n"
         f"Rules:\n{rules}\n\n"
         f"CRITERIA (score all {len(order)}):\n{render_rubric_for_prompt(rubric, order)}\n\n"
         "ARTICLE (format-stripped plain text; TITLE, SUBTITLE and SECTION label the headings, [source: host] marks a link):\n"
         "<<<ARTICLE\n" + stripped_text + "ARTICLE>>>\n\n"
         "Return one JSON object and nothing else, shaped exactly like:\n"
-        '{"criteria": {' + ids_example + "}}\n"
-        'Use every criterion id once. "quote" is a verbatim excerpt from the article; it is required when score is 0 or 1.\n'
+        '{"criteria": {' + ex + "}}\n"
+        'Use every criterion id once. "quotes" is a list of verbatim passages from the article, each at least 20 characters, with no ellipses.\n'
     )
 
 
 def make_score_validator(rubric: Dict[str, Any], stripped_text: str) -> Callable[[Any, str], Any]:
-    ids = [c["id"] for c in flat_criteria(rubric)]
+    crit_list = flat_criteria(rubric)
+    ids = [c["id"] for c in crit_list]
 
     def validate(obj: Any, raw: str) -> Dict[str, Any]:
         if not isinstance(obj, dict) or not isinstance(obj.get("criteria"), dict):
             raise ValueError("no criteria object")
         crit = obj["criteria"]
+        invalid: List[str] = []
         scores: Dict[str, int] = {}
-        quotes: Dict[str, Any] = {}
-        for cid in ids:
+        detail: Dict[str, Any] = {}
+        capped = 0
+        for c in crit_list:
+            cid = c["id"]
             e = crit.get(cid)
             if not isinstance(e, dict):
-                raise ValueError(f"missing criterion {cid}")
+                invalid.append(f"{cid}:missing")
+                continue
             s = e.get("score")
             if isinstance(s, bool) or not isinstance(s, int) or s not in (0, 1, 2):
-                raise ValueError(f"bad score for {cid}: {s!r}")
-            q = e.get("quote") or ""
-            if s < 2 and not str(q).strip():
-                raise ValueError(f"missing quote for {cid}")
-            scores[cid] = s
-            quotes[cid] = {"quote": q, "found": (quote_in_text(q, stripped_text) if q else None)}
+                invalid.append(f"{cid}:score")
+                continue
+            qs = e.get("quotes")
+            if isinstance(qs, str):
+                qs = [qs]
+            if not isinstance(qs, list) or not qs:
+                invalid.append(f"{cid}:no_quote")
+                continue
+            bad = [q for q in qs if not verify_quote(q, stripped_text)]
+            if bad:
+                invalid.append(f"{cid}:unverified_quote")
+                continue
+            n2, n1 = criterion_counts(c)
+            distinct = len({norm_for_quote(q).strip(" .…") for q in qs})
+            cap = 2 if distinct >= n2 else (1 if distinct >= n1 else 0)
+            eff = min(s, cap)
+            if eff < s:
+                capped += 1
+            scores[cid] = eff
+            detail[cid] = {"model_score": s, "score": eff, "quotes": len(qs), "distinct": distinct}
+        if invalid:
+            raise ValueError("invalid criteria: " + ", ".join(invalid))
         scaled = scale_scores(scores, rubric)
-        return {"scores": scores, "quotes": quotes, "total10": scaled["total10"], "categories": scaled["categories"],
-                "quotes_unverified": sum(1 for v in quotes.values() if v["found"] is False)}
+        return {"scores": scores, "detail": detail, "total10": scaled["total10"], "categories": scaled["categories"], "capped_by_quote_count": capped}
 
     return validate
 
@@ -817,7 +1001,7 @@ def feedback_prompt(rubric: Dict[str, Any], md: str, gate_text: str) -> str:
         f"CRITERIA:\n{render_rubric_for_prompt(rubric, order)}\n\n"
         f"GATE REPORT (deterministic checks already run on this draft):\n{gate_text}\n\n"
         "<<<DRAFT\n" + md + "\nDRAFT>>>\n\n"
-        'Return one JSON object and nothing else: {"defects": [{"rank": 1, "criterion": "E1", "quote": "...", "fix": "..."}]}\n'
+        'Return one JSON object and nothing else: {"defects": [{"rank": 1, "criterion": "A1", "quote": "...", "fix": "..."}]}\n'
     )
 
 
@@ -840,7 +1024,8 @@ def revise_prompt(md: str, defects: List[Dict[str, Any]], gate_text: str) -> str
     items = "\n".join(f'{d["rank"]}. [{d["criterion"]}] span: "{d["quote"]}"\n   fix: {d["fix"]}' for d in defects)
     return (
         "You are revising a Medium draft once. Edit ONLY the spans cited in the defect list and the spans flagged in the gate report. "
-        "Leave every other line byte-for-byte unchanged. Do not add new facts, numbers, quotes or links that are not already in the draft. "
+        "Leave every other line byte-for-byte unchanged. Do not add new facts, numbers or quotes that are not already in the draft. "
+        "Keep every existing link unless a defect cites that exact span. "
         "Keep the markdown structure (title, H3 subtitle directly under it, headings, links, image line).\n"
         "Write prose with no em dashes, no corrective contrast (not X, but Y), no rhetorical question answered by the writer, "
         "no announcing phrases, no aphorisms.\n\n"
@@ -862,8 +1047,7 @@ def diff_report(old: str, new: str, defects: List[Dict[str, Any]], gate_report: 
     old_l, new_l = old.split("\n"), new.split("\n")
     sm = difflib.SequenceMatcher(a=old_l, b=new_l, autojunk=False)
     cited = [norm_for_quote(d["quote"]) for d in defects if d.get("quote")]
-    for key in ("banned_patterns",):
-        cited += [norm_for_quote(h["excerpt"]) for h in gate_report[key]["hits"]]
+    cited += [norm_for_quote(h["excerpt"]) for h in gate_report["banned_patterns"]["hits"]]
     cited += [norm_for_quote(h["excerpt"]) for h in gate_report["numbers_attributed"]["unattributed"]]
     cited += [norm_for_quote(h["excerpt"]) for h in gate_report["duplicate_paragraphs"]["items"]]
     blocks = out_of_scope = changed = 0
@@ -900,44 +1084,82 @@ class DraftSpec:
     path: Path
 
 
+def summarise_scores(runs: List[Dict[str, Any]], rubric: Dict[str, Any], expected: int, errors: int = 0) -> Dict[str, Any]:
+    """Median and range over ok runs. With fewer ok runs than `expected` the cell is `insufficient` and no gain is taken from it."""
+    out: Dict[str, Any] = {"n_ok": len(runs), "expected": expected, "runs_error": errors,
+                           "status": "ok" if len(runs) >= expected else "insufficient", "totals": [r["total10"] for r in runs]}
+    out["total"] = median_range(out["totals"])
+    out["categories"] = {cat["id"]: median_range([r["categories"][cat["id"]] for r in runs]) for cat in rubric["categories"]}
+    out["capped_by_quote_count"] = sum(r.get("capped_by_quote_count", 0) for r in runs)
+    # headroom: criteria at the maximum (2) in every ok run
+    ids = [c["id"] for c in flat_criteria(rubric)]
+    out["criteria_at_max_all_runs"] = [i for i in ids if runs and all(r["scores"][i] == 2 for r in runs)]
+    return out
+
+
 def score_version(caller: Caller, rubric: Dict[str, Any], verifier: str, draft: str, version: str, md: str,
                   runs: int, seed: str) -> Dict[str, Any]:
     stripped = strip_format(md)
     ids = [c["id"] for c in flat_criteria(rubric)]
     validator = make_score_validator(rubric, stripped)
-    results: List[Optional[Dict[str, Any]]] = [None] * runs
+    ok_runs: List[Dict[str, Any]] = []
     errors = 0
     for run in range(1, runs + 1):
-        order = seeded_order(ids, f"{seed}|{draft}|{version}|{run}")
+        order = seeded_order(ids, score_order_seed(seed, draft, run))
         parsed, row = caller.call_json("verifier_score", verifier, score_prompt(rubric, order, stripped), validator,
-                                       draft=draft, version=version, run=run, extra={"criterion_order": order})
+                                       draft=draft, version=version, run=run, extra={"criterion_order": order, "verifier": verifier})
         if parsed is None:
             errors += 1
-        results[run - 1] = parsed
-    return summarise_scores([r for r in results if r], rubric, errors)
+        else:
+            ok_runs.append(parsed)
+    return summarise_scores(ok_runs, rubric, runs, errors)
 
 
-def summarise_scores(runs: List[Dict[str, Any]], rubric: Dict[str, Any], errors: int = 0) -> Dict[str, Any]:
-    out: Dict[str, Any] = {"runs_ok": len(runs), "runs_error": errors, "totals": [r["total10"] for r in runs]}
-    out["total"] = median_range(out["totals"])
-    cats = {}
-    for cat in rubric["categories"]:
-        cats[cat["id"]] = median_range([r["categories"][cat["id"]] for r in runs])
-    out["categories"] = cats
-    out["quotes_unverified"] = sum(r["quotes_unverified"] for r in runs)
-    return out
+def gate_counts(g: Dict[str, Any]) -> Dict[str, Any]:
+    return {"v6_format_ok": g["v6_format"]["ok"], "em_dash": g["em_dash"]["count"], "banned": g["banned_patterns"]["count"],
+            "numbers_unattributed": g["numbers_attributed"]["count"], "links_failed": g["links_200"]["count"],
+            "links_blocked": len(g["links_200"].get("blocked", [])), "links_redirect": len(g["links_200"].get("redirect", {})),
+            "duplicates": g["duplicate_paragraphs"]["count"], "prose_ban_score10": g["prose_bans"]["score10"], "prose_ban_hits": g["prose_bans"]["hits"]}
+
+
+def _gain(v0: Dict[str, Any], v1: Dict[str, Any]) -> Dict[str, Any]:
+    if v0.get("status") != "ok" or v1.get("status") != "ok" or v0["total"]["median"] is None or v1["total"]["median"] is None:
+        return {"total": None, "categories": {}, "status": "insufficient"}
+    cats = {k: round(v1["categories"][k]["median"] - v["median"], 3) for k, v in v0["categories"].items()}
+    return {"total": round(v1["total"]["median"] - v0["total"]["median"], 3), "categories": cats, "status": "ok"}
+
+
+def run_verifier_cell(caller: Caller, rubric: Dict[str, Any], cfg: Dict[str, Any], vname: str, draft: str, version: str,
+                      md0: str, md1: str, v0: Dict[str, Any], fb_name: str, same_family: bool) -> Dict[str, Any]:
+    v1 = score_version(caller, rubric, vname, draft, version, md1, cfg["runs"], cfg["seed"])
+    cell: Dict[str, Any] = {"same_family": same_family, "v0": v0, "v1": v1, "gain": _gain(v0, v1)}
+    p1, _ = caller.call_json("verifier_pairwise", vname, pairwise_prompt(strip_format(md0), strip_format(md1)), validate_pairwise,
+                             draft=draft, version=version, run=1, extra={"order": "v0=A,v1=B", "feedback": fb_name, "verifier": vname})
+    p2, _ = caller.call_json("verifier_pairwise", vname, pairwise_prompt(strip_format(md1), strip_format(md0)), validate_pairwise,
+                             draft=draft, version=version, run=2, extra={"order": "v1=A,v0=B", "feedback": fb_name, "verifier": vname})
+    cell["pairwise"] = {"v0_first": p1 and p1["winner"], "v1_first": p2 and p2["winner"],
+                        "verdict": pairwise_verdict(p1 and p1["winner"], p2 and p2["winner"])}
+    return cell
+
+
+def headline_gain(cells: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Mean gain over verifiers that are not same_family and have enough ok runs."""
+    used = {k: c["gain"]["total"] for k, c in cells.items() if not c["same_family"] and c["gain"].get("total") is not None}
+    if not used:
+        return {"value": None, "verifiers": []}
+    return {"value": round(sum(used.values()) / len(used), 3), "verifiers": sorted(used)}
 
 
 def run_feedback_arm(caller: Caller, rubric: Dict[str, Any], cfg: Dict[str, Any], draft: DraftSpec, md0: str, gate0: Dict[str, Any],
-                     v0_scores: Dict[str, Any], fb_name: str, fb_route: str, expected_degraded: bool) -> Dict[str, Any]:
-    reviser, verifier = cfg["reviser"], cfg["verifier"]
+                     v0_by_verifier: Dict[str, Dict[str, Any]], fb_name: str, fb_route: str, expected_degraded: bool) -> Dict[str, Any]:
+    reviser = cfg["reviser"]
     routes = caller.routes
     out_dir: Path = caller.store.dir
-    arm: Dict[str, Any] = {"draft": draft.name, "feedback": fb_name, "feedback_route": fb_route, "status": "started"}
-    role = check_roles(routes[reviser].family, routes[fb_route].family, routes[verifier].family,
-                       cfg.get("available_verifier_families", []), allow_degraded=expected_degraded, writer=cfg.get("writer_family"))
+    arm: Dict[str, Any] = {"draft": draft.name, "feedback": fb_name, "feedback_route": fb_route, "status": "started", "hard_fail": []}
+    verifier_fams = {v: routes[v].family for v in cfg["verifiers"]}
+    role = arm_independence(cfg.get("writer_family"), routes[reviser].family, routes[fb_route].family, verifier_fams, expected_degraded)
     arm["independence"] = role
-    caller.store.append({"kind": "arm", "draft": draft.name, "feedback": fb_name, "independence": role["independence"], "reasons": role["reasons"]})
+    caller.store.append({"kind": "arm", "draft": draft.name, "feedback": fb_name, "independence": role["independence"], "reasons": role["reasons"], "cells": role["cells"]})
     gate_text = gate_summary_for_prompt(gate0)
     version = f"v1-{fb_name}"
     fb, row = caller.call_json("feedback", fb_route, feedback_prompt(rubric, md0, gate_text), make_feedback_validator(md0),
@@ -958,86 +1180,107 @@ def run_feedback_arm(caller: Caller, rubric: Dict[str, Any], cfg: Dict[str, Any]
     d = diff_report(md0, md1, fb["defects"], gate0)
     (out_dir / f"{draft.name}.{version}.diff").write_text(d["unified"])
     arm["diff"] = {k: v for k, v in d.items() if k != "unified"}
-    gate1 = run_gates(md1, out_dir / f"{draft.name}.{version}.md", out_dir / "links-cache.json", cfg.get("fetch", http_status),
+    gate1 = run_gates(md1, out_dir / f"{draft.name}.{version}.md", out_dir / "links-cache.json", cfg.get("fetch", fetch_link),
                       cfg.get("checker", DEFAULT_V6_CHECKER), cfg.get("check_net", True))
     (out_dir / f"{draft.name}.{version}.gates.json").write_text(json.dumps(gate1, indent=1, ensure_ascii=False))
     arm["gates_v1"] = {"failed_gates": gate1["failed_gates"], "counts": gate_counts(gate1)}
-    v1_scores = score_version(caller, rubric, verifier, draft.name, version, md1, cfg["runs"], cfg["seed"])
-    arm["v1"] = v1_scores
-    arm["gain"] = _gain(v0_scores, v1_scores)
-    p1, _ = caller.call_json("verifier_pairwise", verifier, pairwise_prompt(strip_format(md0), strip_format(md1)), validate_pairwise,
-                             draft=draft.name, version=version, run=1, extra={"order": "v0=A,v1=B", "feedback": fb_name})
-    p2, _ = caller.call_json("verifier_pairwise", verifier, pairwise_prompt(strip_format(md1), strip_format(md0)), validate_pairwise,
-                             draft=draft.name, version=version, run=2, extra={"order": "v1=A,v0=B", "feedback": fb_name})
-    arm["pairwise"] = {"v0_first": p1 and p1["winner"], "v1_first": p2 and p2["winner"],
-                       "verdict": pairwise_verdict(p1 and p1["winner"], p2 and p2["winner"])}
+    kept = check_links_kept(md0, md1, fb["defects"])
+    arm["links_removed"] = kept
+    if kept["count"] > 0:
+        arm["hard_fail"].append("links_removed")
+    cells: Dict[str, Dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(cfg["verifiers"])) as ex:
+        futs = {v: ex.submit(run_verifier_cell, caller, rubric, cfg, v, draft.name, version, md0, md1, v0_by_verifier[v], fb_name,
+                             role["cells"][v] == "same_family") for v in cfg["verifiers"]}
+        for v, f in futs.items():
+            cells[v] = f.result()
+    arm["verifiers"] = cells
+    arm["headline"] = headline_gain(cells)
     arm["status"] = "done"
     return arm
 
 
-def gate_counts(g: Dict[str, Any]) -> Dict[str, Any]:
-    return {"v6_format_ok": g["v6_format"]["ok"], "em_dash": g["em_dash"]["count"], "banned": g["banned_patterns"]["count"],
-            "numbers_unattributed": g["numbers_attributed"]["count"], "links_non200": g["links_200"]["count"],
-            "duplicates": g["duplicate_paragraphs"]["count"]}
-
-
-def _gain(v0: Dict[str, Any], v1: Dict[str, Any]) -> Dict[str, Any]:
-    if v0["total"]["median"] is None or v1["total"]["median"] is None:
-        return {"total": None, "categories": {}}
-    cats = {}
-    for k, v in v0["categories"].items():
-        a, b = v["median"], v1["categories"][k]["median"]
-        cats[k] = None if a is None or b is None else round(b - a, 3)
-    return {"total": round(v1["total"]["median"] - v0["total"]["median"], 3), "categories": cats}
-
-
 def run_experiment(cfg: Dict[str, Any], rubric: Dict[str, Any], caller: Caller, drafts: List[DraftSpec],
-                   feedback_arms: List[Dict[str, Any]], workers: int = 5) -> Dict[str, Any]:
+                   feedback_arms: List[Dict[str, Any]], workers: int = 8) -> Dict[str, Any]:
     out_dir = caller.store.dir
-    summary: Dict[str, Any] = {"rubric_hash": caller.store.rubric_hash, "drafts": {}, "arms": [], "stopped": None}
-    md0s: Dict[str, str] = {}
-    gates0: Dict[str, Dict[str, Any]] = {}
-    for d in drafts:
-        md = d.path.read_text()
-        md0s[d.name] = md
-        g = run_gates(md, d.path, out_dir / "links-cache.json", cfg.get("fetch", http_status), cfg.get("checker", DEFAULT_V6_CHECKER),
-                      cfg.get("check_net", True))
-        gates0[d.name] = g
-        (out_dir / f"{d.name}.v0.gates.json").write_text(json.dumps(g, indent=1, ensure_ascii=False))
-        caller.store.append({"kind": "gate", "draft": d.name, "version": "v0", "failed_gates": g["failed_gates"], "counts": gate_counts(g)})
-    v0: Dict[str, Dict[str, Any]] = {}
-
-    def score0(d: DraftSpec) -> Tuple[str, Dict[str, Any]]:
-        return d.name, score_version(caller, rubric, cfg["verifier"], d.name, "v0", md0s[d.name], cfg["runs"], cfg["seed"])
-
+    summary: Dict[str, Any] = {"rubric_hash": caller.store.rubric_hash, "drafts": {}, "arms": [], "stopped": None, "errors": [],
+                               "v6_checker_available": None, "verifiers": {v: {"family": caller.routes[v].family, "model": caller.routes[v].model,
+                                                                               "fallback": caller.routes[v].fallback} for v in cfg["verifiers"]}}
+    caller.store.ensure_header({"seed": cfg["seed"], "verifiers": sorted(cfg["verifiers"]), "runs": cfg["runs"],
+                                "reviser": cfg["reviser"], "arms": sorted(a["name"] for a in feedback_arms)})
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            for name, sc in ex.map(score0, drafts):
-                v0[name] = sc
-    except BudgetExceeded as e:
-        summary["stopped"] = str(e)
-    for d in drafts:
-        summary["drafts"][d.name] = {"gates_v0": {"failed_gates": gates0[d.name]["failed_gates"], "counts": gate_counts(gates0[d.name])},
-                                     "v0": v0.get(d.name)}
-    jobs = [(d, a) for d in drafts for a in feedback_arms]
+        md0s: Dict[str, str] = {}
+        gates0: Dict[str, Dict[str, Any]] = {}
+        for d in drafts:
+            md = d.path.read_text()
+            md0s[d.name] = md
+            g = run_gates(md, d.path, out_dir / "links-cache.json", cfg.get("fetch", fetch_link), cfg.get("checker", DEFAULT_V6_CHECKER),
+                          cfg.get("check_net", True))
+            gates0[d.name] = g
+            summary["v6_checker_available"] = g["v6_format"].get("available")
+            (out_dir / f"{d.name}.v0.gates.json").write_text(json.dumps(g, indent=1, ensure_ascii=False))
+            caller.store.append({"kind": "gate", "draft": d.name, "version": "v0", "failed_gates": g["failed_gates"], "counts": gate_counts(g)})
+        v0: Dict[str, Dict[str, Dict[str, Any]]] = {d.name: {} for d in drafts}
 
-    def job(item: Tuple[DraftSpec, Dict[str, Any]]) -> Dict[str, Any]:
-        d, a = item
-        try:
-            return run_feedback_arm(caller, rubric, cfg, d, md0s[d.name], gates0[d.name], v0[d.name], a["name"], a["route"], a.get("expected_degraded", False))
-        except BudgetExceeded as e:
-            return {"draft": d.name, "feedback": a["name"], "status": "budget_stop", "error": str(e)}
-        except RoleViolation as e:
-            return {"draft": d.name, "feedback": a["name"], "status": "role_violation", "error": str(e)}
+        def score0(item: Tuple[DraftSpec, str]) -> Tuple[str, str, Optional[Dict[str, Any]], Optional[str]]:
+            d, v = item
+            try:
+                return d.name, v, score_version(caller, rubric, v, d.name, "v0", md0s[d.name], cfg["runs"], cfg["seed"]), None
+            except BudgetExceeded as e:
+                return d.name, v, None, str(e)
+            except Exception as e:
+                return d.name, v, None, f"{type(e).__name__}: {e}"
 
-    if not summary["stopped"]:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-            summary["arms"] = list(ex.map(job, jobs))
-    summary["calls"] = caller.store.calls
-    summary["model_seconds_sum"] = round(caller.store.model_seconds, 1)
-    summary["wall_seconds"] = round(time.time() - caller.store.t_start, 1)
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
+            for name, v, sc, err in ex.map(score0, [(d, v) for d in drafts for v in cfg["verifiers"]]):
+                if sc is not None:
+                    v0[name][v] = sc
+                    if sc["status"] != "ok":
+                        summary["errors"].append({"stage": "v0", "draft": name, "verifier": v, "error": f"insufficient runs {sc['n_ok']}/{sc['expected']}"})
+                else:
+                    summary["errors"].append({"stage": "v0", "draft": name, "verifier": v, "error": err})
+        for d in drafts:
+            summary["drafts"][d.name] = {"gates_v0": {"failed_gates": gates0[d.name]["failed_gates"], "counts": gate_counts(gates0[d.name])},
+                                         "v0": v0[d.name]}
+
+        def job(item: Tuple[DraftSpec, Dict[str, Any]]) -> Dict[str, Any]:
+            d, a = item
+            if set(v0[d.name]) != set(cfg["verifiers"]) or any(v0[d.name][v]["status"] != "ok" for v in cfg["verifiers"]):
+                return {"draft": d.name, "feedback": a["name"], "status": "skipped_v0_missing"}
+            try:
+                return run_feedback_arm(caller, rubric, cfg, d, md0s[d.name], gates0[d.name], v0[d.name], a["name"], a["route"], a.get("expected_degraded", False))
+            except BudgetExceeded as e:
+                return {"draft": d.name, "feedback": a["name"], "status": "budget_stop", "error": str(e)}
+            except RoleViolation as e:
+                return {"draft": d.name, "feedback": a["name"], "status": "role_violation", "error": str(e)}
+            except Exception as e:  # one failed job never loses the others or summary.json
+                return {"draft": d.name, "feedback": a["name"], "status": "error", "error": f"{type(e).__name__}: {e}",
+                        "trace": traceback.format_exc()[-800:]}
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            summary["arms"] = list(ex.map(job, [(d, a) for d in drafts for a in feedback_arms]))
+    except Exception as e:
+        summary["errors"].append({"stage": "run", "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-800:]})
+    finally:
+        summary["calls"] = caller.store.calls
+        summary["model_seconds_sum"] = round(caller.store.model_seconds, 1)
+        summary["wall_seconds"] = round(time.time() - caller.store.t_start, 1)
+        if any(a.get("status") == "budget_stop" for a in summary["arms"]):
+            summary["stopped"] = "budget"
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
     return summary
+
+
+# --------------------------------------------------------------------------- report
+
+
+def _cell(sc: Optional[Dict[str, Any]]) -> str:
+    if not sc:
+        return "n/a"
+    t = sc["total"]
+    if sc["status"] != "ok":
+        return f"insufficient ({sc['n_ok']}/{sc['expected']} ok)"
+    return f"{t['median']} ({t['min']}-{t['max']}, {sc['n_ok']}/{sc['expected']} ok)"
 
 
 def build_report(out_dir: Path) -> str:
@@ -1045,52 +1288,94 @@ def build_report(out_dir: Path) -> str:
     summ = json.loads((out_dir / "summary.json").read_text())
     rows = [json.loads(l) for l in (out_dir / "results.jsonl").read_text().splitlines() if l.strip()]
     calls = [r for r in rows if r.get("kind") == "model_call"]
+    verifiers = list(summ.get("verifiers", {}))
     L: List[str] = []
-    L.append("## Scores per draft and feedback model (verifier median of runs, 0-10)")
-    L.append("| draft | feedback | independence | v0 median (range) | v1 median (range) | gain | pairwise | gates v0 -> v1 (failed gates) | out-of-scope edit blocks |")
+    L.append("## Scores per draft, feedback model and verifier (median of ok runs, 0-10; range; n_ok/expected)")
+    L.append("| draft | feedback | independence | verifier | cell | v0 | v1 | gain | pairwise (v0 first / v1 first) | verdict |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    for a in summ["arms"]:
+        for v in verifiers:
+            c = (a.get("verifiers") or {}).get(v)
+            if c is None:
+                L.append(f"| {a['draft']} | {a['feedback']} | - | {v} | - | - | - | - | - | {a.get('status')} |")
+                continue
+            pw = c["pairwise"]
+            g = c["gain"]
+            L.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} / {} | {} |".format(
+                a["draft"], a["feedback"], a["independence"]["independence"], v, "same_family" if c["same_family"] else "ok",
+                _cell(c["v0"]), _cell(c["v1"]), g["total"] if g["status"] == "ok" else "insufficient",
+                pw["v0_first"], pw["v1_first"], pw["verdict"]))
+    L.append("")
+    L.append("## Headline per arm (mean gain over non-same_family verifiers), gates and link retention")
+    L.append("| draft | feedback | headline gain | verifiers used | hard fail | links removed (uncited) | gate fails v0 -> v1 | prose-ban score v0 -> v1 (hits) | edit blocks outside cited spans |")
     L.append("|---|---|---|---|---|---|---|---|---|")
     for a in summ["arms"]:
         d = summ["drafts"].get(a["draft"], {})
-        v0 = (d.get("v0") or {}).get("total", {})
-        v1 = (a.get("v1") or {}).get("total", {})
-        g0 = d.get("gates_v0", {}).get("failed_gates", [])
-        g1 = (a.get("gates_v1") or {}).get("failed_gates", [])
-        L.append("| {} | {} | {} | {} ({}-{}) | {} ({}-{}) | {} | {} | {} -> {} | {} |".format(
-            a["draft"], a["feedback"], (a.get("independence") or {}).get("independence", "-"),
-            v0.get("median"), v0.get("min"), v0.get("max"), v1.get("median"), v1.get("min"), v1.get("max"),
-            (a.get("gain") or {}).get("total"), (a.get("pairwise") or {}).get("verdict", a.get("status")),
-            len(g0), len(g1), (a.get("diff") or {}).get("out_of_scope_blocks")))
+        g0 = d.get("gates_v0", {})
+        g1 = a.get("gates_v1") or {}
+        h = a.get("headline") or {}
+        L.append("| {} | {} | {} | {} | {} | {} | {} -> {} | {} -> {} ({} -> {}) | {} |".format(
+            a["draft"], a["feedback"], h.get("value"), ",".join(h.get("verifiers", [])) or "-", ",".join(a.get("hard_fail", [])) or "-",
+            (a.get("links_removed") or {}).get("count"), len(g0.get("failed_gates", [])), len(g1.get("failed_gates", [])),
+            g0.get("counts", {}).get("prose_ban_score10"), (g1.get("counts") or {}).get("prose_ban_score10"),
+            g0.get("counts", {}).get("prose_ban_hits"), (g1.get("counts") or {}).get("prose_ban_hits"),
+            (a.get("diff") or {}).get("out_of_scope_blocks")))
     L.append("")
-    L.append("## Per-category gain (v1 median minus v0 median, scale 0-10)")
-    cats = sorted({c for a in summ["arms"] for c in ((a.get("gain") or {}).get("categories") or {})})
-    L.append("| draft | feedback | " + " | ".join(cats) + " |")
-    L.append("|---|---|" + "---|" * len(cats))
+    L.append("## v0 per verifier (headroom = criteria at 2 in every ok run)")
+    L.append("| draft | verifier | v0 median (range, n_ok) | criteria at max in all runs |")
+    L.append("|---|---|---|---|")
+    for dn, d in summ["drafts"].items():
+        for v, sc in d["v0"].items():
+            L.append(f"| {dn} | {v} | {_cell(sc)} | {len(sc['criteria_at_max_all_runs'])}: {' '.join(sc['criteria_at_max_all_runs'])} |")
+    L.append("")
+    L.append("## Per-category gain (v1 median minus own v0 median, scale 0-10), by verifier")
+    cats: List[str] = []
     for a in summ["arms"]:
-        g = (a.get("gain") or {}).get("categories") or {}
-        L.append("| {} | {} | {} |".format(a["draft"], a["feedback"], " | ".join(str(g.get(c)) for c in cats)))
+        for c in (a.get("verifiers") or {}).values():
+            cats = sorted(set(cats) | set(c["gain"].get("categories", {})))
+    L.append("| draft | feedback | verifier | " + " | ".join(cats) + " |")
+    L.append("|---|---|---|" + "---|" * len(cats))
+    for a in summ["arms"]:
+        for v, c in (a.get("verifiers") or {}).items():
+            g = c["gain"].get("categories", {})
+            L.append("| {} | {} | {} | {} |".format(a["draft"], a["feedback"], v, " | ".join(str(g.get(k)) for k in cats)))
     L.append("")
-    L.append("## Seconds and tokens per call, by role and model")
-    L.append("| role | route | model | calls | ok | mean s | mean in tok | mean out tok | mean cache-read tok |")
-    L.append("|---|---|---|---|---|---|---|---|---|")
-    groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    L.append("## Seconds and tokens per call, by role, model and served provider")
+    L.append("| role | route | model | served by | kind | calls | ok | mean s | mean in tok | mean out tok | mean cache-read tok |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+    groups: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = {}
     for r in calls:
-        groups.setdefault((r["role"], r["route"], r["model"]), []).append(r)
+        groups.setdefault((r["role"], r["route"], r["model"], str(r.get("served_provider")), r.get("route_kind", "primary")), []).append(r)
 
     def mean(rs: List[Dict[str, Any]], key: str) -> Any:
         v = [x["usage"].get(key) for x in rs if x.get("usage") and x["usage"].get(key) is not None]
         return round(sum(v) / len(v)) if v else "n/a"
 
-    for (role, route, model), rs in sorted(groups.items()):
-        L.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
-            role, route, model, len(rs), sum(1 for x in rs if x["status"] == "ok"), round(sum(x["seconds"] for x in rs) / len(rs), 1),
+    for (role, route, model, served, kind), rs in sorted(groups.items()):
+        L.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            role, route, model, served, kind, len(rs), sum(1 for x in rs if x["status"] == "ok"), round(sum(x["seconds"] for x in rs) / len(rs), 1),
             mean(rs, "input_tokens"), mean(rs, "output_tokens"), mean(rs, "cache_read_tokens")))
     L.append("")
+    L.append("## Errors, retries, position bias")
+    errs = [c for c in calls if c["status"] != "ok"]
+    L.append(f"- call rows with error: {len(errs)}; retried (attempt 2) calls: {sum(1 for c in calls if c['attempt'] > 1)}")
+    for c in errs[:12]:
+        L.append(f"  - call {c['call_no']} {c['role']} {c['route']} {c['draft']} {c['version']} run {c['run']}: {str(c.get('error'))[:160]}")
+    slot = {"A": 0, "B": 0, "tie": 0}
+    for c in calls:
+        if c["role"] == "verifier_pairwise" and c["status"] == "ok":
+            slot[c["parsed"]["winner"]] += 1
+    L.append(f"- pairwise slot wins over all verifier calls: A {slot['A']}, B {slot['B']}, tie {slot['tie']}")
+    L.append(f"- score runs capped by quote count: {sum((c['parsed'] or {}).get('capped_by_quote_count', 0) for c in calls if c['role'] == 'verifier_score' and c['status'] == 'ok')} criteria")
+    L.append("")
     L.append("## Totals")
-    L.append("- model calls: {} (errors: {}); sum of call seconds: {}; wall seconds: {}; stopped: {}".format(
-        len(calls), sum(1 for c in calls if c["status"] != "ok"), summ.get("model_seconds_sum"), summ.get("wall_seconds"), summ.get("stopped")))
+    L.append("- model calls: {} (error rows: {}); sum of call seconds: {}; wall seconds: {}; stopped: {}; v6 checker available: {}".format(
+        len(calls), len(errs), summ.get("model_seconds_sum"), summ.get("wall_seconds"), summ.get("stopped"), summ.get("v6_checker_available")))
     tin = sum((c["usage"].get("input_tokens") or 0) for c in calls if c.get("usage"))
     tout = sum((c["usage"].get("output_tokens") or 0) for c in calls if c.get("usage"))
     L.append(f"- tokens: input {tin}, output {tout} (Hermes input includes its cached agent prefix; Claude input excludes cache read/write)")
+    if summ.get("errors"):
+        L.append(f"- run errors: {json.dumps(summ['errors'])[:600]}")
     return "\n".join(L) + "\n"
 
 
@@ -1112,13 +1397,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     r.add_argument("--rubric", type=Path, default=DEFAULT_RUBRIC)
     r.add_argument("--draft", action="append", required=True, help="name=path")
     r.add_argument("--reviser", default="sonnet=claude:sonnet", help="name=route spec")
-    r.add_argument("--verifier", default="ds=hermes:deepseek:deepseek-flash", help="name=route spec")
+    r.add_argument("--verifier", action="append", required=True, help="name=route spec[,fallback] (repeatable)")
     r.add_argument("--feedback", action="append", required=True, help="name=route spec[,degraded]; route SELF reuses the reviser")
     r.add_argument("--runs", type=int, default=3)
-    r.add_argument("--seed", default="judge-v1")
-    r.add_argument("--max-calls", type=int, default=80)
-    r.add_argument("--max-wall-minutes", type=float, default=45.0)
-    r.add_argument("--workers", type=int, default=5)
+    r.add_argument("--seed", default="judge-v2")
+    r.add_argument("--max-calls", type=int, default=130)
+    r.add_argument("--max-wall-minutes", type=float, default=60.0)
+    r.add_argument("--workers", type=int, default=8)
     r.add_argument("--writer-family", default="unknown")
     r.add_argument("--timeout", type=int, default=600)
     a = ap.parse_args(argv)
@@ -1132,13 +1417,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
     rubric, rhash = load_rubric(a.rubric)
     a.out.mkdir(parents=True, exist_ok=True)
-    work = a.out / "work"
-    work.mkdir(exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="judge-cwd-"))  # empty cwd outside --out for the model CLIs
     routes: Dict[str, Route] = {}
     rev_name, rev_spec = a.reviser.split("=", 1)
-    ver_name, ver_spec = a.verifier.split("=", 1)
     routes[rev_name] = parse_route(rev_name, rev_spec)
-    routes[ver_name] = parse_route(ver_name, ver_spec)
+    verifier_names = []
+    for item in a.verifier:
+        vn, vs = item.split("=", 1)
+        routes[vn] = parse_route(vn, vs)
+        verifier_names.append(vn)
     arms = []
     for item in a.feedback:
         name, spec = item.split("=", 1)
@@ -1152,11 +1439,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     providers = {n: make_provider(r_, work) for n, r_ in routes.items()}
     store = ExperimentStore(a.out, rhash, a.max_calls, a.max_wall_minutes * 60)
     caller = Caller(store, providers, routes, a.timeout)
-    cfg = {"reviser": rev_name, "verifier": ver_name, "runs": a.runs, "seed": a.seed, "writer_family": a.writer_family,
-           "available_verifier_families": sorted({r_.family for r_ in routes.values()} | {"deepseek"})}
-    drafts = [DraftSpec(*(x.split("=", 1)[0], Path(x.split("=", 1)[1]))) for x in a.draft]
+    cfg = {"reviser": rev_name, "verifiers": verifier_names, "runs": a.runs, "seed": a.seed, "writer_family": a.writer_family}
+    drafts = [DraftSpec(x.split("=", 1)[0], Path(x.split("=", 1)[1])) for x in a.draft]
     summary = run_experiment(cfg, rubric, caller, drafts, arms, a.workers)
-    print(json.dumps({k: summary[k] for k in ("calls", "model_seconds_sum", "wall_seconds", "stopped")}, indent=1))
+    print(json.dumps({k: summary[k] for k in ("calls", "model_seconds_sum", "wall_seconds", "stopped", "errors")}, indent=1))
     return 0
 
 
