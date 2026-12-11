@@ -36,6 +36,8 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 # run before any review (writer role only). Unknown stage ids and unknown roles are therefore gated.
 PRE_GATE_STAGE_IDS = ("strategy_brief", "write_v1", "gate_fix", "hero_brief", "intake", "research")
 PRE_GATE_ROLES = ("writer",)
+CODE_STAGE_ENV = ("ARTICLE_WORKSPACE_DIR", "PLAYLIST_PRIORITY_FILE", "YOUTUBE_MEDIUM_PLAYLIST_URL",
+                  "MEDIUM_V6_VERIFIER", "MEDIUM_FRAMEWORK_PATH")
 ARTICLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 STAGE_GRACE_S = 2.0  # a body that ignores the deadline is abandoned this long after it
 GATE_STAGE = "pre_review_gate"
@@ -140,7 +142,7 @@ class StageCtx(object):
 
     def run(self, argv, input_text=None, cwd=None, env=None):
         return procutil.run_group(argv, self.deadline - time.monotonic(), input_text=input_text,
-                                  env=env if env is not None else dict(os.environ), cwd=cwd)
+                                  env=env if env is not None else self.runner.child_env(self.stage), cwd=cwd)
 
     def call_model(self, role, prompt, fake_text=None):
         r = self.runner
@@ -207,6 +209,12 @@ class Runner(object):
         if only and only not in self.stages:
             raise GraphError("--only: unknown stage %s" % only)
 
+    def child_env(self, stage):
+        """Allowlisted env for code stages: PATH, HOME, LANG, TMPDIR, the variables the stage scripts read
+        (CODE_STAGE_ENV) and the stage's own allow_env. Never the rest of the parent environment."""
+        names = list(model_call.BASE_ENV) + list(CODE_STAGE_ENV) + list(stage.get("allow_env") or [])
+        return {k: os.environ[k] for k in names if k in os.environ and k not in model_call.FORBIDDEN_ENV}
+
     # ----- log
     def read_log(self):
         rows = []
@@ -254,7 +262,7 @@ class Runner(object):
         p = os.path.join(self.pkg, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w") as fh:
-            fh.write(redact(text[-4000:]))
+            fh.write(redact(text)[-4000:])
         return rel
 
     def log_row(self, sid, invocation, **f):
@@ -264,6 +272,9 @@ class Runner(object):
                "status": f["status"], "provider": f.get("provider"), "model": f.get("model"),
                "family": f.get("family"), "billing": f.get("billing"), "usage": f.get("usage"),
                "usage_reason": f.get("usage_reason"),
+               "requested_provider": f.get("requested_provider"), "requested_model": f.get("requested_model"),
+               "reported_provider": f.get("reported_provider"), "reported_model": f.get("reported_model"),
+               "provider_verified": f.get("provider_verified"),
                "exit_code": f.get("exit_code"),
                "stderr_tail_path": self._stderr_path(sid, invocation, attempt, f.get("stderr")),
                "input_hash": f.get("input_hash"), "article_hash": f.get("article_hash") or self.article_hash(),
@@ -280,7 +291,9 @@ class Runner(object):
     def log_attempt(self, ctx, a):
         self.log_row(ctx.sid, ctx.invocation, start=a["start"], end=a["end"], seconds=a["seconds"],
                      status=a["status"], provider=a["provider"], model=a["model"], family=a["family"],
-                     billing=a.get("billing"),
+                     billing=a.get("billing"), requested_provider=a.get("requested_provider"),
+                     requested_model=a.get("requested_model"), reported_provider=a.get("reported_provider"),
+                     reported_model=a.get("reported_model"), provider_verified=a.get("provider_verified"),
                      usage=a["usage"], usage_reason=a["usage_reason"], exit_code=a["exit_code"],
                      stderr=a.get("stderr"), reason=a.get("reason"), input_hash=getattr(ctx, "input_hash", None))
 

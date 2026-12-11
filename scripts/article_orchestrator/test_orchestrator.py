@@ -376,16 +376,16 @@ class ModelCalls(TmpCase):
                      "echo '{\"result\":\"the answer\",\"usage\":{\"input_tokens\":11,\"output_tokens\":7,"
                      "\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":3}}'\n")
         os.chmod(stub, 0o755)
-        roles = {"providers": {"c": {"kind": "claude_cli", "model": "sonnet", "family": "claude", "enabled": True}},
+        roles = {"providers": {"c": {"kind": "claude_cli", "model": "sonnet", "family": "claude", "enabled": True,
+                                     "billing": "subscription", "billing_evidence": "t"}},
                  "roles": {"writer": ["c"]}}
         with mock.patch.dict(os.environ, {"ORCH_CLAUDE_BIN": stub}):
             res, _ = self.call(roles)
             self.assertEqual(res.text, "the answer")
             self.assertEqual(res.usage, {"input": 11, "output": 7, "cache_read": 5, "cache_creation": 3})
-            with mock.patch.dict(os.environ, {"STUB_ERR": "1"}):
-                with self.assertRaises(model_call.AllProvidersFailed) as cm:
-                    self.call(roles)
-                self.assertIn("QuotaExceeded", str(cm.exception.__context__ or "") or "QuotaExceeded")
+            roles["providers"]["c"]["env"] = {"STUB_ERR": "1"}
+            with self.assertRaises(model_call.AllProvidersFailed):
+                self.call(roles)
 
     def test_exec_usage_file_is_read(self):
         script = "cat >/dev/null; echo '{\"input_tokens\": 4, \"output_tokens\": 2}' > {usage_file}; echo ok"
@@ -800,6 +800,167 @@ class ResumeAfterEdit(TmpCase):
         self.dry(resume=True).run()
         gate = [x for x in log_rows(self.pkg)[before:] if x["stage"] == "pre_review_gate"]
         self.assertEqual(gate[0]["status"], "ok")
+
+
+# ===================================================================== PR 96 re-review fixes (4d23ff3)
+
+HERMES_STUB = """#!/bin/sh
+# fake hermes: records argv shape, writes a usage file reporting $STUB_SERVED_PROVIDER / $STUB_SERVED_MODEL
+uf=""; prov=""; model=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --usage-file) uf="$2"; shift;;
+    --provider) prov="$2"; shift;;
+    -m) model="$2"; shift;;
+  esac
+  shift
+done
+if [ -n "$uf" ] && [ -z "$STUB_NO_USAGE" ]; then
+  printf '{"input_tokens": 100, "output_tokens": 3, "cache_read_tokens": 0, "cache_write_tokens": 0, "provider": "%s", "model": "%s"}' "${STUB_SERVED_PROVIDER:-$prov}" "${STUB_SERVED_MODEL:-$model}" > "$uf"
+fi
+echo "ok, this is the stub reply and it is long enough"
+echo "Session: abc" >&2
+"""
+
+
+class HermesShape(TmpCase):
+    def setUp(self):
+        TmpCase.setUp(self)
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.bin)
+        put(os.path.join(self.bin, "hermes"), HERMES_STUB)
+        os.chmod(os.path.join(self.bin, "hermes"), 0o755)
+        p = mock.patch.dict(os.environ, {"PATH": self.bin + os.pathsep + os.environ.get("PATH", "")})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def roles(self, env=None, role="writer"):
+        r = copy.deepcopy(model_call.load_roles())
+        r["providers"]["hermes_gemini"]["env"] = env or {}
+        r["providers"]["hermes_deepseek"]["env"] = env or {}
+        r["roles"][role] = ["hermes_gemini", "hermes_deepseek"]
+        return r
+
+    def test_shipped_hermes_command_uses_the_proven_flags_and_no_prompt_on_argv(self):
+        roles = model_call.load_roles()
+        for name in ("hermes_gemini", "hermes_deepseek", "hermes_gpt"):
+            cmd = roles["providers"][name]["cmd"]
+            for flag in ("--ignore-user-config", "--usage-file", "--oneshot", "--query-file", "{prompt_file}", "{usage_file}"):
+                self.assertIn(flag, cmd, name)
+            self.assertLess(cmd.index("--usage-file"), cmd.index("chat"))  # top-level option, before the subcommand
+            self.assertFalse(any("{prompt}" in a for a in cmd))
+        self.assertFalse(roles["providers"]["hermes_gpt"]["enabled"])
+        self.assertIn("openai-codex", roles["providers"]["hermes_gpt"]["disabled_reason"])
+
+    def test_hermes_call_reports_tokens_provider_and_model(self):
+        res = model_call.call_role(self.roles(), "writer", "prompt", time.monotonic() + 10)
+        self.assertEqual(res.provider, "hermes_gemini")
+        self.assertEqual((res.usage["input"], res.usage["output"], res.usage["cache_read"], res.usage["cache_creation"]), (100, 3, 0, 0))
+        att = res.attempts[0]
+        self.assertEqual((att["reported_provider"], att["reported_model"], att["provider_verified"]),
+                         ("google-ai-ultra", "gemini-4-hydrogen", True))
+        self.assertEqual((att["requested_provider"], att["requested_model"]), ("google-ai-ultra", "gemini-4-hydrogen"))
+
+    def test_silent_substitution_is_a_mismatch_and_moves_to_the_next_provider(self):
+        roles = self.roles(env={"STUB_SERVED_PROVIDER": "deepseek", "STUB_SERVED_MODEL": "deepseek-flash"})
+        roles["providers"]["hermes_gemini"]["env"] = {"STUB_SERVED_PROVIDER": "deepseek", "STUB_SERVED_MODEL": "deepseek-flash"}
+        roles["providers"]["hermes_deepseek"]["env"] = {}
+        attempts = []
+        res = model_call.call_role(roles, "writer", "p", time.monotonic() + 10, on_attempt=attempts.append)
+        self.assertEqual(res.provider, "hermes_deepseek")
+        first = attempts[0]
+        self.assertEqual((first["provider"], first["status"], first["reason"]), ("hermes_gemini", "failed", "ProviderMismatch"))
+        self.assertEqual((first["requested_provider"], first["reported_provider"], first["reported_model"]),
+                         ("google-ai-ultra", "deepseek", "deepseek-flash"))
+        self.assertEqual(attempts[1]["status"], "fallback_used")
+
+    def test_model_mismatch_with_the_right_provider_is_also_refused(self):
+        roles = self.roles()
+        roles["providers"]["hermes_gemini"]["env"] = {"STUB_SERVED_MODEL": "some-other-model"}
+        res = model_call.call_role(roles, "writer", "p", time.monotonic() + 10)
+        self.assertEqual(res.provider, "hermes_deepseek")
+
+    def test_unverified_provider_refused_for_judge_taste_verifier_but_not_writer(self):
+        roles = self.roles(env={"STUB_NO_USAGE": "1"}, role="judge")
+        roles["roles"]["taste"] = roles["roles"]["verifier"] = roles["roles"]["judge"]
+        for role in ("judge", "taste", "verifier"):
+            attempts = []
+            with self.assertRaises(model_call.AllProvidersFailed):
+                model_call.call_role(roles, role, "p", time.monotonic() + 10, on_attempt=attempts.append)
+            self.assertEqual({a["reason"] for a in attempts}, {"unverified_provider"}, role)
+        roles["roles"]["writer"] = ["hermes_gemini"]
+        res = model_call.call_role(roles, "writer", "p", time.monotonic() + 10)
+        self.assertFalse(res.attempts[0]["provider_verified"])
+
+    def test_stage_log_row_carries_requested_and_reported(self):
+        roles = self.roles()
+        g = {"stages": {"write_v1": stage(kind="model", role="writer")}}
+        r = runner.Runner(self.pkg, graph=g, roles=roles, body_overrides={"write_v1": lambda ctx: ctx.call_model("writer", "p")})
+        r.allow_degraded = True
+        r.run()
+        row = [x for x in log_rows(self.pkg) if x["stage"] == "write_v1"][0]
+        self.assertEqual((row["reported_provider"], row["reported_model"], row["provider_verified"]), ("google-ai-ultra", "gemini-4-hydrogen", True))
+        self.assertEqual(row["usage"]["input"], 100)
+
+    def test_claude_model_usage_mismatch(self):
+        stub = os.path.join(self.root, "claude")
+        put(stub, "#!/bin/sh\ncat >/dev/null\necho '{\"result\":\"fine answer\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1,"
+                  "\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0},\"modelUsage\":{\"claude-sonnet-5-5\":{}}}'\n")
+        os.chmod(stub, 0o755)
+        base = {"kind": "claude_cli", "family": "claude", "enabled": True, "billing": "subscription", "billing_evidence": "t"}
+        roles = {"providers": {"o": dict(base, model="opus"), "s": dict(base, model="sonnet")}, "roles": {"judge": ["o", "s"]}}
+        with mock.patch.dict(os.environ, {"ORCH_CLAUDE_BIN": stub}):
+            attempts = []
+            res = model_call.call_role(roles, "judge", "p", time.monotonic() + 10, on_attempt=attempts.append)
+        self.assertEqual(res.provider, "s")
+        self.assertEqual(attempts[0]["reason"], "ProviderMismatch")
+        self.assertEqual(attempts[0]["reported_model"], "claude-sonnet-5-5")
+
+
+class RedactBeforeTruncate(TmpCase):
+    def test_key_straddling_the_4000_char_cut_does_not_reach_disk(self):
+        secret = "sk-ant-api03-" + "ABCDEFGHIJ" * 4
+        text = "x" * 100 + " " + secret + "y" * (4000 - 20)  # the cut lands 20 chars into the secret
+        r = self.dry()
+        rel = r._stderr_path("s", 1, 1, text)
+        with open(os.path.join(self.pkg, rel)) as fh:
+            body = fh.read()
+        self.assertNotIn("ABCDEFGHIJ", body)
+        self.assertNotIn("api03", body)
+
+
+class EnvAllowlist(TmpCase):
+    def test_provider_env_is_an_allowlist(self):
+        extra = {"FOO_TOKEN": "t0k3nvalue123", "AWS_SECRET_ACCESS_KEY": "awssecret12345", "CLAUDE_CODE_OAUTH_TOKEN": "oauth123456",
+                 "HERMES_HOME": "/h", "PATH": "/usr/bin", "HOME": "/home/x", "LANG": "C", "TMPDIR": "/tmp"}
+        with mock.patch.dict(os.environ, extra):
+            roles = model_call.load_roles()
+            gem = model_call.provider_env(dict(roles["providers"]["hermes_gemini"], name="hermes_gemini"))
+            self.assertEqual(set(gem), {"PATH", "HOME", "LANG", "TMPDIR", "HERMES_HOME"})
+            cl = model_call.provider_env(dict(roles["providers"]["claude_opus"], name="claude_opus"))
+            self.assertEqual(set(cl), {"PATH", "HOME", "LANG", "TMPDIR", "CLAUDE_CODE_OAUTH_TOKEN"})
+            for env in (gem, cl):
+                self.assertNotIn("FOO_TOKEN", env)
+                self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+
+    def test_allow_env_cannot_name_forbidden_or_other_api_keys(self):
+        for bad in (["OPENAI_API_KEY"], ["OPENROUTER_API_KEY"], ["DEEPSEEK_API_KEY"]):
+            with self.assertRaises(model_call.ForbiddenCredential):
+                model_call.provider_env({"name": "x", "billing": "subscription", "allow_env": bad})
+
+    def test_code_stage_env_is_an_allowlist_too(self):
+        out = os.path.join(self.root, "env.txt")
+        g = {"stages": {"dump": stage(cmd=["sh", "-c", "env > %s" % out])}}
+        with mock.patch.dict(os.environ, {"FOO_TOKEN": "t0k3nvalue123", "AWS_SECRET_ACCESS_KEY": "awssecret12345",
+                                          "ANTHROPIC_AUTH_TOKEN": "zzzzzzzzzz", "MEDIUM_V6_VERIFIER": "/v6.py"}):
+            runner.Runner(self.pkg, graph=g).run()
+        with open(out) as fh:
+            names = {l.split("=", 1)[0] for l in fh if "=" in l}
+        self.assertNotIn("FOO_TOKEN", names)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", names)
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", names)
+        self.assertIn("MEDIUM_V6_VERIFIER", names)
+        self.assertIn("PATH", names)
 
 
 class PreReviewPhase(unittest.TestCase):

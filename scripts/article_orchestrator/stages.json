@@ -49,7 +49,6 @@
       ],
       "fallback": [
         "claude_sonnet",
-        "hermes_gemini",
         "hermes_deepseek"
       ],
       "on_timeout": "fallback"
@@ -69,7 +68,6 @@
       ],
       "fallback": [
         "claude_sonnet",
-        "hermes_gemini",
         "hermes_deepseek"
       ],
       "on_timeout": "fallback",
@@ -88,7 +86,6 @@
       ],
       "fallback": [
         "claude_sonnet",
-        "hermes_gemini",
         "hermes_deepseek"
       ],
       "on_timeout": "fallback",
@@ -119,7 +116,6 @@
       "outputs": [],
       "fallback": [
         "claude_sonnet",
-        "hermes_gemini",
         "hermes_deepseek"
       ],
       "on_timeout": "fallback",
@@ -167,7 +163,6 @@
       ],
       "fallback": [
         "claude_sonnet",
-        "hermes_gemini",
         "hermes_deepseek"
       ],
       "on_timeout": "fallback"
@@ -183,7 +178,7 @@
         "evals/rating-v2.json"
       ],
       "fallback": [
-        "claude_opus",
+        "hermes_gemini",
         "hermes_deepseek"
       ],
       "on_timeout": "fallback"

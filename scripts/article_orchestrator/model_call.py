@@ -65,6 +65,16 @@ class ForbiddenCredential(ModelError):
     reason = "ForbiddenCredential"
 
 
+class ProviderMismatch(ModelError):
+    """The provider or model that answered is not the one requested (silent substitution)."""
+    reason = "ProviderMismatch"
+
+
+class UnverifiedProvider(ProviderMismatch):
+    """The provider cannot report what it ran; refused for judge, taste and verifier roles."""
+    reason = "unverified_provider"
+
+
 class IndependenceError(ModelError):
     reason = "IndependenceError"
 
@@ -122,31 +132,48 @@ def classify(stderr="", stdout="", structured="", patterns=None):
     return None
 
 
-def provider_env(provider, base_env=None):
-    """Child env for a provider call (provider is the config dict with a name).
+BASE_ENV = ("PATH", "HOME", "LANG", "TMPDIR")
 
-    Refuses when a metered API key is present (subscription routes only). Any other *_API_KEY variable is
-    removed unless the provider lists it in allow_env, which is accepted only as ["DEEPSEEK_API_KEY"] on a
-    provider whose billing is api_backup. No provider is trusted by its name.
+
+def provider_env(provider, base_env=None):
+    """Child env for a provider call: an allowlist, built from nothing.
+
+    Passes PATH, HOME, LANG, TMPDIR and the names the provider lists in allow_env (and nothing else, so
+    FOO_TOKEN, AWS_SECRET_ACCESS_KEY and every *_API_KEY stay behind). Refuses when a metered API key is present
+    in the parent environment (subscription routes only). allow_env may not name a forbidden key, and
+    DEEPSEEK_API_KEY only on a provider with billing api_backup. No provider is trusted by its name.
     """
     if isinstance(provider, str):
         provider = {"name": provider}
     name = provider.get("name")
-    env = dict(os.environ if base_env is None else base_env)
-    if provider.get("env"):
-        env.update(provider["env"])
-    present = [k for k in FORBIDDEN_ENV if env.get(k)]
+    parent = dict(os.environ if base_env is None else base_env)
+    present = [k for k in FORBIDDEN_ENV if parent.get(k)]
     if present:
         raise ForbiddenCredential("refusing provider call: %s set in the environment (subscription routes only)"
                                   % ", ".join(present), provider=name)
     allow = list(provider.get("allow_env") or [])
-    if allow and (provider.get("billing") != "api_backup" or any(a not in ALLOW_ENV_ONLY for a in allow)):
-        raise ForbiddenCredential("allow_env %s is only valid as %s on a billing api_backup provider"
-                                  % (allow, list(ALLOW_ENV_ONLY)), provider=name)
-    for k in list(env):
-        if API_KEY_VAR.search(k) and k not in allow:
-            env.pop(k, None)
+    bad = check_allow_env(provider)
+    if bad:
+        raise ForbiddenCredential(bad, provider=name)
+    env = {k: parent[k] for k in BASE_ENV if k in parent}
+    for k in allow:
+        if k in parent:
+            env[k] = parent[k]
+    if provider.get("env"):
+        env.update({k: v for k, v in provider["env"].items() if k not in FORBIDDEN_ENV})
     return env
+
+
+def check_allow_env(provider):
+    """Error text if allow_env names something it may not, else None."""
+    for a in provider.get("allow_env") or []:
+        if a in FORBIDDEN_ENV:
+            return "allow_env may not name %s" % a
+        if a in ALLOW_ENV_ONLY and provider.get("billing") != "api_backup":
+            return "allow_env %s is only valid on a billing api_backup provider" % a
+        if API_KEY_VAR.search(a) and a not in ALLOW_ENV_ONLY:
+            return "allow_env may not name the API key variable %s" % a
+    return None
 
 
 # ---------------------------------------------------------------- roles
@@ -162,9 +189,9 @@ def validate_roles(roles):
             raise RolesError("provider %s: billing must be subscription or api_backup" % name)
         if not p.get("billing_evidence"):
             raise RolesError("provider %s: billing_evidence is required" % name)
-        for a in p.get("allow_env") or []:
-            if a not in ALLOW_ENV_ONLY or p["billing"] != "api_backup":
-                raise RolesError("provider %s: allow_env only [DEEPSEEK_API_KEY] on api_backup" % name)
+        err = check_allow_env(p)
+        if err:
+            raise RolesError("provider %s: %s" % (name, err))
         if p.get("kind") == "exec" and any("{prompt}" in a for a in p.get("cmd", [])):
             raise RolesError("provider %s: the prompt must not go on argv; use {prompt_file} or stdin" % name)
     for role, names in roles["roles"].items():
@@ -276,15 +303,41 @@ def parse_claude_envelope(stdout):
 
 
 def _read_usage_file(path):
+    """-> (usage, reason, reported {provider, model}) from a Hermes --usage-file report."""
     try:
         d = load_json(path)
     except Exception:
-        return None, "usage file unreadable"
+        return None, "usage file unreadable", {}
     if not isinstance(d, dict):
-        return None, "usage file not an object"
-    return _usage_from(d, (("input", "input_tokens", "prompt_tokens"), ("output", "output_tokens", "completion_tokens"),
+        return None, "usage file not an object", {}
+    reported = {"provider": d.get("provider"), "model": d.get("model")}
+    usage, reason = _usage_from(d, (("input", "input_tokens", "prompt_tokens"), ("output", "output_tokens", "completion_tokens"),
                            ("cache_read", "cache_read_tokens", "cache_read_input_tokens"),
                            ("cache_creation", "cache_write_tokens", "cache_creation_input_tokens")))
+    return usage, reason, reported
+
+
+def verify_served(p, reported, role):
+    """Compare what the call reports it ran with what was requested.
+
+    Returns "verified" or "unverified" (writer role only); raises ProviderMismatch on a different provider or
+    model, and UnverifiedProvider when nothing is reported and the role is not the writer.
+    """
+    req_model = p.get("model")
+    req_provider = "claude" if p.get("kind") == "claude_cli" else p.get("expect_provider")
+    rp = "claude" if p.get("kind") == "claude_cli" and reported.get("model") else reported.get("provider")
+    rm = reported.get("model")
+    if rp is None or rm is None or req_provider is None:
+        if role != "writer":
+            raise UnverifiedProvider("provider %s cannot report what it ran (provider %s, model %s); refused for role %s"
+                                     % (p["name"], rp, rm, role), p["name"])
+        return "unverified"
+    models = [m for m in str(rm).split(",") if m]
+    model_ok = any(req_model == m or (p.get("kind") == "claude_cli" and req_model in m) for m in models)
+    if rp != req_provider or not model_ok:
+        raise ProviderMismatch("requested provider %s model %s, reported provider %s model %s"
+                               % (req_provider, req_model, rp, rm), p["name"])
+    return "verified"
 
 
 def _fail(provider, rc, out, err, patterns, structured=""):
@@ -318,7 +371,13 @@ def run_claude_cli(provider, prompt, timeout, env, cwd, patterns):
         raise cls("%s on stderr: %s" % (cls.reason, (err or "").strip()[:200]), provider["name"], err, rc)
     if perr:
         raise Malformed(perr, provider["name"], err, rc)
-    return text, usage, ureason, rc, err
+    reported = {}
+    try:
+        mu = json.loads(out).get("modelUsage") or {}
+        reported = {"provider": "claude" if mu else None, "model": ",".join(mu) or None}
+    except Exception:
+        pass
+    return text, usage, ureason, rc, err, reported
 
 
 def run_exec(provider, prompt, timeout, env, cwd, patterns):
@@ -351,12 +410,12 @@ def run_exec(provider, prompt, timeout, env, cwd, patterns):
             raise cls("%s with exit 0: %s" % (cls.reason, ((err or "") + (out or "")).strip()[:200]), provider["name"], err, rc)
         if not (out or "").strip():
             raise Malformed("empty output", provider["name"], err, rc)
-        usage, reason = (None, "provider reported no usage file")
+        usage, reason, reported = None, "provider reported no usage file", {}
         if os.path.exists(usage_file):
-            usage, reason = _read_usage_file(usage_file)
+            usage, reason, reported = _read_usage_file(usage_file)
         elif "{usage_file}" not in " ".join(provider["cmd"]):
             reason = "exec provider %s has no usage_file support" % provider["name"]
-        return out.strip(), usage, reason, rc, err
+        return out.strip(), usage, reason, rc, err, reported
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -366,7 +425,7 @@ def run_fake(provider, prompt, timeout, fake_text):
     if delay:
         time.sleep(delay)
     text = fake_text if fake_text is not None else "fake output for %s" % provider["name"]
-    return text, None, "fake provider (dry run), no tokens", 0, ""
+    return text, None, "fake provider (dry run), no tokens", 0, "", None
 
 
 def now_iso(ts=None):
@@ -394,6 +453,9 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
         t0, w0 = time.monotonic(), time.time()
         row = {"provider": ("fake/" if fake else "") + p["name"], "model": p.get("model"), "family": p.get("family"),
                "billing": "fake" if fake else p.get("billing"), "start": now_iso(w0),
+               "requested_provider": "claude" if p.get("kind") == "claude_cli" else p.get("expect_provider"),
+               "requested_model": p.get("model"), "reported_provider": None, "reported_model": None,
+               "provider_verified": None,
                "usage": None, "usage_reason": None, "exit_code": None, "stderr": "", "reason": None}
 
         def finish(status, **kw):
@@ -411,16 +473,20 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
             if remaining <= 0:
                 raise Timeout("stage deadline reached before call", p["name"], "", 124, 0.0)
             if fake or p.get("kind") == "fake":
-                text, usage, ureason, rc, err = run_fake(p, prompt, remaining, fake_text)
+                text, usage, ureason, rc, err, reported = run_fake(p, prompt, remaining, fake_text)
             else:
                 env = provider_env(p)
                 if p["kind"] == "claude_cli":
-                    text, usage, ureason, rc, err = run_claude_cli(p, prompt, remaining, env, cwd, patterns)
+                    text, usage, ureason, rc, err, reported = run_claude_cli(p, prompt, remaining, env, cwd, patterns)
                 elif p["kind"] == "exec":
-                    text, usage, ureason, rc, err = run_exec(p, prompt, remaining, env, cwd, patterns)
+                    text, usage, ureason, rc, err, reported = run_exec(p, prompt, remaining, env, cwd, patterns)
                 else:
                     raise ProviderFailed("unknown provider kind %s" % p.get("kind"), p["name"])
-        except (QuotaExceeded, AuthRequired, ProviderUnavailable) as ex:
+                if reported is not None:
+                    row["reported_provider"], row["reported_model"] = reported.get("provider"), reported.get("model")
+                    row["usage"], row["usage_reason"] = usage, ureason  # tokens were spent even if the reply is discarded
+                    row["provider_verified"] = verify_served(p, reported, role) == "verified"
+        except (QuotaExceeded, AuthRequired, ProviderUnavailable, ProviderMismatch) as ex:
             finish("failed", reason=ex.reason, exit_code=ex.exit_code, stderr=ex.stderr or str(ex), error=str(ex))
             failed_before = True
             last = ex
