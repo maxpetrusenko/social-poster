@@ -308,6 +308,9 @@ class ExperimentTests(unittest.TestCase):
             rows = store.rows()
             self.assertTrue(all(r["rubric_hash"] == RHASH for r in rows))
             self.assertTrue((d / "out" / "a.v1-gem.diff").exists())
+            report = jh.build_report(d / "out")
+            self.assertIn("| a | gem | full |", report)
+            self.assertIn("verifier_score", report)
 
     def test_cap_stops_run(self):
         with tempfile.TemporaryDirectory() as d:

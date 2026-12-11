@@ -1041,6 +1041,60 @@ def run_experiment(cfg: Dict[str, Any], rubric: Dict[str, Any], caller: Caller, 
     return summary
 
 
+def build_report(out_dir: Path) -> str:
+    """Markdown tables from summary.json + results.jsonl."""
+    summ = json.loads((out_dir / "summary.json").read_text())
+    rows = [json.loads(l) for l in (out_dir / "results.jsonl").read_text().splitlines() if l.strip()]
+    calls = [r for r in rows if r.get("kind") == "model_call"]
+    L: List[str] = []
+    L.append("## Scores per draft and feedback model (verifier median of runs, 0-10)")
+    L.append("| draft | feedback | independence | v0 median (range) | v1 median (range) | gain | pairwise | gates v0 -> v1 (failed gates) | out-of-scope edit blocks |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    for a in summ["arms"]:
+        d = summ["drafts"].get(a["draft"], {})
+        v0 = (d.get("v0") or {}).get("total", {})
+        v1 = (a.get("v1") or {}).get("total", {})
+        g0 = d.get("gates_v0", {}).get("failed_gates", [])
+        g1 = (a.get("gates_v1") or {}).get("failed_gates", [])
+        L.append("| {} | {} | {} | {} ({}-{}) | {} ({}-{}) | {} | {} | {} -> {} | {} |".format(
+            a["draft"], a["feedback"], (a.get("independence") or {}).get("independence", "-"),
+            v0.get("median"), v0.get("min"), v0.get("max"), v1.get("median"), v1.get("min"), v1.get("max"),
+            (a.get("gain") or {}).get("total"), (a.get("pairwise") or {}).get("verdict", a.get("status")),
+            len(g0), len(g1), (a.get("diff") or {}).get("out_of_scope_blocks")))
+    L.append("")
+    L.append("## Per-category gain (v1 median minus v0 median, scale 0-10)")
+    cats = sorted({c for a in summ["arms"] for c in ((a.get("gain") or {}).get("categories") or {})})
+    L.append("| draft | feedback | " + " | ".join(cats) + " |")
+    L.append("|---|---|" + "---|" * len(cats))
+    for a in summ["arms"]:
+        g = (a.get("gain") or {}).get("categories") or {}
+        L.append("| {} | {} | {} |".format(a["draft"], a["feedback"], " | ".join(str(g.get(c)) for c in cats)))
+    L.append("")
+    L.append("## Seconds and tokens per call, by role and model")
+    L.append("| role | route | model | calls | ok | mean s | mean in tok | mean out tok | mean cache-read tok |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    for r in calls:
+        groups.setdefault((r["role"], r["route"], r["model"]), []).append(r)
+
+    def mean(rs: List[Dict[str, Any]], key: str) -> Any:
+        v = [x["usage"].get(key) for x in rs if x.get("usage") and x["usage"].get(key) is not None]
+        return round(sum(v) / len(v)) if v else "n/a"
+
+    for (role, route, model), rs in sorted(groups.items()):
+        L.append("| {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+            role, route, model, len(rs), sum(1 for x in rs if x["status"] == "ok"), round(sum(x["seconds"] for x in rs) / len(rs), 1),
+            mean(rs, "input_tokens"), mean(rs, "output_tokens"), mean(rs, "cache_read_tokens")))
+    L.append("")
+    L.append("## Totals")
+    L.append("- model calls: {} (errors: {}); sum of call seconds: {}; wall seconds: {}; stopped: {}".format(
+        len(calls), sum(1 for c in calls if c["status"] != "ok"), summ.get("model_seconds_sum"), summ.get("wall_seconds"), summ.get("stopped")))
+    tin = sum((c["usage"].get("input_tokens") or 0) for c in calls if c.get("usage"))
+    tout = sum((c["usage"].get("output_tokens") or 0) for c in calls if c.get("usage"))
+    L.append(f"- tokens: input {tin}, output {tout} (Hermes input includes its cached agent prefix; Claude input excludes cache read/write)")
+    return "\n".join(L) + "\n"
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -1052,6 +1106,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     g.add_argument("--no-net", action="store_true")
     g.add_argument("--cache", type=Path)
     g.add_argument("--checker", type=Path, default=DEFAULT_V6_CHECKER)
+    rp = sub.add_parser("report", help="markdown tables from a finished run directory")
+    rp.add_argument("out", type=Path)
     r = sub.add_parser("run", help="run an experiment")
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--rubric", type=Path, default=DEFAULT_RUBRIC)
@@ -1072,6 +1128,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rep = run_gates(md, a.article, a.cache, checker=a.checker, check_net=not a.no_net)
         print(json.dumps(rep, indent=1, ensure_ascii=False))
         return 0 if rep["hard_pass"] else 1
+    if a.cmd == "report":
+        print(build_report(a.out))
+        return 0
     rubric, rhash = load_rubric(a.rubric)
     a.out.mkdir(parents=True, exist_ok=True)
     work = a.out / "work"
