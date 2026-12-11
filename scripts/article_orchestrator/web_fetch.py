@@ -185,12 +185,17 @@ def fetch_page(url, timeout, transport=None, resolver=None, now=None):
         parts = urllib.parse.urlsplit(cur)
         port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
         ips = resolve_public(parts.hostname, port, resolver)
-        try:
-            status, headers, body = transport(parts, ips[0], timeout)
-        except FetchError:
-            raise
-        except (OSError, http.client.HTTPException, ssl.SSLError, UnicodeError) as ex:
-            raise FetchError("fetch_failed", "%s: %s" % (type(ex).__name__, str(ex)[:80]))
+        last = None
+        for ip in ips[:3]:  # every address was validated; try the next one when a connection fails
+            try:
+                status, headers, body = transport(parts, ip, timeout)
+                break
+            except FetchError:
+                raise
+            except (OSError, http.client.HTTPException, ssl.SSLError, UnicodeError) as ex:
+                last = ex
+        else:
+            raise FetchError("fetch_failed", "%s: %s" % (type(last).__name__, str(last)[:80]))
         if status in (301, 302, 303, 307, 308):
             loc = headers.get("location")
             if not loc:
