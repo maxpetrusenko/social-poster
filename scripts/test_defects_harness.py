@@ -199,7 +199,9 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(sc["per_category"]["padding_filler"], 1)
 
     def test_floor_and_empty(self):
-        self.assertEqual(dh.defect_score([item(i * 10, i * 10 + 5) for i in range(40)], DATA)["score10"], 0.0)
+        sc = dh.defect_score([item(i * 10, i * 10 + 5) for i in range(40)], DATA)
+        self.assertEqual(sc["score10"], 0.0)
+        self.assertEqual(sc["score_unfloored"], round(10 - 40 * 0.6, 3))
         self.assertEqual(dh.defect_score([], DATA)["score10"], 10.0)
 
     def test_weights_in_data_not_code(self):

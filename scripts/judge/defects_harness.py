@@ -216,7 +216,7 @@ def defect_score(defects: Sequence[Dict[str, Any]], data: Dict[str, Any]) -> Dic
     for d in defects:
         per_cat[d["category"]] += 1
     return {"weight_sum": round(w, 3), "penalty": round(w * data["k"], 3), "score10": round(max(0.0, 10 - w * data["k"]), 3),
-            "n": len(defects), "per_category": per_cat}
+            "score_unfloored": round(10 - w * data["k"], 3), "n": len(defects), "per_category": per_cat}
 
 
 def summarise_cell(run_results: Dict[int, Optional[Dict[str, Any]]], data: Dict[str, Any], expected: int) -> Dict[str, Any]:
@@ -822,8 +822,8 @@ def build_defect_report(out_dir: Path) -> str:
             cj = cal.get("judges", {}).get(j, {})
             rs, ra = cj.get("recall_stable", {}), cj.get("recall_any_run", {})
             cats = " ".join(f"{k[:6]}={v}" for k, v in c["score"]["per_category"].items() if v)
-            L.append("| {} | {} | {} | {} | {} | {} ({}) | {} | {} | {} | {}/{} | {}/{} | {} |".format(
-                dn, j, c["status"], c["n_stable"], c["n_clusters"], c["n_single_run_only"], c["single_run_share"], c["score"]["score10"],
+            L.append("| {} | {} | {} | {} | {} | {} ({}) | {} (unfloored {}) | {} | {} | {}/{} | {}/{} | {} |".format(
+                dn, j, c["status"], c["n_stable"], c["n_clusters"], c["n_single_run_only"], c["single_run_share"], c["score"]["score10"], c["score"]["score_unfloored"],
                 c["run_scores"], cal.get("outside_scores"), rs.get("n_covered"), rs.get("n_quotes"), ra.get("n_covered"), ra.get("n_quotes"), cats or "-"))
     L.append("")
     L.append("## Per arm and judge (gain = fixed weights minus new weights, by code)")
