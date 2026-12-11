@@ -1,24 +1,32 @@
 {
-  "_doc": "Case-insensitive regexes matched against stderr plus stdout of a FAILED provider call (non-zero exit or an error envelope). First matching class wins, QuotaExceeded before AuthRequired. Add a pattern here, not in code.",
-  "QuotaExceeded": [
-    "usage limit reached",
-    "usage limit",
-    "hit your usage limit",
-    "quota exceeded",
-    "rate limit",
-    "too many requests",
-    "\\b429\\b",
-    "resets in \\d+"
-  ],
-  "AuthRequired": [
-    "not logged in",
-    "please run /login",
-    "authentication required",
-    "missing bearer",
-    "invalid api key",
-    "oauth token has expired",
-    "session expired",
-    "\\b401\\b",
-    "unauthorized"
-  ]
+  "_doc": "Failure classification. `line` patterns are anchored to the start of a line (after an optional 'error:' style prefix) and run on the provider's stderr, and on stdout only when stdout is short (<= 300 chars), so article text can never match. `structured` patterns run only on a structured error field (the claude json envelope with is_error true). Case-insensitive. QuotaExceeded is checked before AuthRequired. Add a pattern here, not in code.",
+  "prefix": "^\\W*(?:(?:api |http |fatal |claude |hermes )?error\\b[\\s:\\-]*|warning\\b[\\s:\\-]*)?",
+  "QuotaExceeded": {
+    "line": [
+      "(?:claude(?: ai)? )?usage limit reached",
+      "you'?ve hit your usage limit",
+      "you have hit your usage limit",
+      "quota exceeded",
+      "rate limit(?:ed| exceeded| reached)\\b",
+      "too many requests",
+      "(?:http|status|code)[\\s:=]*429\\b",
+      "429 too many requests"
+    ],
+    "structured": ["usage limit", "quota", "rate limit", "too many requests", "\\b429\\b"]
+  },
+  "AuthRequired": {
+    "line": [
+      "not logged in",
+      "please run /login",
+      "authentication required",
+      "missing bearer",
+      "invalid api key",
+      "oauth token has expired",
+      "session expired",
+      "(?:http|status|code)[\\s:=]*401\\b",
+      "401 unauthorized",
+      "unauthorized\\s*$"
+    ],
+    "structured": ["not logged in", "/login", "authentication", "invalid api key", "unauthorized", "\\b401\\b", "token has expired"]
+  }
 }

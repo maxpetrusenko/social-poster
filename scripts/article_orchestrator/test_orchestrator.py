@@ -44,6 +44,9 @@ def stage(needs=(), timeout=5, cmd=None, **kw):
     return s
 
 
+LONG = "A sentence about a ledger in a locked drawer. " * 50  # long enough for min_chars checks
+
+
 def put(path, text):
     with open(path, "w") as fh:
         fh.write(text)
@@ -161,12 +164,12 @@ class Timeouts(TmpCase):
 
     def test_model_timeout_falls_back_to_next_provider(self):
         roles = exec_roles(self.root, [("slowp", "sleep 30; echo late"), ("fastp", "echo fine")])
-        g = {"stages": {"w": stage(kind="model", role="writer", timeout=0.8, on_timeout="fallback", fallback=["fastp"])}}
-        r = runner.Runner(self.pkg, graph=g, roles=roles, body_overrides={"w": lambda ctx: ctx.call_model("writer", "hi")})
+        g = {"stages": {"write_v1": stage(kind="model", role="writer", timeout=0.8, on_timeout="fallback", fallback=["fastp"])}}
+        r = runner.Runner(self.pkg, graph=g, roles=roles, body_overrides={"write_v1": lambda ctx: ctx.call_model("writer", "hi")})
         # independence needs judge/verifier roles; give them another family
         self.assertEqual(r.run()["status"], "ok")
         rows = log_rows(self.pkg)
-        self.assertEqual([(x["provider"], x["status"]) for x in rows if x["stage"] == "w"],
+        self.assertEqual([(x["provider"], x["status"]) for x in rows if x["stage"] == "write_v1"],
                          [("slowp", "timeout"), ("fastp", "fallback_used")])
 
 
@@ -175,16 +178,18 @@ def exec_roles(root, specs, family_cycle=("gpt", "claude", "deepseek")):
     provs, names = {}, []
     for i, (name, script) in enumerate(specs):
         provs[name] = {"kind": "exec", "model": "m", "family": family_cycle[0], "enabled": True, "prompt_via": "stdin",
-                       "cmd": ["sh", "-c", script]}
+                       "billing": "subscription", "billing_evidence": "test", "cmd": ["sh", "-c", script]}
         names.append(name)
-    provs["judgep"] = {"kind": "exec", "model": "m", "family": family_cycle[1], "enabled": True, "cmd": ["sh", "-c", "cat >/dev/null; echo j"]}
-    provs["verip"] = {"kind": "exec", "model": "m", "family": family_cycle[2], "enabled": True, "cmd": ["sh", "-c", "cat >/dev/null; echo v"]}
+    provs["judgep"] = {"kind": "exec", "model": "m", "family": family_cycle[1], "enabled": True, "billing": "subscription",
+                       "billing_evidence": "test", "cmd": ["sh", "-c", "cat >/dev/null; echo j"]}
+    provs["verip"] = {"kind": "exec", "model": "m", "family": family_cycle[2], "enabled": True, "billing": "subscription",
+                      "billing_evidence": "test", "cmd": ["sh", "-c", "cat >/dev/null; echo v"]}
     return {"providers": provs, "roles": {"writer": names, "judge": ["judgep"], "taste": ["judgep"], "verifier": ["verip"]}}
 
 
 class GateRule(TmpCase):
     def test_failing_gate_never_reaches_judge_and_gate_fix_is_capped_at_two(self):
-        fail = "A line with [[FAIL]] in it.\n"
+        fail = LONG + "[[FAIL]]\n"
         r = self.dry(fake_texts={"write_v1": fail, "gate_fix": fail})
         summary = r.run()
         self.assertEqual(summary["status"], "needs_human")
@@ -198,7 +203,7 @@ class GateRule(TmpCase):
             self.assertNotIn(forbidden, stages)
 
     def test_one_gate_fix_repairs_and_the_run_completes(self):
-        r = self.dry(fake_texts={"write_v1": "Bad [[FAIL]] text.\n"})
+        r = self.dry(fake_texts={"write_v1": LONG + "[[FAIL]]\n"})
         summary = r.run()
         self.assertEqual(summary["status"], "ok")
         self.assertEqual(r.gate_fix_runs(), 1)
@@ -210,7 +215,7 @@ class GateRule(TmpCase):
         g = default_graph()
         g["stages"]["judge"]["needs"] = ["write_v1"]
         g["stages"]["verify_score"]["needs"] = ["write_v1"]
-        r = self.dry(g, fake_texts={"write_v1": "Bad [[FAIL]] text.\n", "gate_fix": "Bad [[FAIL]] text.\n"})
+        r = self.dry(g, fake_texts={"write_v1": LONG + "[[FAIL]]\n", "gate_fix": LONG + "[[FAIL]]\n"})
         summary = r.run()
         rows = log_rows(self.pkg)
         judge = [x for x in rows if x["stage"] == "judge"]
@@ -223,7 +228,7 @@ class GateRule(TmpCase):
         g = default_graph()
         g["stages"]["judge"]["role"] = "writer"
         g["stages"]["judge"]["needs"] = ["write_v1"]
-        r = self.dry(g, fake_texts={"write_v1": "Bad [[FAIL]] text.\n", "gate_fix": "Bad [[FAIL]] text.\n"})
+        r = self.dry(g, fake_texts={"write_v1": LONG + "[[FAIL]]\n", "gate_fix": LONG + "[[FAIL]]\n"})
         r.run()
         self.assertFalse([x for x in log_rows(self.pkg) if x["stage"] == "judge" and x["status"] == "ok"])
 
@@ -254,7 +259,7 @@ class GateRule(TmpCase):
         self.assertEqual(r4.run()["status"], "failed")
 
     def test_cap_survives_a_new_runner_instance(self):
-        fail = "A line with [[FAIL]] in it.\n"
+        fail = LONG + "[[FAIL]]\n"
         self.dry(fake_texts={"write_v1": fail, "gate_fix": fail}).run()
         r = self.dry(fake_texts={"gate_fix": fail}, only="pre_review_gate")
         self.assertEqual(r.run()["status"], "needs_human")
@@ -346,10 +351,10 @@ class ModelCalls(TmpCase):
             self.assertEqual(fh.read().count("run"), 1)
 
     def test_classification_patterns(self):
-        for text, cls in (("Usage Limit Reached", model_call.QuotaExceeded), ("you hit your usage limit", model_call.QuotaExceeded),
+        for text, cls in (("Usage Limit Reached", model_call.QuotaExceeded), ("you've hit your usage limit", model_call.QuotaExceeded),
                           ("HTTP 429 too many requests", model_call.QuotaExceeded), ("Not logged in", model_call.AuthRequired),
-                          ("401 Missing bearer", model_call.AuthRequired), ("all fine", None)):
-            self.assertIs(model_call.classify(text), cls, text)
+                          ("Error: HTTP 401 Unauthorized", model_call.AuthRequired), ("all fine", None)):
+            self.assertIs(model_call.classify(stderr=text), cls, text)
 
     def test_malformed_and_unclassified_failure_do_not_fall_through(self):
         roles = exec_roles(self.root, [("p1", "cat >/dev/null; true"), ("p2", "echo never")])
@@ -360,7 +365,7 @@ class ModelCalls(TmpCase):
             self.call(roles)
 
     def test_all_providers_failing_raises(self):
-        roles = exec_roles(self.root, [("p1", "cat >/dev/null; echo 'usage limit' >&2; exit 1")])
+        roles = exec_roles(self.root, [("p1", "cat >/dev/null; echo 'Usage limit reached' >&2; exit 1")])
         with self.assertRaises(model_call.AllProvidersFailed):
             self.call(roles)
 
@@ -399,16 +404,29 @@ class ModelCalls(TmpCase):
                     self.call(roles)
         self.assertEqual(self.call(roles)[0].text, "hi")
 
-    def test_deepseek_key_only_reaches_a_provider_named_deepseek(self):
-        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "k"}):
-            self.assertEqual(model_call.provider_env("deepseek")["DEEPSEEK_API_KEY"], "k")
-            self.assertNotIn("DEEPSEEK_API_KEY", model_call.provider_env("hermes_deepseek"))
+    def test_deepseek_key_goes_only_to_a_provider_with_allow_env_and_api_backup_billing(self):
+        roles = model_call.load_roles()
+        env = {"DEEPSEEK_API_KEY": "k", "OPENROUTER_API_KEY": "o", "XAI_API_KEY": "x", "PATH": "/usr/bin"}
+        with mock.patch.dict(os.environ, env):
+            p = dict(roles["providers"]["hermes_deepseek"], name="hermes_deepseek")
+            self.assertEqual(model_call.provider_env(p)["DEEPSEEK_API_KEY"], "k")
+            for name in roles["providers"]:
+                if name != "hermes_deepseek":
+                    child = model_call.provider_env(dict(roles["providers"][name], name=name))
+                    self.assertFalse([k for k in child if k.endswith("API_KEY")], name)
+            self.assertNotIn("OPENROUTER_API_KEY", model_call.provider_env(p))
+            named = {"name": "deepseek", "kind": "exec", "billing": "subscription"}
+            self.assertNotIn("DEEPSEEK_API_KEY", model_call.provider_env(named))
+            with self.assertRaises(model_call.ForbiddenCredential):
+                model_call.provider_env({"name": "x", "billing": "subscription", "allow_env": ["DEEPSEEK_API_KEY"]})
+            with self.assertRaises(model_call.ForbiddenCredential):
+                model_call.provider_env({"name": "x", "billing": "api_backup", "allow_env": ["OPENROUTER_API_KEY"]})
 
     def test_runner_run_with_forbidden_key_fails_the_stage(self):
         roles = exec_roles(self.root, [("p1", "cat >/dev/null; echo hi")])
-        g = {"stages": {"w": stage(kind="model", role="writer")}}
+        g = {"stages": {"write_v1": stage(kind="model", role="writer")}}
         with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "x"}):
-            r = runner.Runner(self.pkg, graph=g, roles=roles, body_overrides={"w": lambda ctx: ctx.call_model("writer", "p")})
+            r = runner.Runner(self.pkg, graph=g, roles=roles, body_overrides={"write_v1": lambda ctx: ctx.call_model("writer", "p")})
             self.assertEqual(r.run()["status"], "failed")
         self.assertIn("ForbiddenCredential", log_rows(self.pkg)[-1]["reason"])
 
@@ -484,6 +502,304 @@ class LogAndDryRun(TmpCase):
                               "--dry-run", "--shadow-root", live], capture_output=True, text=True, cwd=REPO)
         self.assertEqual(bad.returncode, 2)
         self.assertFalse(os.path.exists(live))
+
+
+# ===================================================================== PR 96 review fixes
+
+def exec_provider(script, **kw):
+    p = {"kind": "exec", "model": "m", "family": "x", "enabled": True, "billing": "subscription",
+         "billing_evidence": "test", "prompt_via": "stdin", "cmd": ["sh", "-c", script]}
+    p.update(kw)
+    return p
+
+
+def one_role_roles(script, **kw):
+    return {"providers": {"p": exec_provider(script, **kw)}, "roles": {"writer": ["p"]}}
+
+
+class ShadowRootConfinement(unittest.TestCase):
+    """C1: every reviewer input that wrote into the live workspace must now be refused."""
+
+    def setUp(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="orch-shadow-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.live_ws = os.path.join(self.base, "live")
+        self.live = os.path.join(self.live_ws, "articles")
+        os.makedirs(self.live)
+        self.shadow = os.path.join(self.base, "shadow")
+        os.makedirs(self.shadow)
+        p = mock.patch.dict(os.environ, {"ARTICLE_WORKSPACE_DIR": self.live_ws})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def cli(self, article_id, shadow=None, extra=()):
+        return subprocess.run([sys.executable, os.path.join(SCRIPTS, "run-article-orchestrator.py"), "--article-id", article_id,
+                               "--dry-run", "--shadow-root", shadow or self.shadow] + list(extra),
+                              capture_output=True, text=True, cwd=REPO)
+
+    def assert_refused(self, res, victim):
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertEqual(os.listdir(self.live), [], "nothing may be written to the live workspace")
+        self.assertFalse(os.path.exists(victim))
+
+    def test_traversal(self):
+        self.assert_refused(self.cli("../live/articles/victim-a"), os.path.join(self.live, "victim-a"))
+
+    def test_absolute_id(self):
+        self.assert_refused(self.cli(os.path.join(self.live, "victim-b")), os.path.join(self.live, "victim-b"))
+
+    def test_symlinked_directory_inside_id(self):
+        os.symlink(self.live, os.path.join(self.shadow, "linkdir"))
+        self.assert_refused(self.cli("linkdir/victim-c"), os.path.join(self.live, "victim-c"))
+
+    def test_symlinked_package_dir(self):
+        os.makedirs(os.path.join(self.live, "victim-d"))
+        os.symlink(os.path.join(self.live, "victim-d"), os.path.join(self.shadow, "victim-d"))
+        res = self.cli("victim-d")
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertEqual(os.listdir(os.path.join(self.live, "victim-d")), [])
+
+    def test_shadow_root_that_is_a_parent_of_or_equal_to_live(self):
+        self.assert_refused(self.cli("live/articles/victim-e", shadow=self.base), os.path.join(self.live, "victim-e"))
+        self.assert_refused(self.cli("victim-f", shadow=self.live), os.path.join(self.live, "victim-f"))
+
+    def test_symlinked_shadow_root_and_bad_ids(self):
+        link = os.path.join(self.base, "rootlink")
+        os.symlink(self.live, link)
+        self.assert_refused(self.cli("victim-g", shadow=link), os.path.join(self.live, "victim-g"))
+        for bad in ("..", ".hidden", "a b", "a/b", "", "x" * 200):
+            with self.assertRaises(ValueError, msg=bad):
+                runner.resolve_package(bad, self.shadow, self.live, shadow=True)
+
+    def test_valid_id_still_works_and_stays_in_shadow(self):
+        res = self.cli("youtube-ok_1.v2")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(os.path.isdir(os.path.join(self.shadow, "youtube-ok_1.v2", "evals")))
+        self.assertEqual(os.listdir(self.live), [])
+
+    def test_no_shadow_root_requires_explicit_live_flag(self):
+        res = subprocess.run([sys.executable, os.path.join(SCRIPTS, "run-article-orchestrator.py"), "--article-id", "x"],
+                             capture_output=True, text=True, cwd=REPO)
+        self.assertEqual(res.returncode, 2)
+        self.assertEqual(os.listdir(self.live), [])
+
+
+class DefaultDenyGate(TmpCase):
+    """C2: unknown roles and unknown model stages are gated."""
+
+    def test_critic_role_is_gated(self):
+        roles = copy.deepcopy(model_call.load_roles())
+        roles["roles"]["critic"] = ["claude_opus"]
+        g = {"stages": {"review": stage(kind="model", role="critic")}}
+        put(os.path.join(self.pkg, "article-v1.md"), LONG)
+        r = runner.Runner(self.pkg, graph=g, roles=roles, dry_run=True, shadow=True)
+        self.assertEqual(r.run()["status"], "failed")
+        row = log_rows(self.pkg)[-1]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("review_blocked_by_gate", row["reason"])
+
+    def test_renamed_judge_stage_is_gated(self):
+        g = default_graph()
+        g["stages"]["second_opinion"] = dict(g["stages"]["judge"], needs=["write_v1"])
+        g["stages"]["judge"]["needs"] = ["pre_review_gate"]
+        r = self.dry(g, fake_texts={"write_v1": LONG + "[[FAIL]]\n", "gate_fix": LONG + "[[FAIL]]\n"})
+        r.run()
+        rows = [x for x in log_rows(self.pkg) if x["stage"] == "second_opinion"]
+        self.assertTrue(rows)
+        self.assertTrue(all(x["status"] == "failed" and "review_blocked_by_gate" in x["reason"] for x in rows))
+
+    def test_call_inside_a_code_stage_with_unknown_role_is_gated(self):
+        roles = copy.deepcopy(model_call.load_roles())
+        roles["roles"]["critic"] = ["claude_opus"]
+        g = {"stages": {"write_v1": stage(kind="model", role="writer")}}
+        r = runner.Runner(self.pkg, graph=g, roles=roles, dry_run=True, shadow=True,
+                          body_overrides={"write_v1": lambda ctx: ctx.call_model("critic", "x")})
+        self.assertEqual(r.run()["status"], "failed")
+        self.assertIn("review_blocked_by_gate", log_rows(self.pkg)[-1]["reason"])
+
+    def test_allowlisted_pre_gate_stages_still_run_before_the_gate(self):
+        self.assertEqual(self.dry().run()["status"], "ok")
+        for sid in runner.PRE_GATE_STAGE_IDS:
+            self.assertNotIn("review_blocked_by_gate", json.dumps([x for x in log_rows(self.pkg) if x["stage"] == sid]))
+
+
+class TimeoutHardening(TmpCase):
+    def test_grandchild_holding_the_pipes_is_killed_after_the_leader_exits(self):
+        pidfile = os.path.join(self.root, "gc.pid")
+        t0 = time.monotonic()
+        with self.assertRaises(runner.procutil.ProcTimeout):
+            runner.procutil.run_group(["bash", "-c", "(sleep 300 & echo $! > %s); echo hi" % pidfile], 1.0)
+        self.assertLess(time.monotonic() - t0, 1.0 + runner.procutil.KILL_GRACE_S + runner.procutil.PIPE_GRACE_S + 0.5)
+        with open(pidfile) as fh:
+            pid = int(fh.read().strip())
+        time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_python_body_that_sleeps_past_its_deadline_is_a_timeout_not_ok(self):
+        g = {"stages": {"slow": stage(timeout=0.5)}}
+        t0 = time.monotonic()
+        r = runner.Runner(self.pkg, graph=g, body_overrides={"slow": lambda ctx: time.sleep(30)})
+        self.assertEqual(r.run()["status"], "failed")
+        self.assertLess(time.monotonic() - t0, 0.5 + runner.STAGE_GRACE_S + 1.5)
+        self.assertEqual([x["status"] for x in log_rows(self.pkg)], ["timeout"])
+
+    def test_python_body_that_returns_late_but_within_grace_is_still_a_timeout(self):
+        g = {"stages": {"slow": stage(timeout=0.3)}}
+        r = runner.Runner(self.pkg, graph=g, body_overrides={"slow": lambda ctx: time.sleep(0.8)})
+        self.assertEqual(r.run()["status"], "failed")
+        self.assertEqual([x["status"] for x in log_rows(self.pkg)], ["timeout"])
+
+
+class RepairCap(TmpCase):
+    def test_only_gate_fix_respects_the_two_run_cap(self):
+        put(os.path.join(self.pkg, "article-v1.md"), LONG)
+        statuses = []
+        for _ in range(4):
+            r = self.dry(only="gate_fix")
+            statuses.append(r.run()["status"])
+        self.assertEqual(statuses, ["ok", "ok", "failed", "failed"])
+        self.assertEqual(r.gate_fix_runs(), 2)
+        self.assertIn("repair_cap_reached", log_rows(self.pkg)[-1]["reason"])
+
+
+class Redaction(TmpCase):
+    def test_secret_in_provider_stderr_never_reaches_disk(self):
+        secret = "sk-ant-api03-ABCDEF1234567890abcdef"
+        roles = one_role_roles("cat >/dev/null; echo 'invalid api key %s' >&2; echo 'Bearer abcdefghijklmnop' >&2; exit 4" % secret)
+        g = {"stages": {"write_v1": stage(kind="model", role="writer")}}
+        r = runner.Runner(self.pkg, graph=g, roles=roles, body_overrides={"write_v1": lambda ctx: ctx.call_model("writer", "p")})
+        # the roles lack judge/verifier: skip the preflight by degrading
+        r.allow_degraded = True
+        r.run()
+        blob = ""
+        for dirpath, _, files in os.walk(self.pkg):
+            for f in files:
+                with open(os.path.join(dirpath, f)) as fh:
+                    blob += fh.read()
+        self.assertNotIn("ABCDEF1234567890", blob)
+        self.assertNotIn("abcdefghijklmnop", blob)
+        self.assertIn("[REDACTED", blob)
+
+    def test_redact_patterns(self):
+        from article_orchestrator.redact import redact
+        for raw in ("sk-ant-abcdefghijk12345", "ghp_abcdefghijklmnopqrstuv", "xoxb-12345678-abcdefgh", "AKIAABCDEFGHIJKLMNOP",
+                    "Bearer abcdefgh12345678", "FOO_API_KEY=hunter2hunter2", "MY_TOKEN: abcdefgh", "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"):
+            out = redact("x " + raw + " y")
+            self.assertIn("[REDACTED", out, raw)
+            self.assertNotIn("abcdefgh", out.replace("[REDACTED", "")) if "abcdefgh" in raw and "KEY-----" not in raw else None
+        self.assertEqual(redact("plain text, 401(k) plan"), "plain text, 401(k) plan")
+
+
+class ErrorClassification(TmpCase):
+    def call(self, roles, **kw):
+        return model_call.call_role(roles, "writer", "prompt", time.monotonic() + 10, **kw)
+
+    def test_exit_zero_with_error_as_whole_output_is_not_content(self):
+        roles = {"providers": {"a": exec_provider("cat >/dev/null; echo 'Error: not logged in, run hermes login'"),
+                               "b": exec_provider("cat >/dev/null; echo 'a real answer long enough to be content'")},
+                 "roles": {"writer": ["a", "b"]}}
+        res = self.call(roles)
+        self.assertEqual(res.provider, "b")
+        roles = {"providers": {"a": exec_provider("cat >/dev/null; echo 'Usage limit reached, resets in 4 days' >&2")},
+                 "roles": {"writer": ["a"]}}
+        with self.assertRaises(model_call.AllProvidersFailed):
+            self.call(roles)
+
+    def test_article_text_never_classifies(self):
+        article = "Article about the 401(k) plan and API rate limit design. HTTP 401 is covered here.\n" * 20
+        self.assertIsNone(model_call.classify(stderr="", stdout=article))
+        self.assertIsNone(model_call.classify(stderr="warning: unrelated 401(k) mention"))
+        roles = {"providers": {"a": exec_provider("cat >/dev/null; cat <<'EOT'\n%sEOT\nexit 1" % article),
+                               "b": exec_provider("echo never")}, "roles": {"writer": ["a", "b"]}}
+        with self.assertRaises(model_call.ProviderFailed):  # a failed call with article text on stdout does not fall through
+            self.call(roles)
+        roles = {"providers": {"a": exec_provider("cat >/dev/null; cat <<'EOT'\n%sEOT" % article)}, "roles": {"writer": ["a"]}}
+        self.assertIn("401(k)", self.call(roles).text)
+
+    def test_min_chars_blocks_a_one_line_reply(self):
+        g = default_graph()
+        r = self.dry(g, fake_texts={"write_v1": "Sure, here is your article."})
+        summary = r.run()
+        self.assertEqual(summary["status"], "failed")
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "article-v1.md")))
+        self.assertIn("Malformed", json.dumps(log_rows(self.pkg)[-1]))
+        self.assertIn("min_chars", json.dumps(g["stages"]["write_v1"]))
+
+
+class RolesBilling(TmpCase):
+    def test_shipped_roles_are_subscription_first_with_deepseek_last(self):
+        roles = model_call.load_roles()
+        for name, p in roles["providers"].items():
+            self.assertIn(p["billing"], ("subscription", "api_backup"), name)
+            self.assertTrue(p["billing_evidence"], name)
+        for role, names in roles["roles"].items():
+            enabled = [n for n in names if roles["providers"][n]["enabled"]]
+            self.assertEqual(roles["providers"][enabled[0]]["billing"], "subscription", role)
+            self.assertEqual(roles["providers"]["hermes_deepseek"]["billing"], "api_backup")
+            if "hermes_deepseek" in enabled:
+                self.assertEqual(enabled[-1], "hermes_deepseek", role)
+
+    def test_metered_first_provider_is_rejected(self):
+        roles = copy.deepcopy(model_call.load_roles())
+        roles["roles"]["verifier"] = ["hermes_deepseek", "claude_opus"]
+        with self.assertRaises(model_call.RolesError):
+            model_call.validate_roles(roles)
+        bad = copy.deepcopy(model_call.load_roles())
+        del bad["providers"]["claude_opus"]["billing"]
+        with self.assertRaises(model_call.RolesError):
+            model_call.validate_roles(bad)
+
+    def test_billing_is_logged_per_call(self):
+        self.dry().run()
+        rows = [x for x in log_rows(self.pkg) if x["stage"] == "write_v1"]
+        self.assertEqual(rows[0]["billing"], "fake")
+        roles = one_role_roles("cat >/dev/null; echo 'a real answer long enough to be content'")
+        attempts = []
+        model_call.call_role(roles, "writer", "p", time.monotonic() + 5, on_attempt=attempts.append)
+        self.assertEqual(attempts[0]["billing"], "subscription")
+
+
+class UsageNulls(TmpCase):
+    def test_missing_usage_fields_are_null_with_a_reason_not_zero(self):
+        text, usage, reason, perr, _ = model_call.parse_claude_envelope('{"result":"hi","usage":{"input_tokens":5}}')
+        self.assertEqual(usage, {"input": 5, "output": None, "cache_read": None, "cache_creation": None})
+        self.assertIn("output", reason)
+        _, usage, reason, _, _ = model_call.parse_claude_envelope('{"result":"hi"}')
+        self.assertIsNone(usage)
+        self.assertTrue(reason)
+
+
+class PromptNotOnArgv(TmpCase):
+    def test_prompt_reaches_the_provider_by_file_or_stdin_and_never_argv(self):
+        secret_prompt = "UNIQUE-PROMPT-MARKER " * 5
+        out = os.path.join(self.root, "argv.txt")
+        script = 'echo "$@" > %s; cat "$1" >> %s; echo ok-and-long-enough-to-be-content' % (out, out)
+        p = exec_provider(script, prompt_via="file", cmd=["sh", "-c", script, "sh", "{prompt_file}"])
+        roles = {"providers": {"p": p}, "roles": {"writer": ["p"]}}
+        model_call.call_role(roles, "writer", secret_prompt, time.monotonic() + 5)
+        with open(out) as fh:
+            lines = fh.read().splitlines()
+        self.assertNotIn("UNIQUE-PROMPT-MARKER", lines[0])
+        self.assertIn("UNIQUE-PROMPT-MARKER", lines[1])
+
+    def test_prompt_placeholder_in_cmd_is_rejected(self):
+        roles = {"providers": {"p": exec_provider("true", cmd=["echo", "{prompt}"])}, "roles": {"writer": ["p"]}}
+        with self.assertRaises(model_call.RolesError):
+            model_call.validate_roles(roles)
+        for name, p in model_call.load_roles()["providers"].items():
+            self.assertFalse(any("{prompt}" in a for a in p.get("cmd", [])), name)
+
+
+class ResumeAfterEdit(TmpCase):
+    def test_gate_reruns_when_the_article_was_edited(self):
+        self.dry().run()
+        with open(os.path.join(self.pkg, "article-v2.md"), "a") as fh:
+            fh.write("an edit after the run\n")
+        before = len(log_rows(self.pkg))
+        self.dry(resume=True).run()
+        gate = [x for x in log_rows(self.pkg)[before:] if x["stage"] == "pre_review_gate"]
+        self.assertEqual(gate[0]["status"], "ok")
 
 
 class PreReviewPhase(unittest.TestCase):

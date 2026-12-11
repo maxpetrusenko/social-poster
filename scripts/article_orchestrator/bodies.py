@@ -198,9 +198,10 @@ NOT_CONFIGURED = ("intake", "research", "hero_brief", "hero_image", "judge", "re
 
 FAKE_ARTICLE = ("# A Fake Title For The Dry Run\n\nThe city kept its ledgers in a locked drawer, and the drawer "
                 "was the story. Nobody outside the office had seen the numbers move.\n\n"
-                "The practical rule is simple: ask who holds the pen when the figure changes.\n")
-FAKE_STRATEGY = ("=== brief.yaml ===\nreader: operators\nstance: fake thesis\n=== claim-ledger.yaml ===\n"
-                 "- id: c1\n  claim: fake claim\n  status: verified\n")
+                + "The practical rule is simple: ask who holds the pen when the figure changes. " * 30 + "\n")
+FAKE_STRATEGY = ("=== brief.yaml ===\nreader: operators\nstance: fake thesis for the dry run, not a real stance\n"
+                 "outline: [open on the drawer, the turning point, the practical rule]\n=== claim-ledger.yaml ===\n"
+                 "- id: c1\n  claim: fake claim for the dry run\n  status: verified\n  support: https://example.invalid/c1\n")
 
 
 def fake_fixed(article):

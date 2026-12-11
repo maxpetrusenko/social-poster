@@ -17,22 +17,27 @@ import time
 
 try:
     from . import procutil
+    from .redact import redact
 except ImportError:  # pragma: no cover
     import procutil
+    from redact import redact
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FORBIDDEN_ENV = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
                  "GOOGLE_GENERATIVE_AI_API_KEY")
 DEEPSEEK_ENV = ("DEEPSEEK_API_KEY",)
+ALLOW_ENV_ONLY = ("DEEPSEEK_API_KEY",)
+API_KEY_VAR = re.compile(r"(?:^|_)API_?KEY$", re.I)
+SHORT_STDOUT = 300  # stdout up to this many chars may be an error message instead of content
 
 
 class ModelError(Exception):
     reason = "model_error"
 
     def __init__(self, message="", provider=None, stderr="", exit_code=None):
-        Exception.__init__(self, message)
+        Exception.__init__(self, redact(message))
         self.provider = provider
-        self.stderr = stderr
+        self.stderr = redact(stderr)
         self.exit_code = exit_code
 
 
@@ -89,39 +94,88 @@ def load_patterns(path=None):
     path = path or os.path.join(HERE, "failure_patterns.json")
     if path not in _PATTERN_CACHE:
         data = load_json(path)
-        _PATTERN_CACHE[path] = {k: [re.compile(p, re.I) for p in v] for k, v in data.items() if not k.startswith("_")}
+        prefix = data.get("prefix", "^")
+        out = {}
+        for cls in ("QuotaExceeded", "AuthRequired"):
+            out[cls] = {"line": [re.compile(prefix + "(?:" + p + ")", re.I) for p in data[cls]["line"]],
+                        "structured": [re.compile(p, re.I) for p in data[cls]["structured"]]}
+        _PATTERN_CACHE[path] = out
     return _PATTERN_CACHE[path]
 
 
-def classify(text, patterns=None):
-    """Return QuotaExceeded, AuthRequired or None for the text of a failed call."""
+def classify(stderr="", stdout="", structured="", patterns=None):
+    """Return QuotaExceeded, AuthRequired or None.
+
+    Only places an error can appear are scanned: stderr lines, stdout when it is short (a whole-output error
+    message, never an article), and a structured error field. Line patterns are anchored to the start of a line.
+    """
     patterns = patterns or load_patterns()
+    lines = [l.strip() for l in (stderr or "").splitlines()]
+    if stdout and len(stdout.strip()) <= SHORT_STDOUT:
+        lines += [l.strip() for l in stdout.splitlines()]
     for name, cls in (("QuotaExceeded", QuotaExceeded), ("AuthRequired", AuthRequired)):
-        for rx in patterns.get(name, []):
-            if rx.search(text or ""):
+        for line in lines:
+            if line and len(line) <= 400 and any(rx.search(line) for rx in patterns[name]["line"]):
                 return cls
+        if structured and any(rx.search(structured) for rx in patterns[name]["structured"]):
+            return cls
     return None
 
 
-def provider_env(provider_name, base_env=None, extra=None):
-    """Child env for a provider call; refuses when a metered API key is present (subscription routes only)."""
+def provider_env(provider, base_env=None):
+    """Child env for a provider call (provider is the config dict with a name).
+
+    Refuses when a metered API key is present (subscription routes only). Any other *_API_KEY variable is
+    removed unless the provider lists it in allow_env, which is accepted only as ["DEEPSEEK_API_KEY"] on a
+    provider whose billing is api_backup. No provider is trusted by its name.
+    """
+    if isinstance(provider, str):
+        provider = {"name": provider}
+    name = provider.get("name")
     env = dict(os.environ if base_env is None else base_env)
-    if extra:
-        env.update(extra)
+    if provider.get("env"):
+        env.update(provider["env"])
     present = [k for k in FORBIDDEN_ENV if env.get(k)]
     if present:
         raise ForbiddenCredential("refusing provider call: %s set in the environment (subscription routes only)"
-                                  % ", ".join(present), provider=provider_name)
-    if provider_name != "deepseek":
-        for k in DEEPSEEK_ENV:
+                                  % ", ".join(present), provider=name)
+    allow = list(provider.get("allow_env") or [])
+    if allow and (provider.get("billing") != "api_backup" or any(a not in ALLOW_ENV_ONLY for a in allow)):
+        raise ForbiddenCredential("allow_env %s is only valid as %s on a billing api_backup provider"
+                                  % (allow, list(ALLOW_ENV_ONLY)), provider=name)
+    for k in list(env):
+        if API_KEY_VAR.search(k) and k not in allow:
             env.pop(k, None)
     return env
 
 
 # ---------------------------------------------------------------- roles
 
+class RolesError(Exception):
+    pass
+
+
+def validate_roles(roles):
+    """Every provider declares billing and evidence; the first enabled provider of every role is subscription."""
+    for name, p in roles["providers"].items():
+        if p.get("billing") not in ("subscription", "api_backup"):
+            raise RolesError("provider %s: billing must be subscription or api_backup" % name)
+        if not p.get("billing_evidence"):
+            raise RolesError("provider %s: billing_evidence is required" % name)
+        for a in p.get("allow_env") or []:
+            if a not in ALLOW_ENV_ONLY or p["billing"] != "api_backup":
+                raise RolesError("provider %s: allow_env only [DEEPSEEK_API_KEY] on api_backup" % name)
+        if p.get("kind") == "exec" and any("{prompt}" in a for a in p.get("cmd", [])):
+            raise RolesError("provider %s: the prompt must not go on argv; use {prompt_file} or stdin" % name)
+    for role, names in roles["roles"].items():
+        enabled = [roles["providers"][n] for n in names if roles["providers"][n].get("enabled")]
+        if enabled and enabled[0]["billing"] != "subscription":
+            raise RolesError("role %s: first enabled provider must be billing subscription" % role)
+    return roles
+
+
 def load_roles(path=None):
-    return load_json(path or os.path.join(HERE, "roles.json"))
+    return validate_roles(load_json(path or os.path.join(HERE, "roles.json")))
 
 
 def role_providers(roles, role, only=None, exclude=()):
@@ -145,7 +199,7 @@ def role_providers(roles, role, only=None, exclude=()):
 def check_independence(roles, allow_degraded=False, gated=("judge", "verifier")):
     """Writer family must differ from judge and verifier family (first enabled provider of each)."""
     def family(role):
-        ps = role_providers(roles, role)
+        ps = role_providers(roles, role) if role in roles["roles"] else []
         return ps[0]["family"] if ps else None
     writer = family("writer")
     clashes = []
@@ -180,56 +234,65 @@ class ModelResult(object):
         self.attempts = attempts
 
 
+def _usage_from(mapping, keys):
+    """Dict of the four usage fields, None where absent (never 0), plus a reason when anything is missing."""
+    usage = {}
+    for key in keys:
+        out, names = key[0], key[1:]
+        val = None
+        for n in names:
+            if mapping.get(n) is not None:
+                try:
+                    val = int(mapping[n])
+                    break
+                except (TypeError, ValueError):
+                    pass
+        usage[out] = val
+    missing = [k for k, v in usage.items() if v is None]
+    if len(missing) == len(usage):
+        return None, "provider reported no usage fields"
+    return usage, ("usage fields missing: %s" % ", ".join(missing)) if missing else None
+
+
 def parse_claude_envelope(stdout):
-    """-> (text, usage dict or None, error string). Copied logic: bizops-owner-tick parse_llm_output."""
+    """-> (text, usage dict or None, usage_reason, error string, structured error text).
+
+    Usage parsing follows bizops-owner-tick parse_llm_output, except an absent field is None, not 0."""
     try:
         outer = json.loads(stdout)
     except ValueError:
-        return None, None, "output is not JSON"
+        return None, None, "no usage (output not JSON)", "output is not JSON", ""
     if not isinstance(outer, dict):
-        return None, None, "output is not a JSON object"
-    u = outer.get("usage") or {}
-    usage = None
-    if u:
-        usage = {"input": int(u.get("input_tokens") or 0), "output": int(u.get("output_tokens") or 0),
-                 "cache_read": int(u.get("cache_read_input_tokens") or 0),
-                 "cache_creation": int(u.get("cache_creation_input_tokens") or 0)}
+        return None, None, "no usage (output not an object)", "output is not a JSON object", ""
+    usage, reason = _usage_from(outer.get("usage") or {}, (
+        ("input", "input_tokens"), ("output", "output_tokens"), ("cache_read", "cache_read_input_tokens"),
+        ("cache_creation", "cache_creation_input_tokens")))
     if outer.get("is_error"):
-        return None, usage, "claude reported error: %s" % str(outer.get("result"))[:300]
+        return None, usage, reason, "claude reported error", str(outer.get("result") or "")
     text = outer.get("result")
     if not isinstance(text, str) or not text.strip():
-        return None, usage, "no result text"
-    return text, usage, ""
+        return None, usage, reason, "no result text", ""
+    return text, usage, reason, "", ""
 
 
 def _read_usage_file(path):
     try:
         d = load_json(path)
     except Exception:
-        return None
+        return None, "usage file unreadable"
     if not isinstance(d, dict):
-        return None
-    def pick(*keys):
-        for k in keys:
-            if d.get(k) is not None:
-                try:
-                    return int(d[k])
-                except (TypeError, ValueError):
-                    pass
-        return None
-    out = {"input": pick("input_tokens", "prompt_tokens", "input"),
-           "output": pick("output_tokens", "completion_tokens", "output"),
-           "cache_read": pick("cache_read_tokens", "cache_read_input_tokens", "cache_read"),
-           "cache_creation": pick("cache_write_tokens", "cache_creation_input_tokens", "cache_creation")}
-    return out if any(v is not None for v in out.values()) else None
+        return None, "usage file not an object"
+    return _usage_from(d, (("input", "input_tokens", "prompt_tokens"), ("output", "output_tokens", "completion_tokens"),
+                           ("cache_read", "cache_read_tokens", "cache_read_input_tokens"),
+                           ("cache_creation", "cache_write_tokens", "cache_creation_input_tokens")))
 
 
-def _fail_from_output(provider, rc, out, err, patterns):
-    text = (err or "") + "\n" + (out or "")
-    cls = classify(text, patterns)
+def _fail(provider, rc, out, err, patterns, structured=""):
+    cls = classify(err, out, structured, patterns)
+    msg = ((err or "").strip() or (out or "").strip() or structured)[:200]
     if cls:
-        return cls("%s: %s" % (cls.reason, text.strip()[:200]), provider["name"], err, rc)
-    return ProviderFailed("exit %s: %s" % (rc, text.strip()[:200]), provider["name"], err, rc)
+        return cls("%s: %s" % (cls.reason, msg), provider["name"], err, rc)
+    return ProviderFailed("exit %s: %s" % (rc, msg), provider["name"], err, rc)
 
 
 def run_claude_cli(provider, prompt, timeout, env, cwd, patterns):
@@ -237,18 +300,25 @@ def run_claude_cli(provider, prompt, timeout, env, cwd, patterns):
         or os.path.expanduser("~/.local/bin/claude")
     argv = [exe, "-p", "--output-format", "json", "--model", provider["model"], "--tools", "",
             "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config"] + list(provider.get("extra_args", []))
+    scratch = tempfile.mkdtemp(prefix="orch-call-")
     try:
-        rc, out, err = procutil.run_group(argv, timeout, input_text=prompt, env=env, cwd=cwd)
-    except procutil.ProcTimeout as ex:
-        raise Timeout(str(ex), provider["name"], ex.stderr, 124, ex.seconds)
-    except OSError as ex:
-        raise ProviderUnavailable("cannot run claude: %s" % ex, provider["name"], str(ex), 127)
-    text, usage, perr = parse_claude_envelope(out) if out.strip() else (None, None, "empty output")
-    if rc != 0 or (perr and perr.startswith("claude reported error")):
-        raise _fail_from_output(provider, rc, out, err, patterns)
+        try:
+            rc, out, err = procutil.run_group(argv, timeout, input_text=prompt, env=env, cwd=scratch)
+        except procutil.ProcTimeout as ex:
+            raise Timeout(str(ex), provider["name"], ex.stderr, 124, ex.seconds)
+        except OSError as ex:
+            raise ProviderUnavailable("cannot run claude: %s" % ex, provider["name"], str(ex), 127)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    text, usage, ureason, perr, structured = parse_claude_envelope(out) if out.strip() else (None, None, "no usage (empty output)", "empty output", "")
+    if rc != 0 or perr == "claude reported error":
+        raise _fail(provider, rc, "", err, patterns, structured or out[:300])
+    cls = classify(err, "", "", patterns)
+    if cls:
+        raise cls("%s on stderr: %s" % (cls.reason, (err or "").strip()[:200]), provider["name"], err, rc)
     if perr:
         raise Malformed(perr, provider["name"], err, rc)
-    return text, usage, None if usage else "claude json envelope carried no usage", rc, err
+    return text, usage, ureason, rc, err
 
 
 def run_exec(provider, prompt, timeout, env, cwd, patterns):
@@ -258,26 +328,34 @@ def run_exec(provider, prompt, timeout, env, cwd, patterns):
         usage_file = os.path.join(tmp, "usage.json")
         with open(prompt_file, "w") as fh:
             fh.write(prompt)
-        subs = {"{prompt_file}": prompt_file, "{prompt}": prompt, "{model}": provider.get("model", ""),
-                "{usage_file}": usage_file}
+        subs = {"{prompt_file}": prompt_file, "{model}": provider.get("model", ""), "{usage_file}": usage_file}
         argv = []
         for a in provider["cmd"]:
+            if "{prompt}" in a:
+                raise ProviderFailed("prompt placeholder on argv is not allowed", provider["name"])
             for k, v in subs.items():
                 a = a.replace(k, v)
             argv.append(a)
         via = provider.get("prompt_via", "stdin")
         try:
-            rc, out, err = procutil.run_group(argv, timeout, input_text=prompt if via == "stdin" else None, env=env, cwd=cwd)
+            rc, out, err = procutil.run_group(argv, timeout, input_text=prompt if via == "stdin" else None, env=env, cwd=tmp)
         except procutil.ProcTimeout as ex:
             raise Timeout(str(ex), provider["name"], ex.stderr, 124, ex.seconds)
         except OSError as ex:
             raise ProviderUnavailable("cannot run %s: %s" % (argv[0], ex), provider["name"], str(ex), 127)
         if rc != 0:
-            raise _fail_from_output(provider, rc, out, err, patterns)
+            raise _fail(provider, rc, out, err, patterns)
+        # exit 0 can still be an error message as the whole output
+        cls = classify(err, out, "", patterns)
+        if cls:
+            raise cls("%s with exit 0: %s" % (cls.reason, ((err or "") + (out or "")).strip()[:200]), provider["name"], err, rc)
         if not (out or "").strip():
             raise Malformed("empty output", provider["name"], err, rc)
-        usage = _read_usage_file(usage_file) if os.path.exists(usage_file) else None
-        reason = None if usage else "exec provider %s reported no usage" % provider["name"]
+        usage, reason = (None, "provider reported no usage file")
+        if os.path.exists(usage_file):
+            usage, reason = _read_usage_file(usage_file)
+        elif "{usage_file}" not in " ".join(provider["cmd"]):
+            reason = "exec provider %s has no usage_file support" % provider["name"]
         return out.strip(), usage, reason, rc, err
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -300,8 +378,8 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
               fake=False, fake_text=None, cwd=None, patterns=None, after_fallback=False, providers=None):
     """Call the first working provider of a role. deadline is a time.monotonic() value.
 
-    on_attempt(dict) gets one dict per provider attempt: provider, model, family, start, end, seconds, status,
-    usage, usage_reason, exit_code, stderr, reason, error.
+    on_attempt(dict) gets one dict per provider attempt: provider, model, family, billing, start, end, seconds,
+    status, usage, usage_reason, exit_code, stderr, reason, error. Text fields are redacted.
     """
     patterns = patterns or load_patterns()
     plist = providers if providers is not None else role_providers(roles, role, only=only, exclude=exclude)
@@ -314,10 +392,12 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
     last = None
     for p in plist:
         t0, w0 = time.monotonic(), time.time()
-        row = {"provider": ("fake/" if fake else "") + p["name"], "model": p.get("model"), "family": p.get("family"), "start": now_iso(w0),
+        row = {"provider": ("fake/" if fake else "") + p["name"], "model": p.get("model"), "family": p.get("family"),
+               "billing": "fake" if fake else p.get("billing"), "start": now_iso(w0),
                "usage": None, "usage_reason": None, "exit_code": None, "stderr": "", "reason": None}
 
         def finish(status, **kw):
+            kw = {k: (redact(v) if isinstance(v, str) else v) for k, v in kw.items()}
             row.update(kw)
             row["status"] = status
             row["end"] = now_iso()
@@ -333,7 +413,7 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
             if fake or p.get("kind") == "fake":
                 text, usage, ureason, rc, err = run_fake(p, prompt, remaining, fake_text)
             else:
-                env = provider_env(p["name"], extra=p.get("env"))
+                env = provider_env(p)
                 if p["kind"] == "claude_cli":
                     text, usage, ureason, rc, err = run_claude_cli(p, prompt, remaining, env, cwd, patterns)
                 elif p["kind"] == "exec":

@@ -19,17 +19,25 @@ import time
 import traceback
 import uuid
 
+import re
+
 try:
     from . import bodies, model_call, procutil
+    from .redact import redact, redact_obj
 except ImportError:  # pragma: no cover
     import bodies
     import model_call
     import procutil
+    from redact import redact, redact_obj
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-GATED_ROLES = ("judge", "taste", "verifier")
-GATED_STAGE_IDS = ("judge", "verify_score")
+# Default-deny: every model stage and every model call is gated unless it is on this allowlist of stages that
+# run before any review (writer role only). Unknown stage ids and unknown roles are therefore gated.
+PRE_GATE_STAGE_IDS = ("strategy_brief", "write_v1", "gate_fix", "hero_brief", "intake", "research")
+PRE_GATE_ROLES = ("writer",)
+ARTICLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+STAGE_GRACE_S = 2.0  # a body that ignores the deadline is abandoned this long after it
 GATE_STAGE = "pre_review_gate"
 GATE_FIX_CAP = 2
 KINDS = ("code", "model")
@@ -136,10 +144,10 @@ class StageCtx(object):
 
     def call_model(self, role, prompt, fake_text=None):
         r = self.runner
-        if role in GATED_ROLES or self.sid in GATED_STAGE_IDS:
+        if r.call_is_gated(self.sid, role):
             r.assert_review_allowed(self.sid)
         skip = ()
-        if (role in ("judge", "verifier") and not r.degraded):
+        if role not in PRE_GATE_ROLES and not r.degraded:
             wf = r.writer_family()
             if wf:
                 skip = (wf,)
@@ -152,10 +160,14 @@ class StageCtx(object):
             self.rows.append(a["status"])
             r.log_attempt(self, a)
 
-        return model_call.call_role(r.roles, role, prompt, self.deadline, on_attempt=on_attempt,
-                                    only=self.provider_only, exclude=self.exclude, skip_families=skip,
-                                    fake=r.dry_run, fake_text=fake_text, cwd=r.repo_root,
-                                    after_fallback=self.after_fallback)
+        res = model_call.call_role(r.roles, role, prompt, self.deadline, on_attempt=on_attempt,
+                                   only=self.provider_only, exclude=self.exclude, skip_families=skip,
+                                   fake=r.dry_run, fake_text=fake_text, after_fallback=self.after_fallback)
+        need = int(self.stage.get("min_chars", 0) or 0)
+        if need and len((res.text or "").strip()) < need:
+            raise model_call.Malformed("output has %d chars, stage %s needs at least %d"
+                                       % (len((res.text or "").strip()), self.sid, need), res.provider)
+        return res
 
 
 # ---------------------------------------------------------------- runner
@@ -167,6 +179,7 @@ class Runner(object):
         self.pkg = os.path.abspath(package_dir)
         self.graph = graph if graph is not None else load_graph()
         self.roles = roles if roles is not None else model_call.load_roles()
+        model_call.validate_roles(self.roles)
         validate_graph(self.graph, self.roles)
         self.stages = self.graph["stages"]
         self.dry_run = dry_run
@@ -241,7 +254,7 @@ class Runner(object):
         p = os.path.join(self.pkg, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w") as fh:
-            fh.write(text[-4000:])
+            fh.write(redact(text[-4000:]))
         return rel
 
     def log_row(self, sid, invocation, **f):
@@ -249,7 +262,8 @@ class Runner(object):
         row = {"run_id": self.run_id, "stage": sid, "invocation": invocation, "attempt": attempt,
                "start": f.get("start"), "end": f.get("end"), "seconds": f.get("seconds"),
                "status": f["status"], "provider": f.get("provider"), "model": f.get("model"),
-               "family": f.get("family"), "usage": f.get("usage"), "usage_reason": f.get("usage_reason"),
+               "family": f.get("family"), "billing": f.get("billing"), "usage": f.get("usage"),
+               "usage_reason": f.get("usage_reason"),
                "exit_code": f.get("exit_code"),
                "stderr_tail_path": self._stderr_path(sid, invocation, attempt, f.get("stderr")),
                "input_hash": f.get("input_hash"), "article_hash": f.get("article_hash") or self.article_hash(),
@@ -260,12 +274,13 @@ class Runner(object):
         if row["usage"] is None and not row["usage_reason"]:
             row["usage_reason"] = "stage ran no model call" if self.stages.get(sid, {}).get("kind") != "model" \
                 else "provider reported no usage"
-        self._append(row)
+        self._append(redact_obj(row))
         return row
 
     def log_attempt(self, ctx, a):
         self.log_row(ctx.sid, ctx.invocation, start=a["start"], end=a["end"], seconds=a["seconds"],
                      status=a["status"], provider=a["provider"], model=a["model"], family=a["family"],
+                     billing=a.get("billing"),
                      usage=a["usage"], usage_reason=a["usage_reason"], exit_code=a["exit_code"],
                      stderr=a.get("stderr"), reason=a.get("reason"), input_hash=getattr(ctx, "input_hash", None))
 
@@ -285,15 +300,23 @@ class Runner(object):
                               % (sid, GATE_STAGE, h[:12], last))
 
     def is_gated(self, sid):
+        """Default-deny: a model stage is gated unless its id is on PRE_GATE_STAGE_IDS."""
         s = self.stages[sid]
-        return (s["kind"] == "model" and s.get("role") in GATED_ROLES) or sid in GATED_STAGE_IDS
+        return s["kind"] == "model" and sid not in PRE_GATE_STAGE_IDS
 
-    def gate_fix_runs(self):
+    def call_is_gated(self, sid, role):
+        return not (sid in PRE_GATE_STAGE_IDS and role in PRE_GATE_ROLES)
+
+    def repair_runs(self, sid):
+        """Distinct runs of a repair stage, counted from the stage log (survives restarts and --only)."""
         inv = set()
         for r in self.read_log():
-            if r.get("stage") == "gate_fix" and r.get("status") != "skipped_resume":
+            if r.get("stage") == sid and r.get("status") != "skipped_resume" and not str(r.get("reason") or "").startswith("repair_cap_reached"):
                 inv.add((r.get("run_id"), r.get("invocation")))
         return len(inv)
+
+    def gate_fix_runs(self):
+        return self.repair_runs("gate_fix")
 
     def writer_family(self):
         for r in reversed(self.read_log()):
@@ -378,8 +401,10 @@ class Runner(object):
         t0, w0 = time.monotonic(), time.time()
         status, reason, res, exc = "ok", None, {}, None
         try:
-            out = body(ctx)
+            out = self._run_body(body, ctx)
             res = out if isinstance(out, dict) else {}
+            if time.monotonic() > ctx.deadline:
+                raise procutil.ProcTimeout("stage body finished after its %ss deadline" % (timeout_override or s["timeout_s"]))
             if res.get("ok") is False:
                 status, reason = "failed", res.get("reason") or "failed"
             else:
@@ -415,10 +440,36 @@ class Runner(object):
             pass
         return {"status": status, "reason": reason, "ctx": ctx, "res": res, "article_hash": res.get("article_hash")}
 
+    def _run_body(self, body, ctx):
+        """Run a stage body in a worker thread so a body that never returns (or ignores the deadline) is
+        abandoned STAGE_GRACE_S after the deadline and logged as a timeout, never ok. Subprocesses started
+        through ctx.run are killed by their own deadline; a pure-Python body that hangs keeps its daemon
+        thread (Python cannot kill a thread) but can no longer block the run."""
+        box = {}
+
+        def target():
+            try:
+                box["out"] = body(ctx)
+            except BaseException as ex:  # re-raised in the caller thread
+                box["exc"] = ex
+        t = threading.Thread(target=target, daemon=True)
+        t.start()
+        t.join(max(0.0, ctx.deadline - time.monotonic()) + STAGE_GRACE_S)
+        if t.is_alive():
+            raise procutil.ProcTimeout("stage body did not return within %ss of its deadline; abandoned" % STAGE_GRACE_S)
+        if "exc" in box:
+            raise box["exc"]
+        return box.get("out")
+
     def execute_stage(self, sid):
         s = self.stages[sid]
         invocation = self._next_invocation(sid)
         ihash = self.input_hash(sid)
+        if s.get("trigger") and self.repair_runs(sid) >= min(s.get("max_runs", GATE_FIX_CAP), GATE_FIX_CAP):
+            now = model_call.now_iso()
+            self.log_row(sid, invocation, start=now, end=now, seconds=0.0, status="failed",
+                         reason="repair_cap_reached: %s already ran %d times" % (sid, self.repair_runs(sid)), input_hash=ihash)
+            return {"status": "failed", "reason": "repair_cap_reached"}
         if self.is_gated(sid):
             try:
                 self.assert_review_allowed(sid)
@@ -454,7 +505,7 @@ class Runner(object):
         repair = self.repair_for.get(sid)
         while res["status"] == "failed" and repair and (res["reason"] or "").startswith("gate_failed"):
             cap = min(self.stages[repair].get("max_runs", GATE_FIX_CAP), GATE_FIX_CAP)
-            if self.gate_fix_runs() >= cap:
+            if self.repair_runs(repair) >= cap:
                 self.needs_human = {"stage": sid, "reason": "gate_failed_after_%d_%s_runs" % (cap, repair),
                                     "gate_report": os.path.join(self.pkg, "evals", "pre-review-gate.json")}
                 return {"status": "needs_human", "reason": self.needs_human["reason"]}
@@ -533,6 +584,7 @@ class Runner(object):
                    "not_reached": list(unreached), "needs_human": self.needs_human,
                    "wall_s": round(time.time() - t_start, 3), "stage_log": self.log_path}
         os.makedirs(os.path.join(self.pkg, "evals"), exist_ok=True)
+        summary = redact_obj(json.loads(json.dumps(summary, default=str)))
         with open(os.path.join(self.pkg, "evals", "orchestrator-run.json"), "w") as fh:
             json.dump(summary, fh, indent=2, default=str)
             fh.write("\n")
@@ -545,33 +597,73 @@ def live_root(repo_root=REPO):
     return os.path.join(os.environ.get("ARTICLE_WORKSPACE_DIR") or os.path.join(repo_root, "data", "article-workspace"), "articles")
 
 
+def _inside(path, root):
+    return path == root or path.startswith(root + os.sep)
+
+
+def resolve_package(article_id, root, live=None, shadow=True):
+    """Return the real package path, or raise ValueError.
+
+    The id must match ARTICLE_ID_RE (one path segment, no separators, no leading dot). With a shadow root the
+    root itself must not be a symlink, must not equal, contain or sit inside the live article workspace, and the
+    final package path (realpath, so a symlinked package dir is caught) must lie strictly inside the real root
+    and outside the live workspace. Without a shadow root the package must be inside the live workspace.
+    """
+    live = os.path.realpath(live or live_root())
+    if not isinstance(article_id, str) or not ARTICLE_ID_RE.match(article_id) or ".." in article_id.split("/"):
+        raise ValueError("article id %r must match %s" % (article_id, ARTICLE_ID_RE.pattern))
+    if not shadow:
+        pkg = os.path.join(live, article_id)
+        if os.path.islink(pkg) or not _inside(os.path.realpath(pkg), live) or os.path.realpath(pkg) == live:
+            raise ValueError("package path %s escapes the live workspace" % pkg)
+        return os.path.realpath(pkg)
+    if os.path.islink(os.path.abspath(root)):
+        raise ValueError("shadow root %s is a symlink" % root)
+    real_root = os.path.realpath(root)
+    if _inside(real_root, live) or _inside(live, real_root):
+        raise ValueError("shadow root %s equals, contains or sits inside the live workspace %s" % (real_root, live))
+    pkg = os.path.join(real_root, article_id)
+    if os.path.islink(pkg):
+        raise ValueError("package dir %s is a symlink" % pkg)
+    real_pkg = os.path.realpath(pkg)
+    if real_pkg == real_root or not _inside(real_pkg, real_root) or _inside(real_pkg, live):
+        raise ValueError("package path %s is not strictly inside the shadow root or reaches the live workspace" % real_pkg)
+    return real_pkg
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Personal Medium article stage runner (slice 1).")
-    ap.add_argument("--article-id", required=True, help="package directory name, e.g. youtube-<slug>-<videoId>")
-    ap.add_argument("--shadow-root", help="write the package under this root instead of the live article workspace")
+    ap.add_argument("--article-id", required=True, help="package directory name, [A-Za-z0-9._-] only")
+    ap.add_argument("--shadow-root", help="write the package under this root, never the live article workspace")
+    ap.add_argument("--live", action="store_true", help="explicitly allow writing into the live article workspace")
     ap.add_argument("--graph")
     ap.add_argument("--roles")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--only")
-    ap.add_argument("--dry-run", action="store_true", help="fake providers, no network, no live workspace")
+    ap.add_argument("--dry-run", action="store_true", help="fake providers, no network, never the live workspace")
     ap.add_argument("--with-preview", action="store_true", help="run the preview stage even under --shadow-root")
     ap.add_argument("--allow-degraded-independence", action="store_true")
     a = ap.parse_args(argv)
-    live = os.path.realpath(live_root())
     shadow_root = a.shadow_root
     if a.dry_run and not shadow_root:
         shadow_root = tempfile.mkdtemp(prefix="orch-dry-")
-    root = os.path.realpath(shadow_root) if shadow_root else live
-    if shadow_root and (root == live or root.startswith(live + os.sep)):
-        print("refusing: --shadow-root must not be inside the live article workspace %s" % live, file=sys.stderr)
+    if a.live and (shadow_root or a.dry_run):
+        print("refusing: --live cannot be combined with --shadow-root or --dry-run", file=sys.stderr)
         return 2
-    pkg = os.path.join(root, a.article_id)
+    if not shadow_root and not a.live:
+        print("refusing: pass --shadow-root DIR (or --dry-run), or --live to write the live workspace", file=sys.stderr)
+        return 2
+    try:
+        pkg = resolve_package(a.article_id, shadow_root, shadow=bool(shadow_root))
+    except ValueError as ex:
+        print("refusing: %s" % ex, file=sys.stderr)
+        return 2
     try:
         runner = Runner(pkg, graph=load_graph(a.graph), roles=model_call.load_roles(a.roles), dry_run=a.dry_run,
                         resume=a.resume, only=a.only, shadow=bool(shadow_root), with_preview=a.with_preview,
                         allow_degraded=a.allow_degraded_independence, extra_inputs={"article_id": a.article_id})
-    except GraphError as ex:
-        print("graph error: %s" % ex, file=sys.stderr)
+    except (GraphError, model_call.RolesError) as ex:
+        print("config error: %s" % ex, file=sys.stderr)
         return 2
     summary = runner.run()
     print(json.dumps(summary, indent=2, default=str))

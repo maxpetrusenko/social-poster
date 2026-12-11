@@ -1,8 +1,16 @@
-"""Run a command in its own process group with a hard timeout (stdlib only, Python 3.9)."""
+"""Run a command in its own process group with a hard timeout (stdlib only, Python 3.9).
+
+Limits, stated: the whole process group is killed (SIGTERM, then SIGKILL after KILL_GRACE_S), even when the
+leader already exited and a grandchild still holds the pipes. A descendant that calls setsid() leaves the group
+and is not killed. Worst-case overshoot past `timeout` is KILL_GRACE_S + PIPE_GRACE_S.
+"""
 import os
 import signal
 import subprocess
 import time
+
+KILL_GRACE_S = 1.0
+PIPE_GRACE_S = 1.0
 
 
 class ProcTimeout(Exception):
@@ -13,35 +21,32 @@ class ProcTimeout(Exception):
         self.seconds = seconds
 
 
-def kill_group(proc, grace_s=1.0):
-    """SIGTERM then SIGKILL to the whole process group, so grandchildren die with the child."""
+def group_alive(pgid):
     try:
-        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, 0)
+        return True
     except (ProcessLookupError, OSError):
-        pgid = None
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+        return False
+
+
+def kill_group(pgid, proc=None, grace_s=KILL_GRACE_S):
+    """SIGTERM then SIGKILL to the group pgid (== leader pid with start_new_session), leader alive or not."""
+    for sig, wait in ((signal.SIGTERM, grace_s), (signal.SIGKILL, KILL_GRACE_S)):
         try:
-            if pgid is not None:
-                os.killpg(pgid, sig)
-            else:
-                proc.send_signal(sig)
+            os.killpg(pgid, sig)
         except (ProcessLookupError, OSError):
-            return
-        deadline = time.monotonic() + (grace_s if sig == signal.SIGTERM else 5.0)
+            break
+        deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
-            if proc.poll() is not None and not _group_alive(pgid):
+            if proc is not None:
+                proc.poll()  # reap the leader so it does not look alive as a zombie
+            if not group_alive(pgid) or _only_zombies(proc, pgid):
                 return
             time.sleep(0.02)
 
 
-def _group_alive(pgid):
-    if pgid is None:
-        return False
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except (ProcessLookupError, PermissionError, OSError):
-        return False
+def _only_zombies(proc, pgid):
+    return proc is not None and proc.poll() is not None and not group_alive(pgid)
 
 
 def run_group(argv, timeout, input_text=None, env=None, cwd=None):
@@ -59,16 +64,21 @@ def run_group(argv, timeout, input_text=None, env=None, cwd=None):
         universal_newlines=True,
         start_new_session=True,
     )
+    pgid = proc.pid  # start_new_session makes the child a group leader: pgid == pid, valid after it exits
     try:
         out, err = proc.communicate(input_text, timeout=timeout)
     except subprocess.TimeoutExpired:
-        kill_group(proc)
+        kill_group(pgid, proc)
         try:
-            out, err = proc.communicate(timeout=5)
+            out, err = proc.communicate(timeout=PIPE_GRACE_S)
         except Exception:
             out, err = "", ""
+            for f in (proc.stdout, proc.stderr):
+                try:
+                    f.close()
+                except Exception:
+                    pass
         raise ProcTimeout("timeout after %ss" % timeout, out or "", err or "", time.monotonic() - t0)
-    # a finished leader can leave background children in the group; clean them up
-    if _group_alive(proc.pid):
-        kill_group(proc, grace_s=0.2)
+    if group_alive(pgid):  # leader finished normally but left background children in the group
+        kill_group(pgid, proc, grace_s=0.2)
     return proc.returncode, out, err
