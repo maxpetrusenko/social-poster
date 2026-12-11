@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { checkHeroCaptionRights, loadPackage, readAssetFile } from "./lib/article-package-gate.mjs";
 
 const DEFAULT_SITE_ROOT = "/Users/maxpetrusenko/Desktop/Projects/maxpetrusenko.com/nextjs";
 const DEFAULT_PUBLIC_BASE_URL = "https://www.maxpetrusenko.com";
@@ -85,11 +86,26 @@ function imageSrcForPreview(src, assetBasePath = "") {
   return `${assetBasePath.replace(/\/$/, "")}/${src.replace(/^\.\//, "")}`;
 }
 
-function renderMarkdown(markdown, { assetBasePath = "" } = {}) {
+// The figure and its rights caption come from the sidecar only after hero_caption_rights passes on the package as it is
+// now, so a standalone preview cannot publish a caption for an image the gate would reject.
+function readHeroSidecar(packageDir) {
+  const check = checkHeroCaptionRights(loadPackage(packageDir), {});
+  if (check.notApplicable) return null;
+  if (!check.ok) {
+    throw new Error(`Refusing to export a hero figure: hero_caption_rights failed (${(check.reasons || []).join(", ")}).`);
+  }
+  const side = JSON.parse(readAssetFile(packageDir, "assets/hero.json").buf.toString("utf8"));
+  return side && typeof side.file === "string" && typeof side.caption === "string" && side.caption.trim() ? side : null;
+}
+
+const stripEmphasis = (value) => value.replace(/[*_]/g, "").replace(/\s+/g, " ").trim();
+
+function renderMarkdown(markdown, { assetBasePath = "", hero = null } = {}) {
   const lines = markdown.split(/\r?\n/);
   const output = [];
   let paragraph = [];
   let listOpen = false;
+  let skipHeroCaption = false;
 
   function flushParagraph() {
     if (paragraph.length === 0) return;
@@ -112,13 +128,23 @@ function renderMarkdown(markdown, { assetBasePath = "" } = {}) {
       continue;
     }
 
+    if (skipHeroCaption) {
+      skipHeroCaption = false;
+      if (hero && stripEmphasis(line).includes(stripEmphasis(hero.caption))) continue;
+    }
+
     const image = line.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
     if (image) {
       flushParagraph();
       closeList();
       const alt = escapeHtml(image[1] || "Article image");
       const src = escapeHtml(imageSrcForPreview(image[2], assetBasePath));
-      output.push(`<figure><img src="${src}" alt="${alt}"></figure>`);
+      if (hero && image[2] === hero.file) {
+        output.push(`<figure><img src="${src}" alt="${alt}"><figcaption style="margin-top:10px;font-size:15px;font-style:italic;color:#6b5f50">${escapeHtml(hero.caption.trim())}</figcaption></figure>`);
+        skipHeroCaption = true;
+      } else {
+        output.push(`<figure><img src="${src}" alt="${alt}"></figure>`);
+      }
       continue;
     }
 
@@ -372,7 +398,7 @@ function assertPreviewGate({ packageDir, articleFile, articleHash, allowLowRatin
   }
 }
 
-function buildHtml({ markdown, version, publicUrl, slug, publish, articleHash }) {
+function buildHtml({ markdown, version, publicUrl, slug, publish, articleHash, hero = null }) {
   const title = pickTitle(markdown, version);
   const robots = publish ? "" : '  <meta name="robots" content="noindex,nofollow">\n';
 
@@ -456,7 +482,7 @@ ${robots}  <meta name="article:status" content="${publish ? "published" : "previ
 </head>
 <body>
   <main>
-${renderMarkdown(markdown, { assetBasePath: `/medium/${slug}` })}
+${renderMarkdown(markdown, { assetBasePath: `/medium/${slug}`, hero })}
   </main>
 </body>
 </html>
@@ -548,7 +574,7 @@ try {
   const tempDir = path.join(siteRoot, "public", "medium", `.tmp-${slug}-${Date.now()}`);
   const outputPath = path.join(outputDir, "index.html");
   const publicUrl = `${args.publicBaseUrl.replace(/\/$/, "")}/medium/${slug}/`;
-  const html = buildHtml({ markdown, version, publicUrl, slug, publish: args.publish, articleHash });
+  const html = buildHtml({ markdown, version, publicUrl, slug, publish: args.publish, articleHash, hero: readHeroSidecar(packageDir) });
   fs.rmSync(tempDir, { recursive: true, force: true });
   fs.mkdirSync(tempDir, { recursive: true });
   const copiedImages = copyReferencedLocalImages(markdown, packageDir, tempDir);

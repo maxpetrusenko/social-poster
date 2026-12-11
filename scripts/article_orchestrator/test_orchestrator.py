@@ -21,7 +21,7 @@ SCRIPTS = os.path.dirname(HERE)
 REPO = os.path.dirname(SCRIPTS)
 sys.path.insert(0, SCRIPTS)
 
-from article_orchestrator import bodies, model_call, runner  # noqa: E402
+from article_orchestrator import bodies, hero, model_call, runner  # noqa: E402
 
 PARSE = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").timestamp()  # noqa: E731
 FORBIDDEN = model_call.FORBIDDEN_ENV + model_call.DEEPSEEK_ENV
@@ -78,11 +78,17 @@ class GraphValidation(unittest.TestCase):
         g = default_graph()
         runner.validate_graph(g, model_call.load_roles())
         self.assertEqual(list(g["stages"]), ["pick", "intake", "research", "hero_brief", "strategy_brief", "write_v1",
-                                             "pre_review_gate", "gate_fix", "judge", "hero_image", "revise",
-                                             "verify_score", "package_gate", "preview"])
+                                             "pre_review_gate", "gate_fix", "judge", "hero_image", "hero_gate",
+                                             "revise", "verify_score", "package_gate", "preview"])
         st = g["stages"]
-        for sid in ("intake", "research", "hero_brief"):
+        for sid in ("intake", "research"):
             self.assertEqual(st[sid]["needs"], ["pick"])
+        self.assertEqual(st["hero_brief"]["needs"], ["write_v1"])  # the brief and caption come from the article
+        self.assertEqual(st["hero_gate"]["needs"], ["hero_image"])
+        self.assertIn("hero_gate", st["judge"]["needs"])  # no model review before the hero gate
+        self.assertIn("hero_gate", st["package_gate"]["needs"])
+        self.assertEqual(st["hero_image"]["regate"], "pre_review_gate")  # the article gains the image and caption
+        self.assertIn("hero_gate", st["revise"]["regate"])
         self.assertIn("pre_review_gate", st["judge"]["needs"])
         self.assertIn("pre_review_gate", st["hero_image"]["needs"])
 
@@ -119,9 +125,9 @@ class Parallel(TmpCase):
         print("\nparallel overlap: wall %.3f s for 3x0.5 s stages, latest start %.3f s before earliest end"
               % (wall, min(ends) - max(starts)))
 
-    def test_default_graph_runs_intake_research_hero_brief_together(self):
+    def test_default_graph_runs_intake_and_research_together(self):
         g = default_graph()
-        for sid in ("intake", "research", "hero_brief"):
+        for sid in ("intake", "research"):
             g["stages"][sid]["cmd"] = ["sh", "-c", "sleep 0.4"]
             g["stages"][sid]["kind"] = "code"
             g["stages"][sid].pop("role", None)
@@ -131,8 +137,8 @@ class Parallel(TmpCase):
         t0 = time.monotonic()
         r.run()
         rows = {x["stage"]: x for x in log_rows(self.pkg)}
-        self.assertLess(max(PARSE(rows[s]["start"]) for s in ("intake", "research", "hero_brief")),
-                        min(PARSE(rows[s]["end"]) for s in ("intake", "research", "hero_brief")))
+        self.assertLess(max(PARSE(rows[s]["start"]) for s in ("intake", "research")),
+                        min(PARSE(rows[s]["end"]) for s in ("intake", "research")))
         self.assertGreaterEqual(PARSE(rows["intake"]["start"]), PARSE(rows["pick"]["end"]) - 0.001)
 
 
@@ -251,6 +257,16 @@ class GateRule(TmpCase):
         # a passing gate for the old text does not cover edited text
         r2 = self.dry(only="pre_review_gate")
         self.assertEqual(r2.run()["status"], "ok")
+        # a hero on disk makes the hero gate row a precondition even before any gate has run
+        raw = os.path.join(self.pkg, "raw.png")
+        hero.write_png(raw, 1600, 900)
+        hero.write_hero(self.pkg, hero.ok("dry_run", raw, "none", "dry"), {"image_prompt": "p", "headline": "H", "caption": "c"})
+        os.remove(raw)
+        # the hero gate row is a second precondition: a passing pre_review_gate alone is not enough
+        r2b = self.dry(only="judge")
+        self.assertEqual(r2b.run()["status"], "failed")
+        self.assertIn("hero_gate", log_rows(self.pkg)[-1]["reason"])
+        self.assertEqual(self.dry(only="hero_gate").run()["status"], "ok")
         r3 = self.dry(only="judge")
         self.assertEqual(r3.run()["status"], "ok")
         with open(os.path.join(self.pkg, "article-v1.md"), "a") as fh:
@@ -291,7 +307,7 @@ class Resume(TmpCase):
 
     def test_resume_requires_outputs_to_exist(self):
         self.dry().run()
-        os.remove(os.path.join(self.pkg, "assets", "hero.jpg"))
+        os.remove(os.path.join(self.pkg, "assets", "hero.json"))
         before = len(log_rows(self.pkg))
         self.dry(resume=True).run()
         hero = [x for x in log_rows(self.pkg)[before:] if x["stage"] == "hero_image"]
@@ -451,7 +467,7 @@ class LogAndDryRun(TmpCase):
                 self.assertEqual(set(x["usage"]), {"input", "output", "cache_read", "cache_creation"})
         ran = {x["stage"] for x in rows}
         self.assertEqual(ran, {"pick", "intake", "research", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
-                               "judge", "hero_image", "revise", "verify_score", "package_gate"})
+                               "judge", "hero_image", "hero_gate", "revise", "verify_score", "package_gate"})
         model_rows = [x for x in rows if x["stage"] in ("write_v1", "judge", "verify_score")]
         self.assertTrue(all(x["provider"].startswith("fake/") and x["family"] for x in model_rows))
         fam = {x["stage"]: x["family"] for x in model_rows}
@@ -461,25 +477,20 @@ class LogAndDryRun(TmpCase):
         self.assertLess(order.index("pre_review_gate"), order.index("judge"))
         self.assertLess(order.index("pre_review_gate"), order.index("hero_image"))
         gate_rows = [x for x in rows if x["stage"] == "pre_review_gate"]
-        self.assertEqual(len(gate_rows), 2, "regate after revise")
+        self.assertEqual(len(gate_rows), 3, "regate after hero_image and after revise")
         self.assertNotEqual(gate_rows[0]["article_hash"], gate_rows[1]["article_hash"])
+        self.assertNotEqual(gate_rows[1]["article_hash"], gate_rows[2]["article_hash"])
+        self.assertLess(order.index("hero_image"), order.index("hero_gate"))
+        self.assertLess(order.index("hero_gate"), order.index("judge"))
 
-    def test_judge_and_hero_image_overlap_after_the_gate(self):
-        g = default_graph()
-        for sid in ("judge", "hero_image"):
-            g["stages"][sid]["cmd"] = ["sh", "-c", "sleep 0.4"]
-            g["stages"][sid]["kind"] = "code"
-            g["stages"][sid].pop("role", None)
-            g["stages"][sid]["outputs"] = []
-        r = self.dry(g)
-        self.assertEqual(r.run()["status"], "ok")
+    def test_judge_waits_for_hero_image_and_hero_gate(self):
+        self.assertEqual(self.dry().run()["status"], "ok")
         rows = {}
         for x in log_rows(self.pkg):
-            if x["stage"] in ("judge", "hero_image", "pre_review_gate"):
+            if x["stage"] in ("judge", "hero_image", "hero_gate"):
                 rows.setdefault(x["stage"], x)
-        self.assertLess(max(PARSE(rows["judge"]["start"]), PARSE(rows["hero_image"]["start"])),
-                        min(PARSE(rows["judge"]["end"]), PARSE(rows["hero_image"]["end"])))
-        self.assertGreaterEqual(PARSE(rows["judge"]["start"]), PARSE(rows["pre_review_gate"]["end"]) - 0.001)
+        self.assertGreaterEqual(PARSE(rows["hero_gate"]["start"]), PARSE(rows["hero_image"]["end"]) - 0.001)
+        self.assertGreaterEqual(PARSE(rows["judge"]["start"]), PARSE(rows["hero_gate"]["end"]) - 0.001)
 
     def test_real_mode_unfilled_stage_fails_not_configured(self):
         g = {"stages": {"intake": stage(), "research": stage(["intake"])}}
@@ -932,13 +943,13 @@ class RedactBeforeTruncate(TmpCase):
 class EnvAllowlist(TmpCase):
     def test_provider_env_is_an_allowlist(self):
         extra = {"FOO_TOKEN": "t0k3nvalue123", "AWS_SECRET_ACCESS_KEY": "awssecret12345", "CLAUDE_CODE_OAUTH_TOKEN": "oauth123456",
-                 "HERMES_HOME": "/h", "PATH": "/usr/bin", "HOME": "/home/x", "LANG": "C", "TMPDIR": "/tmp"}
+                 "HERMES_HOME": "/h", "PATH": "/usr/bin", "HOME": "/home/x", "LANG": "C", "TMPDIR": "/tmp", "USER": "x"}
         with mock.patch.dict(os.environ, extra):
             roles = model_call.load_roles()
             gem = model_call.provider_env(dict(roles["providers"]["hermes_gemini"], name="hermes_gemini"))
             self.assertEqual(set(gem), {"PATH", "HOME", "LANG", "TMPDIR", "HERMES_HOME"})
             cl = model_call.provider_env(dict(roles["providers"]["claude_opus"], name="claude_opus"))
-            self.assertEqual(set(cl), {"PATH", "HOME", "LANG", "TMPDIR", "CLAUDE_CODE_OAUTH_TOKEN"})
+            self.assertEqual(set(cl), {"PATH", "HOME", "LANG", "TMPDIR", "CLAUDE_CODE_OAUTH_TOKEN", "USER"})
             for env in (gem, cl):
                 self.assertNotIn("FOO_TOKEN", env)
                 self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)

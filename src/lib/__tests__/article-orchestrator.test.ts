@@ -7,7 +7,7 @@ const ROOT = path.resolve(__dirname, "../../..");
 
 describe("article_orchestrator", () => {
   it("passes its python unit tests", () => {
-    const r = spawnSync("python3", ["-m", "unittest", "scripts/article_orchestrator/test_orchestrator.py"], { cwd: ROOT, encoding: "utf8" });
+    const r = spawnSync("python3", ["-m", "unittest", "scripts/article_orchestrator/test_orchestrator.py", "scripts/article_orchestrator/test_hero.py"], { cwd: ROOT, encoding: "utf8" });
     expect(r.stderr + r.stdout).toMatch(/OK/);
     expect(r.status).toBe(0);
   }, 60000);

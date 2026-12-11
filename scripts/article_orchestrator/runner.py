@@ -22,10 +22,11 @@ import uuid
 import re
 
 try:
-    from . import bodies, model_call, procutil
+    from . import bodies, hero, model_call, procutil
     from .redact import redact, redact_obj
 except ImportError:  # pragma: no cover
     import bodies
+    import hero
     import model_call
     import procutil
     from redact import redact, redact_obj
@@ -41,6 +42,7 @@ CODE_STAGE_ENV = ("ARTICLE_WORKSPACE_DIR", "PLAYLIST_PRIORITY_FILE", "YOUTUBE_ME
 ARTICLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 STAGE_GRACE_S = 2.0  # a body that ignores the deadline is abandoned this long after it
 GATE_STAGE = "pre_review_gate"
+HERO_GATE_STAGE = "hero_gate"
 GATE_FIX_CAP = 2
 KINDS = ("code", "model")
 STATUSES = ("ok", "failed", "timeout", "skipped_resume", "fallback_used")
@@ -59,6 +61,14 @@ class GateRefused(Exception):
 def load_graph(path=None):
     with open(path or os.path.join(HERE, "stages.json")) as fh:
         return json.load(fh)
+
+
+def _regates(s):
+    """regate is one stage id or a list of ids, run in order after the stage succeeds."""
+    rg = s.get("regate")
+    if rg is None:
+        return []
+    return [rg] if isinstance(rg, str) else list(rg)
 
 
 def validate_graph(graph, roles=None):
@@ -99,8 +109,9 @@ def validate_graph(graph, roles=None):
                     raise GraphError("stage %s: fallback provider %s not in roles.json" % (sid, p))
         if s.get("trigger") is not None and s["trigger"] not in stages:
             raise GraphError("stage %s: trigger %s unknown" % (sid, s["trigger"]))
-        if s.get("regate") is not None and s["regate"] not in stages:
-            raise GraphError("stage %s: regate %s unknown" % (sid, s["regate"]))
+        for g in _regates(s):
+            if g not in stages:
+                raise GraphError("stage %s: regate %s unknown" % (sid, g))
         mr = s.get("max_runs", GATE_FIX_CAP)
         if not isinstance(mr, int) or mr < 1 or mr > GATE_FIX_CAP:
             raise GraphError("stage %s: max_runs must be 1..%d" % (sid, GATE_FIX_CAP))
@@ -177,7 +188,7 @@ class StageCtx(object):
 class Runner(object):
     def __init__(self, package_dir, graph=None, roles=None, dry_run=False, resume=False, only=None,
                  shadow=False, with_preview=False, allow_degraded=False, repo_root=None, fake_texts=None,
-                 max_workers=8, extra_inputs=None, body_overrides=None):
+                 max_workers=8, extra_inputs=None, body_overrides=None, hero_config=None, hero_adapters=None):
         self.pkg = os.path.abspath(package_dir)
         self.graph = graph if graph is not None else load_graph()
         self.roles = roles if roles is not None else model_call.load_roles()
@@ -195,6 +206,8 @@ class Runner(object):
         self.max_workers = max_workers
         self.extra_inputs = extra_inputs or {}
         self.body_overrides = body_overrides or {}
+        self.hero_config = hero_config
+        self._hero_adapters = hero_adapters
         self.degraded = False
         self.independence = None
         self.run_id = uuid.uuid4().hex[:12]
@@ -278,7 +291,8 @@ class Runner(object):
                "exit_code": f.get("exit_code"),
                "stderr_tail_path": self._stderr_path(sid, invocation, attempt, f.get("stderr")),
                "input_hash": f.get("input_hash"), "article_hash": f.get("article_hash") or self.article_hash(),
-               "reason": f.get("reason"), "independence": (self.independence or {}).get("independence"),
+               "reason": f.get("reason"), "hero_binding": f.get("hero_binding"), "dry_run": bool(self.dry_run),
+               "independence": (self.independence or {}).get("independence"),
                "independence_reason": (self.independence or {}).get("reason") if self.degraded else None}
         if row["status"] not in STATUSES:
             raise ValueError("bad status %s" % row["status"])
@@ -311,6 +325,26 @@ class Runner(object):
             last = rows[-1].get("status") if rows else "no row"
             raise GateRefused("stage %s refused: newest %s row for article hash %s is %s"
                               % (sid, GATE_STAGE, h[:12], last))
+        if self.hero_required():
+            cur = hero.hero_binding(self.pkg)
+            hrows = [r for r in self.read_log() if r.get("stage") == HERO_GATE_STAGE and r.get("article_hash") == h
+                     and (not r.get("dry_run") or self.dry_run)]
+            if not hrows or hrows[-1].get("status") not in ("ok", "skipped_resume"):
+                last = hrows[-1].get("status") if hrows else "no row"
+                raise GateRefused("stage %s refused: newest %s row for article hash %s is %s"
+                                  % (sid, HERO_GATE_STAGE, h[:12], last))
+            if cur is None or hrows[-1].get("hero_binding") != cur:
+                raise GateRefused("stage %s refused: the %s row does not match the hero image and sidecar on disk "
+                                  "(image swapped, sidecar edited or row predates the binding)" % (sid, HERO_GATE_STAGE))
+
+    def hero_required(self):
+        """Unconditional once a hero exists: the graph has a hero stage, or the package holds a hero sidecar or image.
+        A graph without a hero_gate stage then has no row that can satisfy it, so a gated stage is refused (fail closed)."""
+        return bool({"hero_image", HERO_GATE_STAGE} & set(self.stages)) or hero.hero_present(self.pkg)
+
+    def hero_adapters(self, cfg):
+        """Adapters for the hero chain: the real ones, or a test double list of (config entry, adapter)."""
+        return self._hero_adapters(cfg) if self._hero_adapters else None
 
     def is_gated(self, sid):
         """Default-deny: a model stage is gated unless its id is on PRE_GATE_STAGE_IDS."""
@@ -346,13 +380,20 @@ class Runner(object):
         s = self.stages[sid]
         parts = {"stage": sid, "def": s, "extra": self.extra_inputs, "deps": {}}
         for d in s.get("needs", []):
-            srcs = self.stages[d].get("needs", []) if d == GATE_STAGE else [d]
+            srcs = self.stages[d].get("needs", []) if d in (GATE_STAGE, HERO_GATE_STAGE) else [d]
             files = {}
             for src in srcs:
                 for pat in self.stages[src].get("outputs", []):
                     for p in sorted(glob.glob(os.path.join(self.pkg, pat))):
                         with open(p, "rb") as fh:
-                            files[os.path.relpath(p, self.pkg)] = hashlib.sha256(fh.read()).hexdigest()
+                            raw = fh.read()
+                        if bodies.ARTICLE_RE.match(os.path.basename(p)):
+                            # the hero block is added after the article was written; it must not change what a
+                            # stage upstream of it counts as its input
+                            raw = hero.strip_hero(raw.decode("utf-8", "replace")).encode("utf-8")
+                        files[os.path.relpath(p, self.pkg)] = hashlib.sha256(raw).hexdigest()
+            if d == HERO_GATE_STAGE:
+                files["_hero_binding"] = hero.hero_binding(self.pkg)  # the image bytes, not only the sidecar's claim
             parts["deps"][d] = files
         if s.get("prompt"):
             try:
@@ -362,7 +403,9 @@ class Runner(object):
                 parts["prompt"] = None
         if s["kind"] == "model":
             parts["role"] = self.roles["roles"].get(s.get("role"))
-        if sid in (GATE_STAGE, "package_gate"):
+        if sid == HERO_GATE_STAGE:
+            parts["hero"] = hero.hero_binding(self.pkg)
+        if sid in (GATE_STAGE, "package_gate", HERO_GATE_STAGE):
             parts["article"] = self.article_hash()
         return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -373,7 +416,8 @@ class Runner(object):
     def resumable(self, sid, ihash):
         if not self.resume or self.stages[sid].get("trigger") or self.stages[sid].get("fallback_only"):
             return None
-        rows = [r for r in self.read_log() if r.get("stage") == sid and r.get("status") in ("ok", "fallback_used", "skipped_resume")]
+        rows = [r for r in self.read_log() if r.get("stage") == sid and r.get("status") in ("ok", "fallback_used", "skipped_resume")
+                and (not r.get("dry_run") or self.dry_run)]
         if rows and rows[-1].get("input_hash") == ihash and self.stages[sid].get("outputs") and self.outputs_exist(sid):
             return rows[-1]
         return None
@@ -448,7 +492,7 @@ class Runner(object):
                          exit_code=res.get("exit_code", 124 if status == "timeout" else None),
                          stderr=res.get("stderr") or (getattr(exc, "stderr", "") if exc else "") or (str(exc) if exc and status == "failed" else ""),
                          reason=reason, input_hash=ihash,
-                         article_hash=res.get("article_hash"))
+                         article_hash=res.get("article_hash"), hero_binding=res.get("hero_binding"))
         elif ctx.rows and status == "ok":
             pass
         return {"status": status, "reason": reason, "ctx": ctx, "res": res, "article_hash": res.get("article_hash")}
@@ -496,6 +540,7 @@ class Runner(object):
             now = model_call.now_iso()
             self.log_row(sid, invocation, start=now, end=now, seconds=0.0, status="skipped_resume",
                          provider=hit.get("provider"), model=hit.get("model"), family=hit.get("family"),
+                         hero_binding=hit.get("hero_binding"),
                          input_hash=ihash, article_hash=hit.get("article_hash"), reason="outputs exist, input hash matches")
             return {"status": "ok", "reason": "skipped_resume"}
         body = self.body_for(sid)
@@ -526,8 +571,11 @@ class Runner(object):
             if fx["status"] != "ok":
                 return fx
             res = self.execute_stage(sid)
-        if res["status"] == "ok" and s.get("regate") and not res.get("reason") == "skipped_resume":
-            return self.run_with_repair(s["regate"])
+        if res["status"] == "ok" and _regates(s) and not res.get("reason") == "skipped_resume":
+            for g in _regates(s):
+                res = self.run_with_repair(g)
+                if res["status"] != "ok":
+                    return res
         return res
 
     # ----- whole run
