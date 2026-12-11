@@ -111,7 +111,7 @@ describe("rule telemetry failure safety", () => {
     fs.writeFileSync(blocker, "x");
     const asDir = path.join(dir, "evals-dir");
     fs.mkdirSync(asDir);
-    for (const evalsPath of [path.join(blocker, "sub", "rule_evals.jsonl"), asDir, "/proc/nope/rule_evals.jsonl"]) {
+    for (const evalsPath of [path.join(blocker, "sub", "rule_evals.jsonl"), asDir, "/dev/null/sub/rule_evals.jsonl"]) {
       expect(() => checkXPostWithHistory(input, { config, now: NOW, evalsPath })).not.toThrow();
       expect(checkXPostWithHistory(input, { config, now: NOW, evalsPath })).toEqual(baseline);
     }
