@@ -235,6 +235,14 @@ class ExecImageAdapter(Adapter):
             return unavailable(self.name, "not_installed", "%s not on PATH" % exe)
         os.makedirs(out_dir, exist_ok=True)
         out = os.path.join(out_dir, "hero-raw.png")
+        # a file left by an earlier or crashed attempt must never be taken for this attempt's output
+        try:
+            if os.path.islink(out) or os.path.isfile(out):
+                os.unlink(out)
+            elif os.path.lexists(out):
+                return error(self.name, "%s exists and is not a file; refusing to run" % out)
+        except OSError as ex:
+            return error(self.name, "cannot clear the stale output %s: %s" % (out, ex))
         pf = os.path.join(out_dir, "hero-prompt.txt")
         with open(pf, "w") as fh:
             fh.write(brief["image_prompt"])
@@ -251,7 +259,7 @@ class ExecImageAdapter(Adapter):
             if QUOTA_RE.search(tail):
                 return unavailable(self.name, "quota", tail.strip()[-200:])
             return error(self.name, "exit %s: %s" % (rc, tail.strip()[-200:]))
-        if not os.path.isfile(out) or image_size(out) == (None, None):
+        if os.path.islink(out) or not os.path.isfile(out) or image_size(out) == (None, None):
             return error(self.name, "command exited 0 but wrote no readable PNG or JPEG")
         return ok(self.name, out, self.model, self.route, c2pa=has_c2pa(out))
 

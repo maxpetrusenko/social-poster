@@ -20,7 +20,7 @@
     "test:watch": "vitest",
     "test:judge-harness": "python3 -m unittest scripts/test_judge_harness.py scripts/test_defects_harness.py scripts/test_tournament.py",
     "test:stage-report": "python3 -m unittest scripts/test_stage_report.py",
-    "test:orchestrator": "python3 -m unittest scripts/article_orchestrator/test_orchestrator.py scripts/article_orchestrator/test_hero.py",
+    "test:orchestrator": "python3 -m unittest scripts/article_orchestrator/test_orchestrator.py scripts/article_orchestrator/test_hero.py scripts/article_orchestrator/test_rounds.py",
     "test:api": "npx tsx scripts/test-api.ts",
     "x-post-gate": "tsx scripts/x-post-gate.ts",
     "test:deploy-workflow": "node scripts/ci/verify-deploy-config.mjs",

@@ -523,6 +523,29 @@ def _log_ts(value):
     return None
 
 
+def rounds_from_log(log_rows):
+    """One entry per feedback round: the extra of the newest ok judge_round row (minutes, tokens, providers, before and
+    after rubric score, pairwise verdict, feedback independence). Empty for a log without rounds."""
+    newest = {}
+    for r in log_rows:
+        ex = r.get("extra")
+        if str(r.get("stage", "")).startswith("judge_round") and isinstance(ex, dict) and ex.get("round") and r.get("status") in ("ok", "failed"):
+            newest[ex["round"]] = ex
+    out = []
+    for n in sorted(newest):
+        ex = newest[n]
+        rub, fb, pw = ex.get("rubric") or {}, ex.get("feedback") or {}, ex.get("pairwise") or {}
+        tok = ex.get("tokens") or {}
+        out.append({"round": n, "minutes": ex.get("minutes"), "input_tokens": tok.get("input"), "output_tokens": tok.get("output"),
+                    "cost_usd_est": ex.get("cost_usd_est"), "providers": ex.get("providers"),
+                    "feedback_provider": fb.get("provider"), "feedback_family": fb.get("family"),
+                    "writer_family": fb.get("writer_family"), "independent": fb.get("independent"),
+                    "judge": (ex.get("judge") or {}).get("provider"), "judge_route_kind": (ex.get("judge") or {}).get("route_kind"),
+                    "rubric_before": rub.get("before"), "rubric_after": rub.get("after"), "rubric_delta": rub.get("delta_total10"),
+                    "pairwise_verdict": pw.get("verdict"), "blocked": ex.get("blocked")})
+    return out
+
+
 def report_from_stage_log(pkg_dir, log_rows):
     groups, order = {}, []
     for r in log_rows:
@@ -567,7 +590,7 @@ def report_from_stage_log(pkg_dir, log_rows):
         vals = [r[k] for r in rows if r[k] is not None]
         return sum(vals) if vals else None
     return {"source": "stage_log", "package": os.path.abspath(pkg_dir), "generated_at": iso(time.time()),
-            "session": None, "children": [], "stages": rows,
+            "session": None, "children": [], "stages": rows, "rounds": rounds_from_log(log_rows),
             "totals": {"wall_s": wall, "stage_wall_sum_s": stage_sum,
                        "parallel_saved_s": None if wall is None else round(max(0.0, stage_sum - wall), 1),
                        "input_tokens": tot("input_tokens"), "output_tokens": tot("output_tokens"),
@@ -589,6 +612,16 @@ def render_stage_log_markdown(rep):
             r["id"], r["compare_id"], fmt(r["start"]), fmt(r["end"]), fmt(r["wall_s"]), r["attempts"], r["status"],
             fmt(r["model"]), fmt(r["input_tokens"]), fmt(r["output_tokens"]), fmt(r["cache_read_tokens"]),
             fmt(r["cache_write_tokens"]), r["token_source"], r.get("null_reason") or ""))
+    rounds = rep.get("rounds") or []
+    if rounds:
+        lines += ["", "## Feedback rounds", "",
+                  "| round | minutes | in tokens | out tokens | feedback (family) | independent | judge (route) | rubric before | rubric after | delta | pairwise | blocked |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in rounds:
+            lines.append("| %s | %s | %s | %s | %s (%s) | %s | %s (%s) | %s | %s | %s | %s | %s |" % (
+                r["round"], fmt(r["minutes"]), fmt(r["input_tokens"]), fmt(r["output_tokens"]), fmt(r["feedback_provider"]),
+                fmt(r["feedback_family"]), fmt(r["independent"]), fmt(r["judge"]), fmt(r["judge_route_kind"]),
+                fmt(r["rubric_before"]), fmt(r["rubric_after"]), fmt(r["rubric_delta"]), fmt(r["pairwise_verdict"]), fmt(r["blocked"])))
     return "\n".join(lines) + "\n"
 
 # ---------- report ----------

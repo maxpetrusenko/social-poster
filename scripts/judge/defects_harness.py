@@ -781,6 +781,59 @@ def run_defect_experiment(cfg: Dict[str, Any], data: Dict[str, Any], caller: Def
     return summary
 
 
+def run_revise_only(cfg: Dict[str, Any], data: Dict[str, Any], caller: DefectCaller, drafts: List[jh.DraftSpec],
+                    feedback_arms: List[Dict[str, Any]], workers: int = 8,
+                    on_progress: Callable[[str], None] = lambda s: None) -> Dict[str, Any]:
+    """Feedback, revise, gates v1 and link retention for every draft and arm. No defect judging and no judge calls, so a
+    tournament (tournament.py run --from-run) can be prepared without a custom driver. Writes <draft>.v1-<arm>.md,
+    .diff, .gates.json and summary.json (protocol defects.v1-revise-only; it has no `judges` key)."""
+    out_dir = caller.store.dir
+    summary: Dict[str, Any] = {"protocol": "defects.v1-revise-only", "defects_hash": caller.store.rubric_hash, "arms": [], "errors": [],
+                               "route_down": [], "probes": {}, "stopped": None}
+    caller.store.ensure_header({"seed": cfg["seed"], "reviser": cfg["reviser"], "arms": sorted(a["name"] for a in feedback_arms),
+                                "drafts": sorted(d.name for d in drafts), "stage": "revise_only"})
+    try:
+        md0s: Dict[str, str] = {}
+        gates0: Dict[str, Dict[str, Any]] = {}
+        for d in drafts:
+            md0s[d.name] = d.path.read_text()
+            gates0[d.name] = jh.run_gates(md0s[d.name], d.path, out_dir / "links-cache.json", cfg.get("fetch", jh.fetch_link),
+                                          cfg.get("checker", jh.DEFAULT_V6_CHECKER), cfg.get("check_net", True))
+            (out_dir / f"{d.name}.v0.gates.json").write_text(json.dumps(gates0[d.name], indent=1, ensure_ascii=False))
+        route_names = sorted({a["route"] for a in feedback_arms} | {cfg["reviser"]})
+        summary["probes"]["revise"] = caller.probe(route_names, "revise_only")
+        on_progress(f"revise-only probe {summary['probes']['revise']}")
+
+        def arm_job(item: Tuple[jh.DraftSpec, Dict[str, Any]]) -> Dict[str, Any]:
+            d, a = item
+            try:
+                arm = run_arm_revision(caller, data, cfg, d, md0s[d.name], gates0[d.name], a["name"], a["route"], a.get("expected_degraded", False), {})
+            except jh.BudgetExceeded as e:
+                return {"draft": d.name, "feedback": a["name"], "status": "budget_stop", "error": str(e)}
+            except jh.RoleViolation as e:
+                return {"draft": d.name, "feedback": a["name"], "status": "role_violation", "error": str(e)}
+            except Exception as e:
+                return {"draft": d.name, "feedback": a["name"], "status": "error", "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-800:]}
+            arm.pop("md1", None)
+            return arm
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            summary["arms"] = list(ex.map(arm_job, [(d, a) for d in drafts for a in feedback_arms]))
+        on_progress("revise-only done calls=%d arms=%s" % (caller.store.calls, [(a["draft"], a["feedback"], a["status"]) for a in summary["arms"]]))
+    except Exception as e:
+        summary["errors"].append({"stage": "run", "error": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-800:]})
+    finally:
+        summary["route_down"] = caller.health.down()
+        summary["transient_retries"] = len(caller.transient_log)
+        summary["calls"] = caller.store.calls
+        summary["model_seconds_sum"] = round(caller.store.model_seconds, 1)
+        summary["wall_seconds"] = round(time.time() - caller.store.t_start, 1)
+        if any(a.get("status") == "budget_stop" for a in summary["arms"]):
+            summary["stopped"] = "budget"
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
+    return summary
+
+
 # --------------------------------------------------------------------------- report
 
 
@@ -904,7 +957,7 @@ def _parse_routes(a: argparse.Namespace) -> Tuple[Dict[str, jh.Route], List[str]
     rev_name, rev_spec = a.reviser.split("=", 1)
     routes[rev_name] = jh.parse_route(rev_name, rev_spec)
     judge_names = []
-    for item in a.judge:
+    for item in getattr(a, "judge", None) or []:
         vn, vs = item.split("=", 1)
         routes[vn] = jh.parse_route(vn, vs)
         judge_names.append(vn)
@@ -944,6 +997,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             r.add_argument("--workers", type=int, default=8)
             r.add_argument("--writer-family", default="unknown")
             r.add_argument("--outside", type=Path, help="json: draft -> {scores, weakness_quotes}")
+    vp = sub.add_parser("revise", help="feedback, revise, gates and link retention only (no defect judging); prepares a tournament --from-run directory")
+    vp.add_argument("--out", type=Path, required=True)
+    vp.add_argument("--defects", type=Path, default=DEFAULT_DEFECTS)
+    vp.add_argument("--draft", action="append", required=True, help="name=path")
+    vp.add_argument("--reviser", default="sonnet=claude:sonnet")
+    vp.add_argument("--feedback", action="append", required=True, help="name=route spec[,degraded]; SELF reuses the reviser")
+    vp.add_argument("--seed", default="defects-v1")
+    vp.add_argument("--timeout", type=int, default=600)
+    vp.add_argument("--concurrency", type=int, default=4)
+    vp.add_argument("--max-calls", type=int, default=150)
+    vp.add_argument("--max-wall-minutes", type=float, default=120.0)
+    vp.add_argument("--workers", type=int, default=8)
+    vp.add_argument("--writer-family", default="unknown")
     a = ap.parse_args(argv)
     if a.cmd == "report":
         print(build_defect_report(a.out))
@@ -970,6 +1036,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                       "score_single_run": defect_score(items, data)["score10"] if o["result"] else None,
                       "per_category": defect_score(items, data)["per_category"] if o["result"] else None}
         print(json.dumps({"smoke": res, "calls": store.calls, "transient": len(caller.transient_log)}, indent=1))
+        return 0
+    if a.cmd == "revise":
+        cfg = {"reviser": rev_name, "judges": [], "runs": 0, "seed": a.seed, "writer_family": a.writer_family}
+        log_path = a.out / "progress.log"
+
+        def progress_r(msg: str) -> None:
+            with log_path.open("a") as f:
+                f.write(time.strftime("%H:%M:%S") + " " + msg + "\n")
+
+        summary = run_revise_only(cfg, data, caller, drafts, arms, a.workers, progress_r)
+        print(json.dumps({k: summary.get(k) for k in ("calls", "model_seconds_sum", "wall_seconds", "stopped", "errors", "route_down", "transient_retries")}, indent=1))
         return 0
     cfg = {"reviser": rev_name, "judges": judge_names, "runs": a.runs, "seed": a.seed, "writer_family": a.writer_family}
     outside = json.loads(a.outside.read_text()) if a.outside else None

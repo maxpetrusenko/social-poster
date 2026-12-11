@@ -430,6 +430,61 @@ class ExperimentTests(unittest.TestCase):
             self.assertTrue(all(r.get("route_kind") == "fallback" for r in store.rows() if r.get("kind") == "model_call" and r.get("route") == "ds"))
             self.assertIn("Per arm and judge", dh.build_defect_report(t / "out"))
 
+    def test_revise_only_runs_feedback_and_revise_with_no_judge_calls(self):
+        revised = ARTICLE.replace(S[0], "The regulator reported that fares rose twelve percent, per its annual report.")
+
+        def sonnet(p, n):
+            if "single word" in p:
+                return "ok"
+            if "revising a Medium draft" in p:
+                return revised
+            return json.dumps({"defects": [{"rank": 1, "criterion": "unsupported_claim", "quote": S[0], "fix": "add the source"}]})
+
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / "d.md").write_text(ARTICLE)
+            store = dh.DStore(t / "out", DHASH, max_calls=20)
+            routes = {"sonnet": jh.Route("sonnet", "claude:sonnet", "claude", "sonnet")}
+            judge = jh.FakeProvider(lambda p, n: (_ for _ in ()).throw(AssertionError("revise-only must make no judge call")))
+            caller = dh.DefectCaller(store, {"sonnet": jh.FakeProvider(sonnet)}, routes, sleep=lambda s: None)
+            cfg = {"reviser": "sonnet", "judges": [], "runs": 0, "seed": "s", "writer_family": "unknown", "check_net": False, "checker": None}
+            arms = [{"name": "self", "route": "sonnet", "expected_degraded": True}]
+            summ = dh.run_revise_only(cfg, DATA, caller, [jh.DraftSpec("dr", t / "d.md")], arms, 2)
+            self.assertEqual(judge.n, 0)
+            self.assertEqual(summ["errors"], [])
+            self.assertEqual(summ["protocol"], "defects.v1-revise-only")
+            self.assertNotIn("judges", summ)
+            self.assertEqual([(a["draft"], a["feedback"], a["status"]) for a in summ["arms"]], [("dr", "self", "revised")])
+            self.assertNotIn("md1", summ["arms"][0])
+            self.assertTrue((t / "out" / "dr.v1-self.md").exists())
+            self.assertEqual(json.loads((t / "out" / "summary.json").read_text())["protocol"], "defects.v1-revise-only")
+            kinds = {r.get("role") for r in store.rows() if r.get("kind") == "model_call"}
+            self.assertEqual(kinds, {"feedback", "revise"})
+
+    def test_revise_cli_subcommand_needs_no_judge(self):
+        revised = ARTICLE.replace(S[0], "The regulator reported that fares rose twelve percent, per its annual report.")
+
+        def sonnet(p, n):
+            if "single word" in p:
+                return "ok"
+            if "revising a Medium draft" in p:
+                return revised
+            return json.dumps({"defects": [{"rank": 1, "criterion": "unsupported_claim", "quote": S[0], "fix": "add the source"}]})
+
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / "d.md").write_text(ARTICLE)
+            from unittest import mock
+            orig_gates = jh.run_gates
+            with mock.patch.object(jh, "make_provider", lambda route, work: jh.FakeProvider(sonnet)), \
+                    mock.patch.object(jh, "run_gates", lambda md, path, cache, fetch, checker, net: orig_gates(md, None, None, lambda u: 200, None, False)), \
+                    mock.patch("builtins.print"):
+                rc = dh.main(["revise", "--out", str(t / "out"), "--draft", f"dr={t / 'd.md'}", "--feedback", "self=SELF", "--workers", "1"])
+            self.assertEqual(rc, 0)
+            self.assertTrue((t / "out" / "dr.v1-self.md").exists())
+            summ = json.loads((t / "out" / "summary.json").read_text())
+            self.assertEqual(summ["arms"][0]["status"], "revised")
+
     def test_removed_link_is_hard_fail(self):
         md0 = ARTICLE.replace(S[0], "The [regulator](https://example.com/report) reported that fares rose twelve percent across the northern lines last year.")
         no_link = md0.replace("[regulator](https://example.com/report)", "regulator")

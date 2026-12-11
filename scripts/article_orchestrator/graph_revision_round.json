@@ -1,0 +1,159 @@
+{
+  "_doc": "Revision round on an existing article package, write side excluded: pre_review_gate on the article as it is, then rubric_before and feedback in parallel, revise, links_retained (one link_fix, then needs_human), the pre-review gate on the revised text, then judge, pairwise_ab and pairwise_ba in parallel and judge_round. No hero, research or write stages, so the package needs only article-v<N>.md (and evals/ is written beside it). Use: python3 scripts/run-article-orchestrator.py --article-id ID --shadow-root DIR --graph scripts/article_orchestrator/graph_revision_round.json. Same stage definitions as stages.json, so rounds and judge_blocks_publish apply (--judge-config).",
+  "version": 1,
+  "stages": {
+    "pre_review_gate": {
+      "needs": [],
+      "timeout_s": 120,
+      "kind": "code",
+      "outputs": [
+        "evals/pre-review-gate.json"
+      ],
+      "fallback": null,
+      "on_timeout": "fail"
+    },
+    "rubric_before": {
+      "needs": [
+        "pre_review_gate"
+      ],
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "judge",
+      "soft": true,
+      "outputs": [
+        "evals/rubric-r{r}-before.json"
+      ],
+      "fallback": [
+        "hermes_deepseek"
+      ],
+      "on_timeout": "fallback"
+    },
+    "feedback": {
+      "needs": [
+        "pre_review_gate"
+      ],
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "feedback",
+      "outputs": [
+        "evals/feedback-r{r}.json"
+      ],
+      "fallback": [
+        "claude_sonnet"
+      ],
+      "on_timeout": "fallback"
+    },
+    "revise": {
+      "needs": [
+        "feedback",
+        "rubric_before"
+      ],
+      "timeout_s": 600,
+      "kind": "model",
+      "role": "reviser",
+      "outputs": [
+        "evals/revise-r{r}.json"
+      ],
+      "fallback": null,
+      "on_timeout": "fail",
+      "min_chars": 2000,
+      "regate": [
+        "links_retained",
+        "pre_review_gate"
+      ]
+    },
+    "links_retained": {
+      "needs": [
+        "revise"
+      ],
+      "fallback_only": true,
+      "timeout_s": 60,
+      "kind": "code",
+      "outputs": [
+        "evals/links-retained-r{r}.json"
+      ],
+      "fallback": null,
+      "on_timeout": "fail",
+      "stop_reason": "links_not_retained_after_{cap}_{repair}_runs",
+      "gate_report": "evals/links-retained-r{r}.json"
+    },
+    "link_fix": {
+      "needs": [
+        "revise"
+      ],
+      "trigger": "links_retained",
+      "max_runs": 1,
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "reviser",
+      "prompt": "prompts/link_fix.txt",
+      "outputs": [],
+      "fallback": null,
+      "on_timeout": "fail",
+      "min_chars": 2000
+    },
+    "judge": {
+      "needs": [
+        "revise"
+      ],
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "judge",
+      "soft": true,
+      "outputs": [
+        "evals/rubric-r{r}-after.json"
+      ],
+      "fallback": [
+        "hermes_deepseek"
+      ],
+      "on_timeout": "fallback"
+    },
+    "pairwise_ab": {
+      "needs": [
+        "revise"
+      ],
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "judge",
+      "soft": true,
+      "outputs": [
+        "evals/pairwise-r{r}-ab.json"
+      ],
+      "fallback": [
+        "hermes_deepseek"
+      ],
+      "on_timeout": "fallback"
+    },
+    "pairwise_ba": {
+      "needs": [
+        "revise"
+      ],
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "judge",
+      "soft": true,
+      "outputs": [
+        "evals/pairwise-r{r}-ba.json"
+      ],
+      "fallback": [
+        "hermes_deepseek"
+      ],
+      "on_timeout": "fallback"
+    },
+    "judge_round": {
+      "needs": [
+        "judge",
+        "pairwise_ab",
+        "pairwise_ba",
+        "rubric_before"
+      ],
+      "timeout_s": 60,
+      "kind": "code",
+      "outputs": [
+        "evals/judge-round-r{r}.json"
+      ],
+      "fallback": null,
+      "on_timeout": "fail"
+    }
+  }
+}

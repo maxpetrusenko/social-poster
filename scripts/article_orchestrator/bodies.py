@@ -245,6 +245,14 @@ def hero_image(ctx):
 
     adapters = ctx.runner.hero_adapters(cfg)
     work = os.path.join(ctx.pkg, "assets", ".hero-work")
+    # Start from an empty work dir: a crashed earlier run may have left hero-raw.png or temp files there, and a command
+    # that exits 0 without writing must not pass on a stale image credited to this attempt's provider.
+    if os.path.islink(work):
+        return {"ok": False, "reason": "hero_work_dir_is_symlink: %s" % work}
+    if os.path.lexists(work):
+        if not os.path.isdir(work):
+            return {"ok": False, "reason": "hero_work_dir_not_a_directory: %s" % work}
+        shutil.rmtree(work)
     try:
         res, attempts = hero.run_chain(cfg, brief, work, max(0.0, ctx.deadline - time.monotonic() - HERO_WRITE_RESERVE_S),
                                        adapters=adapters, on_attempt=on_attempt)

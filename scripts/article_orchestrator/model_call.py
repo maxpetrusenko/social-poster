@@ -224,19 +224,22 @@ def role_providers(roles, role, only=None, exclude=()):
 
 
 def check_independence(roles, allow_degraded=False, gated=("judge", "verifier")):
-    """Writer family must differ from judge and verifier family (first enabled provider of each)."""
-    def family(role):
+    """The first enabled writer provider's family must not be the only family a judge or verifier role can use."""
+    def families(role):
         ps = role_providers(roles, role) if role in roles["roles"] else []
-        return ps[0]["family"] if ps else None
-    writer = family("writer")
+        return [p["family"] for p in ps]
+    wf = families("writer")
+    writer = wf[0] if wf else None
     clashes = []
     if writer is None:
         clashes.append("writer has no enabled provider")
     for r in gated:
-        f = family(r)
-        if f is None:
+        fs = families(r)
+        if not fs:
             clashes.append("%s has no enabled provider" % r)
-        elif f == writer:
+        elif all(f == writer for f in fs):
+            # call time skips every provider of the family that actually wrote the text; only a role with no provider
+            # of another family can never be independent
             clashes.append("writer family %s equals %s family" % (writer, r))
     if not clashes:
         return {"independence": "full", "reason": None}
@@ -310,7 +313,7 @@ def _read_usage_file(path):
         return None, "usage file unreadable", {}
     if not isinstance(d, dict):
         return None, "usage file not an object", {}
-    reported = {"provider": d.get("provider"), "model": d.get("model")}
+    reported = {"provider": d.get("provider"), "model": d.get("model"), "cost_usd_est": d.get("estimated_cost_usd")}
     usage, reason = _usage_from(d, (("input", "input_tokens", "prompt_tokens"), ("output", "output_tokens", "completion_tokens"),
                            ("cache_read", "cache_read_tokens", "cache_read_input_tokens"),
                            ("cache_creation", "cache_write_tokens", "cache_creation_input_tokens")))
@@ -455,7 +458,8 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
                "billing": "fake" if fake else p.get("billing"), "start": now_iso(w0),
                "requested_provider": "claude" if p.get("kind") == "claude_cli" else p.get("expect_provider"),
                "requested_model": p.get("model"), "reported_provider": None, "reported_model": None,
-               "provider_verified": None,
+               "provider_verified": None, "cost_usd_est": None,
+               "route_kind": "fallback" if p.get("billing") == "api_backup" else "primary",
                "usage": None, "usage_reason": None, "exit_code": None, "stderr": "", "reason": None}
 
         def finish(status, **kw):
@@ -484,6 +488,7 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
                     raise ProviderFailed("unknown provider kind %s" % p.get("kind"), p["name"])
                 if reported is not None:
                     row["reported_provider"], row["reported_model"] = reported.get("provider"), reported.get("model")
+                    row["cost_usd_est"] = reported.get("cost_usd_est")
                     row["usage"], row["usage_reason"] = usage, ureason  # tokens were spent even if the reply is discarded
                     row["provider_verified"] = verify_served(p, reported, role) == "verified"
         except (QuotaExceeded, AuthRequired, ProviderUnavailable, ProviderMismatch) as ex:

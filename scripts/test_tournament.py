@@ -311,6 +311,27 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(tn.main(args), 2)
             self.assertFalse((t / "out" / "summary.json").exists())
 
+    def test_from_run_summary_without_judges_key_still_reports(self):
+        """A revise-only from-run summary (defects_harness revise) has no `judges` key; build_report used to die with KeyError."""
+        order = ["opus", "self", "v0", "sonnetF", "gemini"]
+        provs = {}
+
+        def make(route, work):
+            provs[route.name] = provs.get(route.name) or jh.FakeProvider(fake_judge(order))
+            return provs[route.name]
+
+        with tempfile.TemporaryDirectory() as t:
+            t, run = self._setup(t)
+            (run / "summary.json").write_text(json.dumps({"protocol": "defects.v1-revise-only", "arms": [
+                {"draft": "d1", "feedback": "opus", "hard_fail": ["links_removed"]}]}))
+            args = self._args(t, run, t / "out")
+            with mock.patch.object(jh, "make_provider", make), mock.patch("builtins.print"), mock.patch.object(dh.time, "sleep", lambda s: None):
+                self.assertEqual(tn.main(args), 0)
+            report = (t / "out" / "report.md").read_text()
+            self.assertIn("no judged gains", report)
+            self.assertIn("d1 opus: links_removed", report)
+            self.assertEqual(json.loads((t / "out" / "summary.json").read_text())["errors"], [])
+
     def test_cap_below_plan_refuses_then_header_and_resume(self):
         order = ["opus", "self", "v0", "sonnetF", "gemini"]
         provs = {}

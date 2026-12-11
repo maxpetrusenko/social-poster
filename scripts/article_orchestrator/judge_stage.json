@@ -1,0 +1,10 @@
+{
+  "_doc": "Feedback round and judge settings. feedback_rounds: 1 or 2 (each round = feedback, revise, links_retained, pre-review gate, judge). judge_blocks_publish: false = the judge result (rubric before/after, pairwise) is recorded in evals/ and the stage log only; true = judge_round fails the run when the revision lost the pairwise comparison in both orders, the rubric total fell, or the judge result is incomplete, and a measurement stage that cannot run is fatal too. Whether scores gate publishing is an open owner decision, so the default is false. rubric_runs: scoring calls per text (the harness uses 3; the pipeline default is 1 to keep a round short). rubrics: article category (brief.yaml category:) -> rubric file under scripts/judge; default is used when the category is absent or unmapped.",
+  "feedback_rounds": 1,
+  "judge_blocks_publish": false,
+  "rubric_runs": 1,
+  "seed": "judge-stage-v1",
+  "rubrics": {
+    "default": "rubric.v2.json"
+  }
+}

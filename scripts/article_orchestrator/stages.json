@@ -1,5 +1,5 @@
 {
-  "_doc": "Stage graph as data. needs = dependencies; timeout_s = hard cap per attempt (process group killed); kind = code | model; role = key in roles.json (model stages); outputs = files (globs relative to the package dir) that must exist after the stage, same paths as scripts/stage-report.markers.json where a marker exists; fallback = null, a stage id (alternate body run in place) or a provider list from roles.json; on_timeout = fallback | fail. fallback_only = true keeps a stage out of the schedule (it only runs as another stage's fallback). trigger = this stage only runs as the repair for the named stage (never scheduled on its own), max_runs is capped at 2 in code. min_chars = a model stage fails Malformed when its text is shorter, so a one-line reply never becomes an article. Gate rule is default-deny: every model stage is gated unless its id is in PRE_GATE_STAGE_IDS in runner.py. regate = after this stage succeeds the named gate stage is run again for the new article text. Gate rule (code, not graph): every model stage except strategy_brief, write_v1, gate_fix, hero_brief, intake and research never starts unless the newest pre_review_gate row and, whenever a hero exists (hero stage in the graph, or a hero sidecar or image in the package), the newest hero_gate row for the current article hash are ok and its hero binding (image and sidecar sha256) matches the files on disk. hero_image edits the article (adds the image and caption), so it regates pre_review_gate; hero_gate runs verify-article-package.mjs --phase hero (hero_caption_rights).",
+  "_doc": "Stage graph as data. needs = dependencies; timeout_s = hard cap per attempt (process group killed); kind = code | model; role = key in roles.json (model stages); outputs = files (globs relative to the package dir) that must exist after the stage, same paths as scripts/stage-report.markers.json where a marker exists; fallback = null, a stage id (alternate body run in place) or a provider list from roles.json; on_timeout = fallback | fail. fallback_only = true keeps a stage out of the schedule (it only runs as another stage's fallback). trigger = this stage only runs as the repair for the named stage (never scheduled on its own), max_runs is capped at 2 in code. min_chars = a model stage fails Malformed when its text is shorter, so a one-line reply never becomes an article. Gate rule is default-deny: every model stage is gated unless its id is in PRE_GATE_STAGE_IDS in runner.py. regate = after this stage succeeds the named gate stage is run again for the new article text. Gate rule (code, not graph): every model stage except strategy_brief, write_v1, gate_fix, hero_brief, intake and research never starts unless the newest pre_review_gate row and, whenever a hero exists (hero stage in the graph, or a hero sidecar or image in the package), the newest hero_gate row for the current article hash are ok and its hero binding (image and sidecar sha256) matches the files on disk. hero_image edits the article (adds the image and caption), so it regates pre_review_gate; hero_gate runs verify-article-package.mjs --phase hero (hero_caption_rights). Feedback round (rounds.py): rubric_before and feedback run in parallel once both gates are ok; revise waits for both, then regates links_retained (deterministic, one automatic link_fix, then the run stops needs_human with reason links_not_retained_after_1_link_fix_runs), pre_review_gate and hero_gate on the revised text; judge (rubric after), pairwise_ab and pairwise_ba then run in parallel and judge_round collects the round. {r} in outputs is the round number; feedback_rounds 2 clones the group as <id>_r2. soft: true = a measurement stage whose failure does not stop the run unless judge_blocks_publish is true (a refused gate or independence breach always does). stop_reason and gate_report name the needs_human reason and report of a gate with a repair stage. Every gated stage except rubric_before, feedback, revise and link_fix also needs an ok links_retained row for the current article hash once a revision exists (runner.assert_review_allowed).",
   "version": 1,
   "stages": {
     "pick": {
@@ -123,23 +123,6 @@
       "on_timeout": "fallback",
       "min_chars": 2000
     },
-    "judge": {
-      "needs": [
-        "pre_review_gate",
-        "hero_gate"
-      ],
-      "timeout_s": 300,
-      "kind": "model",
-      "role": "judge",
-      "outputs": [
-        "evals/review-v1-raw.txt"
-      ],
-      "fallback": [
-        "hermes_gemini",
-        "hermes_deepseek"
-      ],
-      "on_timeout": "fallback"
-    },
     "hero_image": {
       "needs": [
         "pre_review_gate",
@@ -166,29 +149,155 @@
       "fallback": null,
       "on_timeout": "fail"
     },
-    "revise": {
+    "rubric_before": {
       "needs": [
-        "judge"
-      ],
-      "regate": [
         "pre_review_gate",
         "hero_gate"
       ],
-      "timeout_s": 600,
+      "timeout_s": 300,
       "kind": "model",
-      "role": "writer",
+      "role": "judge",
+      "soft": true,
       "outputs": [
-        "article-v2.md"
+        "evals/rubric-r{r}-before.json"
       ],
       "fallback": [
-        "claude_sonnet",
         "hermes_deepseek"
       ],
       "on_timeout": "fallback"
     },
-    "verify_score": {
+    "feedback": {
+      "needs": [
+        "pre_review_gate",
+        "hero_gate"
+      ],
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "feedback",
+      "outputs": [
+        "evals/feedback-r{r}.json"
+      ],
+      "fallback": [
+        "claude_sonnet"
+      ],
+      "on_timeout": "fallback"
+    },
+    "revise": {
+      "needs": [
+        "feedback",
+        "rubric_before"
+      ],
+      "timeout_s": 600,
+      "kind": "model",
+      "role": "reviser",
+      "outputs": [
+        "evals/revise-r{r}.json"
+      ],
+      "fallback": null,
+      "on_timeout": "fail",
+      "min_chars": 2000,
+      "regate": [
+        "links_retained",
+        "pre_review_gate",
+        "hero_gate"
+      ]
+    },
+    "links_retained": {
       "needs": [
         "revise"
+      ],
+      "fallback_only": true,
+      "timeout_s": 60,
+      "kind": "code",
+      "outputs": [
+        "evals/links-retained-r{r}.json"
+      ],
+      "fallback": null,
+      "on_timeout": "fail",
+      "stop_reason": "links_not_retained_after_{cap}_{repair}_runs",
+      "gate_report": "evals/links-retained-r{r}.json"
+    },
+    "link_fix": {
+      "needs": [
+        "revise"
+      ],
+      "trigger": "links_retained",
+      "max_runs": 1,
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "reviser",
+      "prompt": "prompts/link_fix.txt",
+      "outputs": [],
+      "fallback": null,
+      "on_timeout": "fail",
+      "min_chars": 2000
+    },
+    "judge": {
+      "needs": [
+        "revise"
+      ],
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "judge",
+      "soft": true,
+      "outputs": [
+        "evals/rubric-r{r}-after.json"
+      ],
+      "fallback": [
+        "hermes_deepseek"
+      ],
+      "on_timeout": "fallback"
+    },
+    "pairwise_ab": {
+      "needs": [
+        "revise"
+      ],
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "judge",
+      "soft": true,
+      "outputs": [
+        "evals/pairwise-r{r}-ab.json"
+      ],
+      "fallback": [
+        "hermes_deepseek"
+      ],
+      "on_timeout": "fallback"
+    },
+    "pairwise_ba": {
+      "needs": [
+        "revise"
+      ],
+      "timeout_s": 300,
+      "kind": "model",
+      "role": "judge",
+      "soft": true,
+      "outputs": [
+        "evals/pairwise-r{r}-ba.json"
+      ],
+      "fallback": [
+        "hermes_deepseek"
+      ],
+      "on_timeout": "fallback"
+    },
+    "judge_round": {
+      "needs": [
+        "judge",
+        "pairwise_ab",
+        "pairwise_ba",
+        "rubric_before"
+      ],
+      "timeout_s": 60,
+      "kind": "code",
+      "outputs": [
+        "evals/judge-round-r{r}.json"
+      ],
+      "fallback": null,
+      "on_timeout": "fail"
+    },
+    "verify_score": {
+      "needs": [
+        "judge_round"
       ],
       "timeout_s": 300,
       "kind": "model",
