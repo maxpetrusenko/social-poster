@@ -1,0 +1,77 @@
+{
+  "slug": "youtube-apple-ai-race-KSRsR7eSu7A",
+  "sourceYoutubeId": "KSRsR7eSu7A",
+  "sourceUrl": "https://www.youtube.com/watch?v=KSRsR7eSu7A",
+  "title": "Apple Is Paying Google $1 Billion a Year to Borrow a Brain",
+  "subtitle": "Apple rents the model from Google and bets that the phone, the context inside it, and the cost of on-device inference decide who keeps the customer.",
+  "articleFile": "article-v3.md",
+  "articleHash": "b3079152c3ac75c200de78a85faeed015c8ee3e3174e9a6495b482007e36ab1f",
+  "version": 3,
+  "status": "preview_live_review_pending",
+  "framework": {
+    "path": "/Users/maxsmacmini/.agent-fleet/medium-engine-b/FRAMEWORK.md",
+    "sha256": "00e870819bc1a02aa28e86e49162f7ca93c5f3a05bde072c8b4679c00d5b43af"
+  },
+  "assets": {
+    "hero": {
+      "path": "assets/hero.jpg",
+      "width": 1280,
+      "height": 720,
+      "method": "frame",
+      "sourceUrl": "https://www.youtube.com/watch?v=KSRsR7eSu7A",
+      "timestampSeconds": 608,
+      "presenterFace": false,
+      "upscaledFrom": "640x360",
+      "note": "Documentary frame from inside the source video, not the channel thumbnail."
+    },
+    "settlementFrame": {
+      "path": "assets/settlement-frame.jpg",
+      "width": 640,
+      "height": 360,
+      "method": "frame",
+      "sourceUrl": "https://www.youtube.com/watch?v=KSRsR7eSu7A",
+      "timestampSeconds": 110,
+      "presenterFace": false
+    }
+  },
+  "gates": {
+    "verifyMediumV6": true,
+    "antiSlop": {
+      "issues": [],
+      "sha256": "b3079152c3ac75c200de78a85faeed015c8ee3e3174e9a6495b482007e36ab1f"
+    },
+    "narrative": {
+      "pass": true,
+      "score": 9.6
+    },
+    "structure": "PASS",
+    "title": {
+      "score": 9.5,
+      "subtitle": 9.5,
+      "models": "claude-only"
+    },
+    "prepublish": {
+      "minDimension": 9.0,
+      "blockers": 0,
+      "verdict": "reviewable_at_cap"
+    }
+  },
+  "revisionCount": 2,
+  "nextVersionRequiresApproval": true,
+  "approvalStatus": "not_granted",
+  "approvalChannel": "blocked_unverified",
+  "mediumMutation": false,
+  "notes": [
+    "Review copy, not publication-ready rating.",
+    "Hero is an upscaled documentary frame; source resolution 640x360.",
+    "Three-model title gate unavailable; single-model score recorded."
+  ],
+  "preview": {
+    "url": "https://www.maxpetrusenko.com/medium/youtube-apple-ai-race-KSRsR7eSu7A/",
+    "status": "live_noindex_verified",
+    "http": 200,
+    "verifiedAt": "2026-12-07T12:55:00Z",
+    "assetHashesOk": true,
+    "mobileOverflowPx": 0
+  }
+}

@@ -15,6 +15,7 @@ import {
   posts,
   profiles,
 } from "@/db/schema";
+import { guardXSchedule } from "@/lib/x-post-gate/publish-guard";
 import { getImageDimensions } from "@/lib/platform-specs";
 import type { TenantContext } from "@/lib/tenancy";
 import { generateCampaignImage } from "@/lib/campaigns/image-generation";
@@ -334,6 +335,11 @@ export async function applyCampaignToCalendar(
   const content = input.content?.trim() || [header, description].filter(Boolean).join("\n\n");
   const mediaUrl = creative.renditions.find((rendition) => rendition.exportedMediaUrl)?.exportedMediaUrl ?? creative.sourceImageUrl;
   const postId = crypto.randomUUID();
+
+  if (intent === "schedule" && scheduledAt) {
+    const slot = await guardXSchedule({ scheduledAt, text: content, platformIds });
+    if (!slot.ok) return { error: slot.error, status: 422 as const };
+  }
 
   await db.insert(posts).values({
     id: postId,

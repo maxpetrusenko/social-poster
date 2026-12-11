@@ -1,0 +1,105 @@
+{
+  "protocol": "defects.v1",
+  "version": "v1",
+  "description": "Defect taxonomy for Medium drafts, taken from FRAMEWORK V6 and the outside reviewer rubric. The judge lists faults; code counts, clusters and scores them.",
+  "rules": [
+    "List every defect you find in the article, and nothing else. You are not required to find any; an article without faults gets an empty list.",
+    "Do not rate, score or praise the article. Do not suggest fixes.",
+    "Each defect needs a category id from the list, a severity (major or minor), one verbatim quote from the article of at least 40 characters (copy it exactly, no ellipses, no paraphrase), and a one-sentence reason.",
+    "Use each passage of the article for at most one defect. Never quote the same sentence for two defects.",
+    "Report at most 40 defects. If more exist, report the 40 most damaging."
+  ],
+  "limits": {
+    "max_defects_per_call": 40,
+    "min_quote_chars": 40,
+    "max_unverified_fraction": 0.3,
+    "stable_min_runs": 2,
+    "span_overlap_min": 0.5
+  },
+  "severity": {
+    "major": {
+      "weight": 1.0,
+      "definition": "A reader would be misled, or the passage breaks a hard V6 rule: an unsupported or misattributed factual claim, a headline or thesis the evidence does not carry, uncredited borrowed reporting, a repeated thesis or recap section, an aphorism or slogan ending, corrective contrast."
+    },
+    "minor": {
+      "weight": 0.4,
+      "definition": "The passage weakens the article without misleading the reader: a loose or generic phrase, a small repetition, a vague sentence, a mildly padded paragraph, a title or subtitle that is merely soft."
+    }
+  },
+  "k": 0.6,
+  "weights_rationale": "Fixed before any defects.v1 model call. A major defect costs 1.0 and a minor one 0.4 because a major defect changes what the reader believes or breaks a hard V6 rule, while a minor one only costs polish; the 2.5 to 1 ratio keeps ten minor defects from outweighing four major ones. k = 0.6 maps the length of the feedback lists seen in pilots 1 and 2 (10 per call, 19 to 31 distinct spans per draft across models) to a mid-scale result: about 10 stable defects of mixed severity (average weight 0.64) subtract about 3.8 points. Not tuned to the outside scores (Israel 6/6, Panera 5/6), which were not used to choose any number.",
+  "categories": [
+    {
+      "id": "unsupported_claim",
+      "name": "Unsupported or misattributed claim",
+      "definition": "A number, quote, causal claim or event stated as fact with no source in the sentence or paragraph, or credited to a source that does not support it.",
+      "example": {
+        "text": "Remote teams ship 30 percent faster than office teams.",
+        "why": "A statistic with no study, date or source named anywhere nearby."
+      }
+    },
+    {
+      "id": "thesis_outruns_evidence",
+      "name": "Thesis outruns the evidence",
+      "definition": "The title, subtitle or a thesis sentence claims more in scope, size or certainty than the cited evidence shows, or leaves a contradiction in its own data unresolved.",
+      "example": {
+        "text": "Cities everywhere are abandoning cars, the article claims, after citing bike lane data from two European capitals.",
+        "why": "Two cities do not carry a claim about every city."
+      }
+    },
+    {
+      "id": "uncredited_borrowing",
+      "name": "Borrowed reporting without credit",
+      "definition": "Findings, quotes or analysis that come from another outlet, video or study are presented as the writer's own observation, or the source is named but never linked or dated.",
+      "example": {
+        "text": "I looked into the filing and found that the fund moved its assets in March.",
+        "why": "The finding is reported by a news outlet and the writer presents it as firsthand work."
+      }
+    },
+    {
+      "id": "structure_repetition",
+      "name": "Structure drift or repetition",
+      "definition": "The same thesis, list or evidence returns in the subtitle, an intro paragraph, a summary block and the conclusion; a section does not develop its heading; sections follow a matching template.",
+      "example": {
+        "text": "To sum up, as we saw above, the main point stays the same: costs are rising.",
+        "why": "A recap sentence that repeats an earlier claim and adds nothing."
+      }
+    },
+    {
+      "id": "ending_aphorism",
+      "name": "Aphorism, slogan or recap ending",
+      "definition": "A closing line or section that is quotable, motivational, borrowed (a literary quotation as a capstone) or a restatement of the body instead of a specific implication, uncertainty or next decision.",
+      "example": {
+        "text": "In the end, the best code is the code you never have to write.",
+        "why": "A slogan that closes the article without adding information."
+      }
+    },
+    {
+      "id": "prose_ban_semantic",
+      "name": "Other V6 prose ban the code check misses",
+      "definition": "A V6 prose ban that wording alone does not reveal: corrective contrast spread across sentences, a rhetorical question the writer answers, a fake paradox, a coined label for an ordinary thing, forced groups of three, a stack of dramatic fragments, an announcing phrase in other words.",
+      "example": {
+        "text": "Did the budget fail? Not exactly. The plan failed the people it was meant to help.",
+        "why": "A staged question and answer wrapped around a contrast."
+      }
+    },
+    {
+      "id": "title_subtitle",
+      "name": "Weak or misleading title or subtitle",
+      "definition": "The title or subtitle is vague, overstates what the body proves, withholds the answer, manufactures a threat or urgency, or is long enough to restate the whole article.",
+      "example": {
+        "text": "TITLE: The Hidden Truth Nobody Is Telling You About Cheap Flights",
+        "why": "A withheld answer and a conspiracy tone, with no subject payoff."
+      }
+    },
+    {
+      "id": "padding_filler",
+      "name": "Padding or generic filler",
+      "definition": "Sentences or paragraphs that could appear in an unrelated article: generic scene-setting, throat-clearing, hedged non-claims, or detail that carries no information for this subject.",
+      "example": {
+        "text": "There are many factors to consider, and every situation is a little different.",
+        "why": "Says nothing specific about the subject and could be pasted anywhere."
+      }
+    }
+  ]
+}

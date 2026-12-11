@@ -1,19 +1,25 @@
 # SMM Agent
 
-AI social media automation for operators, agencies, and lean teams: draft, approve, and publish social posts with source-backed evidence and bring-your-own model keys.
+> SMM Agent is an AI social media agent for operators, agencies, and lean teams. It drafts posts from source material, holds them for human approval, and publishes to connected platforms. You bring your own OpenAI-compatible model key.
 
-## Core pages
-- [Home](https://smmagent.app/)
-- [Blog](https://smmagent.app/blog)
-
-## What this product does
-- Drafts social posts from source material with citations
-- Human-in-the-loop approval before publishing
-- Works with X (Twitter), LinkedIn, and other platforms
-- Bring-your-own model keys (OpenAI-compatible)
-- Source-backed content: no ungrounded AI posts
+## Key pages
+- [Home](https://smmagent.app/): what SMM Agent does and how to start
+- [Blog](https://smmagent.app/blog): articles on evaluation, evidence, drafting, and publishing workflows
+- [Docs](https://smmagent.app/docs): API for creating drafts, scheduling posts, and publishing approved content from any agent or HTTP client
+- [Social media bot](https://smmagent.app/social-media-bot): overview of the agent and its publishing checks
+- [AI post drafting](https://smmagent.app/services/ai-post-drafting): drafts from source material with citations
+- [Approval workflow](https://smmagent.app/services/approval-workflow): human review before anything publishes
+- [Cross-platform posting](https://smmagent.app/services/cross-platform-posting): one post adapted to each platform
+- [Post scheduling](https://smmagent.app/services/post-scheduling): schedules and calendar
+- [Privacy](https://smmagent.app/privacy)
+- [Terms](https://smmagent.app/terms)
 
 ## Key facts
 - Operated by Max Petrusenko
 - Domain: smmagent.app (clawposter.app and smmclaw.app are retired and redirect here)
-- Blog articles cover evaluation, evidence, and drafting workflows
+- Source code: https://github.com/maxpetrusenko/social-poster
+- Source-backed drafts: no ungrounded AI posts
+- Works with X (Twitter), LinkedIn, and other platforms
+
+## Contact
+- max.petrusenko@gmail.com

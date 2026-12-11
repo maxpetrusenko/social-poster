@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import vectors from "../../../config/x-post-gate-vectors.json";
 import bundledConfig from "../../../config/x-post-rules.json";
 import { evaluateXPost, mergeHistory } from "./engine";
-import { buildSmmHistorySql, readLedgerHistory, smmRowsToHistory } from "./history";
+import { loadXGateConfig } from "./rules-config";
+import { buildSmmHistorySql, readLedgerHistory, readLedgerHistoryChecked, smmRowsToHistory } from "./history";
 import { checkXPostWithHistory } from "./index";
 import { logLedgerNoticeOnce, resetLedgerNotice } from "./ledger-notice";
 import { loadXGateConfigSafe, resetLastKnownGood } from "./rules-config";
@@ -275,13 +276,13 @@ describe("buildSmmHistorySql scope and scheduled window", () => {
     expect(sql).toContain("p.workspace_id = 'w''1'");
     expect(sql).toContain("pl.id = 'p1'");
     expect(sql).toContain("pl.account_id = 'acc'");
-    expect(sql).toContain("= 'petrusenko_max'");
+    expect(sql).toContain("IN ('petrusenko_max')");
   });
 
   it("counts due and near-term scheduled rows at publish, ignores stale ones", () => {
     const sql = buildSmmHistorySql(NOW_S - 86_400 * 31, { includeScheduled: true, nowSeconds: NOW_S, nearTermOnly: true });
     expect(sql).toContain(`p.scheduled_at >= ${NOW_S - 86_400}`);
-    expect(sql).toContain(`p.scheduled_at <= ${NOW_S + 86_400}`);
+    expect(sql).toContain(`p.scheduled_at <= ${NOW_S + 26 * 3600}`);
     const sched = buildSmmHistorySql(NOW_S - 86_400 * 31, { includeScheduled: true, nowSeconds: NOW_S });
     expect(sched).not.toContain("p.scheduled_at <=");
     expect(buildSmmHistorySql(NOW_S, false)).not.toContain("scheduled_at >=");
@@ -338,5 +339,89 @@ describe("x-post-gate config loading fails open", () => {
     expect(warn).toHaveBeenCalledTimes(1);
     expect(String(warn.mock.calls[0][0])).toContain("X_POST_GATE_LEDGER");
     warn.mockRestore();
+  });
+});
+
+describe("review fixes (PR #87 round 2)", () => {
+  const quiet: XGateConfig = { ...config, rules: config.rules.filter((r) => r.id === "quiet_hours") };
+  const NIGHT = Date.parse("2026-12-08T06:00:00Z"); // 01:00 New York
+  const ids = (v: ReturnType<typeof evaluateXPost>) => v.failures.map((f) => f.rule_id);
+  const base = { kind: "original" as const, text: clean };
+
+  it("#1 an early manual publish of a future slot is judged at now, a due slot at its slot", () => {
+    const future = { ...base, scheduledAt: "2026-12-08T19:00:00Z" }; // 14:00 NY, after NIGHT
+    expect(ids(evaluateXPost(future, { config: quiet, history: [], now: NIGHT }))).toEqual(["quiet_hours"]);
+    const due = { ...base, scheduledAt: "2026-12-07T19:00:00Z" };
+    expect(ids(evaluateXPost(due, { config: quiet, history: [], now: NIGHT }))).toEqual([]);
+  });
+
+  it("#10 quiet_hours with start == end is an empty window", () => {
+    const empty: XGateConfig = { ...config, rules: [{ id: "q", type: "quiet_hours", start_hour: 3, end_hour: 3 }] };
+    expect(ids(evaluateXPost(base, { config: empty, history: [], now: NIGHT }))).toEqual([]);
+  });
+
+  it("#3 history SQL matches handle + aliases with trim, and selects metadata for overrides", () => {
+    const sql = buildSmmHistorySql(1_700_000_000, { includeScheduled: false, handles: [" @Petrusenko_Max ", "maxpetrusenko"] });
+    expect(sql).toContain("lower(trim(ltrim(trim(COALESCE(pl.handle, '')), '@'))) IN ('petrusenko_max', 'maxpetrusenko')");
+    expect(sql).toContain("p.metadata AS metadata");
+  });
+
+  it("#3 media-only rows count and the X override caption is the history text", () => {
+    const base = { post_published_at: null, platform_post_id: null, scheduled_at: null, target_status: "published", target_published_at: 1_800_000_000 };
+    const out = smmRowsToHistory([
+      { ...base, post_id: "m", content: "", metadata: null },
+      { ...base, post_id: "o", content: "linkedin copy", platform_id: "pl-x", platform_type: "x", metadata: JSON.stringify({ platformOverrides: { "pl-x": { caption: "x copy" } } }) },
+      { ...base, post_id: "t", content: "base", platform_type: "x", metadata: { platformOverrides: { x: { caption: "type copy" } } } },
+    ]);
+    expect(out.map((e) => [e.id, e.text])).toEqual([["m", ""], ["o", "x copy"], ["t", "type copy"]]);
+  });
+
+  it("#4 malformed handle, aliases and rule arrays are rejected by the strict loader", () => {
+    const prev = process.env.X_POST_GATE_RULES;
+    const write = (cfg: unknown) => {
+      const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "xgate-cfg-")), "r.json");
+      fs.writeFileSync(f, JSON.stringify(cfg));
+      process.env.X_POST_GATE_RULES = f;
+    };
+    try {
+      for (const cfg of [
+        { ...config, handle: 123 },
+        { ...config, handle_aliases: "maxpetrusenko" },
+        { ...config, rules: [{ id: "a", type: "max_length", kinds: 123 }] },
+      ]) {
+        write(cfg);
+        expect(() => loadXGateConfig()).toThrow();
+      }
+    } finally {
+      if (prev === undefined) delete process.env.X_POST_GATE_RULES;
+      else process.env.X_POST_GATE_RULES = prev;
+    }
+  });
+
+  it("#4 the engine tolerates non-array rule fields without throwing", () => {
+    const bad = { ...config, handle_aliases: "x" as unknown as string[], rules: [{ id: "a", type: "max_length", limit: 5, kinds: 1 as unknown as [] }] };
+    expect(() => evaluateXPost(base, { config: bad as XGateConfig, history: [], now: NIGHT })).not.toThrow();
+  });
+
+  it("#5 an unreadable ledger (not just missing) reports an error", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xgate-led-"));
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(readLedgerHistoryChecked(path.join(dir, "missing.jsonl"), 0)).toEqual({ entries: [], error: null });
+    const bad = readLedgerHistoryChecked(dir, 0); // a directory: EISDIR
+    expect(bad.entries).toEqual([]);
+    expect(bad.error).toContain("unreadable");
+    err.mockRestore();
+    const verdict = checkXPostWithHistory(base, { config, now: NIGHT, ledgerPath: dir });
+    expect(verdict.warnings.some((w) => w.rule_id === "gate_error" && w.detail.includes("unreadable"))).toBe(true);
+  });
+
+  it("#9 two rows of one source with the same text stay distinct; cross-source twins collapse", () => {
+    const mk = (source: string, ts: number): XHistoryEntry => ({ ts, kind: "original", text: "same text here", status: "scheduled", source });
+    expect(mergeHistory([mk("smm", NOW), mk("smm", NOW + 60_000)])).toHaveLength(2);
+    expect(mergeHistory([mk("smm", NOW), mk("ledger", NOW + 60_000)])).toHaveLength(1);
+  });
+
+  it("#12 near-term window covers a 25h DST day", () => {
+    expect(buildSmmHistorySql(1, { includeScheduled: true, nowSeconds: 1000, nearTermOnly: true })).toContain(`<= ${1000 + 26 * 3600}`);
   });
 });

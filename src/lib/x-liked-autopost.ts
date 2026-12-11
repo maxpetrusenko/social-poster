@@ -12,6 +12,10 @@ import {
   isReplyTweet,
   type BirdTweet,
 } from "@/lib/replies/bird";
+import {
+  readXLikedAutopostBlackoutHours,
+  readXLikedAutopostMaxPerDay,
+} from "@/lib/x-liked-autopost-config";
 import { safeFetchRemote } from "@/lib/safe-remote-fetch";
 import { uploadMediaAsset } from "@/lib/storage/r2";
 import {
@@ -37,7 +41,10 @@ import {
   findNextXLikedAutopostSlot,
   getXLikedRecurringScheduleSlots,
   validateXLikedPublishTargets,
+  XLikedSlotUnavailableError,
+  xLikedDayKey,
 } from "@/lib/x-liked-autopost-queue";
+import { guardXSchedule } from "@/lib/x-post-gate/publish-guard";
 import { and, asc, desc, eq, gte, inArray, or } from "drizzle-orm";
 
 type PlatformRow = typeof platforms.$inferSelect;
@@ -233,6 +240,34 @@ async function alreadyImported(workspaceId: string, sourceUrl: string, dedupKey:
     .from(dedupCache)
     .where(eq(dedupCache.key, dedupKey));
   return existingKeys.length > 0;
+}
+
+const etDayKey = xLikedDayKey;
+
+/** Liked-autopost posts (queued or published), counted by the ET day of their publishedAt/scheduledAt. Rows from the last 48h on, including future slots. */
+async function countXLikedPostsPerDay(workspaceId: string, now: Date, timeZone: string) {
+  const rows = await db
+    .select({ scheduledAt: posts.scheduledAt, publishedAt: posts.publishedAt, metadata: posts.metadata })
+    .from(posts)
+    .where(
+      and(
+        eq(posts.workspaceId, workspaceId),
+        inArray(posts.status, ["scheduled", "publishing", "published"]),
+        or(
+          gte(posts.scheduledAt, new Date(now.getTime() - 48 * 60 * 60 * 1000)),
+          gte(posts.publishedAt, new Date(now.getTime() - 48 * 60 * 60 * 1000))
+        )
+      )
+    );
+  const perDay = new Map<string, number>();
+  for (const row of rows) {
+    if ((row.metadata as { source?: string } | null)?.source !== "x-liked-autopost") continue;
+    const at = row.publishedAt ?? row.scheduledAt;
+    if (!(at instanceof Date)) continue;
+    const key = etDayKey(at, timeZone);
+    perDay.set(key, (perDay.get(key) ?? 0) + 1);
+  }
+  return perDay;
 }
 
 async function findExistingXLikedQueuedSlots(workspaceId: string, now: Date) {
@@ -465,6 +500,9 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
     ? []
     : await findExistingXLikedQueuedSlots(options.workspaceId, new Date());
   const queueTimeZone = workspace.timezone || "America/New_York";
+  const likedPerDay = dryRun
+    ? new Map<string, number>()
+    : await countXLikedPostsPerDay(options.workspaceId, new Date(), queueTimeZone);
 
   for (const tweet of likedTweets) {
     if (result.imported >= limit) break;
@@ -675,11 +713,37 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
       continue;
     }
 
-    const scheduledAt = findNextXLikedAutopostSlot({
-      now,
-      existingSlots: queuedSlots,
-      timeZone: queueTimeZone,
+    const maxPerDay = readXLikedAutopostMaxPerDay();
+    let scheduledAt: Date;
+    try {
+      // A capped day rolls the post to the next day's first free slot instead of dropping it.
+      scheduledAt = findNextXLikedAutopostSlot({
+        now,
+        existingSlots: queuedSlots,
+        timeZone: queueTimeZone,
+        blockedHours: readXLikedAutopostBlackoutHours(),
+        isDayFull: maxPerDay === null ? undefined : (day) => (likedPerDay.get(day) ?? 0) >= maxPerDay,
+      });
+    } catch (slotError) {
+      if (!(slotError instanceof XLikedSlotUnavailableError)) throw slotError;
+      if (!dryRun) await releaseDedupKey(dedupKey);
+      result.skipped.push({ url: sourceUrl, reason: slotError.message });
+      continue;
+    }
+    const slotDay = etDayKey(scheduledAt, queueTimeZone);
+
+    const slotGate = await guardXSchedule({
+      scheduledAt,
+      text: content,
+      platformIds: publishTargets.map((target) => target.platform.id),
     });
+    if (!slotGate.ok) {
+      // Nothing was queued: free the dedup claim so a later run can retry this like.
+      if (!dryRun) await releaseDedupKey(dedupKey);
+      result.skipped.push({ url: sourceUrl, reason: slotGate.error });
+      continue;
+    }
+    likedPerDay.set(slotDay, (likedPerDay.get(slotDay) ?? 0) + 1);
     queuedSlots.push(scheduledAt);
 
     if (dryRun) {

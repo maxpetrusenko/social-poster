@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { LegalPage } from "@/components/legal/legal-page";
 import { getCanonicalUrl } from "@/lib/site-domains";
 
-const effectiveDate = "April 21, 2026";
+const effectiveDate = "December 7, 2026";
 
 export const metadata: Metadata = {
   title: "Privacy Policy — SMM Agent",
@@ -68,7 +68,7 @@ const sections = [
     title: "Cookies and analytics",
     body: [
       "We use cookies and similar technologies for authentication, session management, security, preferences, and product functionality.",
-      "We may use analytics and logging tools to understand usage, diagnose problems, and improve reliability. You can control some cookies through your browser settings, but blocking cookies may break login or dashboard features.",
+      "We use PostHog for product analytics on our public pages (page views and key actions such as joining the waitlist or clicking sign up; no session recording and no analytics on signed-in dashboard pages), and logging tools to understand usage, diagnose problems, and improve reliability. You can control some cookies through your browser settings, but blocking cookies may break login or dashboard features.",
     ],
   },
   {

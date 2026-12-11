@@ -1,0 +1,207 @@
+{
+  "_doc": "Roles as data. Each role is an ordered provider list; the first enabled provider runs, QuotaExceeded or AuthRequired moves to the next one. Order is subscription-first; any billing api_backup provider goes last, and the first enabled provider of every role must be billing subscription (checked at load). kind claude_cli = `claude -p --output-format json` (usage from the JSON envelope); kind exec = any command: argv templates with {prompt_file} {model} {usage_file}, prompt_via stdin|file (a prompt is never put on argv), optional usage_file. family is what the independence check compares. enabled false = not proven today (route-probe 2026-12-11, judge pilot route inventory). billing is subscription | api_backup; billing_evidence says how that was established. Env rule: the child env is built from an allowlist: PATH, HOME, LANG, TMPDIR plus the provider's allow_env (nothing else, so *_TOKEN, AWS_* and every *_API_KEY stay behind); a provider call is refused if ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY is set; every other *_API_KEY variable is stripped from the child env unless the provider lists it in allow_env, and allow_env is only accepted as [\"DEEPSEEK_API_KEY\"] on a provider with billing api_backup.",
+  "version": 3,
+  "providers": {
+    "claude_opus": {
+      "kind": "claude_cli",
+      "model": "opus",
+      "family": "claude",
+      "enabled": true,
+      "billing": "subscription",
+      "billing_evidence": "claude -p uses the Claude subscription login; no API key in env (guard enforces); timed 3 s mini, 7 s pro in route-probe 2026-12-11",
+      "proof": "route-probe 2026-12-11",
+      "allow_env": [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "USER"
+      ]
+    },
+    "claude_sonnet": {
+      "kind": "claude_cli",
+      "model": "sonnet",
+      "family": "claude",
+      "enabled": true,
+      "billing": "subscription",
+      "billing_evidence": "same login as claude_opus",
+      "proof": "route-probe 2026-12-11, 2 s on mini",
+      "allow_env": [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "USER"
+      ]
+    },
+    "hermes_gpt": {
+      "kind": "exec",
+      "model": "gpt-5.6-terra",
+      "family": "gpt",
+      "enabled": false,
+      "billing": "subscription",
+      "billing_evidence": "judge pilot found Hermes metadata showing provider openai-codex (OAuth pool, not the API); provider name only, no invoice check",
+      "prompt_via": "file",
+      "cmd": [
+        "hermes",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--usage-file",
+        "{usage_file}",
+        "chat",
+        "--oneshot",
+        "-Q",
+        "--query-file",
+        "{prompt_file}",
+        "--provider",
+        "openai-codex",
+        "-m",
+        "{model}"
+      ],
+      "proof": "DISABLED: see disabled_reason",
+      "expect_provider": "openai-codex",
+      "allow_env": [
+        "HERMES_HOME"
+      ],
+      "disabled_reason": "hermes --provider openai-codex has been answered by deepseek-flash without an error (judge pilot); a real call on the mini 2026-12-11 with --ignore-user-config failed rc 1 with no usage reported. Enable only after a real call reports provider openai-codex"
+    },
+    "hermes_gemini": {
+      "kind": "exec",
+      "model": "gemini-4-hydrogen",
+      "family": "gemini",
+      "enabled": true,
+      "billing": "subscription",
+      "billing_evidence": "judge pilot found Hermes metadata showing provider google-ai-ultra (Google AI Ultra OAuth); provider name only, no invoice check",
+      "prompt_via": "file",
+      "cmd": [
+        "hermes",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--usage-file",
+        "{usage_file}",
+        "chat",
+        "--oneshot",
+        "-Q",
+        "--query-file",
+        "{prompt_file}",
+        "--provider",
+        "google-ai-ultra",
+        "-m",
+        "{model}"
+      ],
+      "proof": "real call on the mini 2026-12-11: stdout clean, usage file reports provider and model (see PR description)",
+      "expect_provider": "google-ai-ultra",
+      "allow_env": [
+        "HERMES_HOME"
+      ]
+    },
+    "hermes_deepseek": {
+      "kind": "exec",
+      "model": "deepseek-flash",
+      "family": "deepseek",
+      "enabled": true,
+      "billing": "api_backup",
+      "billing_evidence": "DeepSeek API key route, metered; the one allowed paid backup (AGENTS.md provider order); about 0.0001 USD per short call in the pilot",
+      "allow_env": [
+        "DEEPSEEK_API_KEY",
+        "HERMES_HOME"
+      ],
+      "prompt_via": "file",
+      "cmd": [
+        "hermes",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--usage-file",
+        "{usage_file}",
+        "chat",
+        "--oneshot",
+        "-Q",
+        "--query-file",
+        "{prompt_file}",
+        "--provider",
+        "deepseek",
+        "-m",
+        "{model}"
+      ],
+      "proof": "real call on the mini 2026-12-11: stdout clean, usage file reports provider and model (see PR description)",
+      "expect_provider": "deepseek"
+    },
+    "codex_cli": {
+      "kind": "exec",
+      "model": "gpt-5.6-luna",
+      "family": "gpt",
+      "enabled": false,
+      "billing": "subscription",
+      "billing_evidence": "Codex ChatGPT OAuth login",
+      "prompt_via": "stdin",
+      "cmd": [
+        "codex",
+        "exec",
+        "--skip-git-repo-check",
+        "-s",
+        "read-only",
+        "-m",
+        "{model}",
+        "-"
+      ],
+      "proof": "UNPROVEN: mini not logged in, pro usage limit until 2027-01-09"
+    },
+    "agy": {
+      "kind": "exec",
+      "model": "gemini-4-neon",
+      "family": "gemini",
+      "enabled": false,
+      "billing": "subscription",
+      "billing_evidence": "Antigravity Google login",
+      "prompt_via": "file",
+      "cmd": [
+        "agy",
+        "-p",
+        "Read the instructions in {prompt_file} and answer them.",
+        "--model",
+        "{model}",
+        "--output-format",
+        "text"
+      ],
+      "proof": "UNPROVEN: pro TLS error, mini auth required, Antigravity quota out until about 2026-12-15"
+    },
+    "gemini_cli": {
+      "kind": "exec",
+      "model": "gemini-3.5-flash",
+      "family": "gemini",
+      "enabled": false,
+      "billing": "subscription",
+      "billing_evidence": "Gemini CLI Google OAuth (oauth-personal)",
+      "prompt_via": "stdin",
+      "cmd": [
+        "gemini",
+        "-m",
+        "{model}",
+        "--skip-trust",
+        "-p",
+        ""
+      ],
+      "proof": "UNPROVEN: -p hangs on pro, not installed on mini"
+    }
+  },
+  "roles": {
+    "writer": [
+      "hermes_gemini",
+      "claude_sonnet",
+      "hermes_gpt",
+      "hermes_deepseek"
+    ],
+    "judge": [
+      "claude_opus",
+      "hermes_gemini",
+      "hermes_deepseek",
+      "codex_cli",
+      "agy"
+    ],
+    "taste": [
+      "claude_opus",
+      "hermes_gemini",
+      "hermes_deepseek",
+      "gemini_cli"
+    ],
+    "verifier": [
+      "claude_opus",
+      "hermes_gemini",
+      "hermes_deepseek"
+    ]
+  }
+}

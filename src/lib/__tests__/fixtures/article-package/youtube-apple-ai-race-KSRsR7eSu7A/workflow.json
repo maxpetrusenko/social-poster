@@ -1,0 +1,89 @@
+{
+  "runId": "medium-cron-20261207T1117-KSRsR7eSu7A",
+  "phase": "preview_live_review_pending",
+  "source": {
+    "youtubeId": "KSRsR7eSu7A",
+    "url": "https://www.youtube.com/watch?v=KSRsR7eSu7A",
+    "title": "How Apple Accidentally Won The Al Race",
+    "channel": "New Frontier",
+    "discoveredAt": "2026-12-07T11:19:37Z",
+    "playlistUrl": "https://www.youtube.com/playlist?list=PLOgmJw9hZGS8"
+  },
+  "researchGate": {
+    "status": "passed",
+    "uniqueExternalSources": 31,
+    "classes": {
+      "x": 4,
+      "reddit": 5,
+      "linkedin": 2,
+      "specialist_forums": 5,
+      "official_primary": 6,
+      "independent": 13
+    },
+    "challengingSources": 4,
+    "evidence": "research/source-gate.json",
+    "inspected": "research/inspected-sources.jsonl"
+  },
+  "storyEngine": {
+    "coldOpen": "March 4, 2026 $599 MacBook Neo launch by Ternus",
+    "centralTension": "Most valuable company renting intelligence from its biggest rival",
+    "stakes": "model quality vs distribution/context/inference cost",
+    "turningPoint": "distillation access turns the deal into a capability transfer",
+    "practicalRule": "distribution, context, inference cost decide who keeps the customer",
+    "endingRealization": "the check buys time, as the NeXT check did in 1996"
+  },
+  "articleVersions": [
+    {
+      "file": "article-v1.md",
+      "review": "evals/review-v1-raw.txt"
+    },
+    {
+      "file": "article-v2.md",
+      "review": "evals/review-v2-raw.txt"
+    },
+    {
+      "file": "article-v3.md",
+      "review": "evals/review-v3.yaml"
+    }
+  ],
+  "revisionCount": 2,
+  "review": {
+    "model": "claude",
+    "score": 9.0,
+    "blockers": 0,
+    "verdict": "reviewable_at_cap"
+  },
+  "preview": {
+    "status": "live_noindex_verified",
+    "url": "https://www.maxpetrusenko.com/medium/youtube-apple-ai-race-KSRsR7eSu7A/",
+    "http": 200,
+    "articleHash": "b3079152c3ac75c200de78a85faeed015c8ee3e3174e9a6495b482007e36ab1f",
+    "uniqueMarker": "distillation",
+    "mobileOverflowPx": 0,
+    "images": [
+      "hero.jpg 1280x720",
+      "settlement-frame.jpg 640x360"
+    ],
+    "verifiedAt": "2026-12-07T12:55:00Z",
+    "verifier": "scripts/verify-medium-public-preview.mjs"
+  },
+  "notification": {
+    "status": "cron_final_response_only",
+    "independentSendAttempted": false,
+    "reason": "Cron runtime delivers the final response; no separate send_message allowed."
+  },
+  "approval": {
+    "status": "not_granted",
+    "channel": "blocked_unverified",
+    "detail": "No signed approval links and no proven live reply watcher. Approval audit found 0 actionable approvals across 454 package directories."
+  },
+  "mediumDraft": {
+    "status": "not_created",
+    "mutationAttempted": false
+  },
+  "blockers": [
+    "approval_channel_blocked",
+    "medium_visible_ui_not_inspected"
+  ],
+  "nextAction": "Max reviews the preview; approval requires a verified channel before any Medium mutation."
+}

@@ -134,7 +134,9 @@ describe("sitewide JSON-LD graph, resolved per host", () => {
       expect(serialized).not.toContain(retired);
     }
     const urls = (serialized.match(/https?:\/\/[^"\\]+/g) ?? []).filter(
-      (url) => url !== "https://schema.org"
+      (url) =>
+        url !== "https://schema.org" &&
+        url !== "https://github.com/maxpetrusenko/social-poster" // sameAs
     );
     expect(urls.length).toBeGreaterThan(0);
     for (const url of urls) expect(url).toContain("https://smmagent.app/");

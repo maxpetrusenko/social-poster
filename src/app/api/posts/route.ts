@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireApiWorkspaceEditor } from "@/lib/api-authorization";
 import { recordTenantAuditEvent } from "@/lib/audit";
 import { readStringArray } from "@/lib/post-publish-metadata";
-import { guardXSchedule } from "@/lib/x-post-gate/publish-guard";
+import { guardXSchedule, platformCaptionOverrides } from "@/lib/x-post-gate/publish-guard";
 import crypto from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 
@@ -129,6 +129,7 @@ export async function POST(request: NextRequest) {
         scheduledAt: nextScheduledAt,
         text: normalizedContent,
         platformIds: normalizedPlatformIds,
+        textByPlatformId: platformCaptionOverrides(platformOverrides),
       });
       if (!slot.ok) {
         return NextResponse.json({ error: slot.error, code: "x_post_gate" }, { status: 422 });

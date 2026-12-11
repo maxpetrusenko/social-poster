@@ -1,0 +1,24 @@
+run_id: medium-cron-20261207T1117-KSRsR7eSu7A
+owner: Hermes
+mode: scheduled_existing_factory
+started_at: '2026-12-07T11:17:46-00:00'
+source_url: https://www.youtube.com/watch?v=KSRsR7eSu7A
+youtube_id: KSRsR7eSu7A
+input_intake_report: /Users/maxsmacmini/.hermes/cache/scratch/medium-cron-20261207T1117-source-intake.json
+framework:
+  path: /Users/maxsmacmini/.agent-fleet/medium-engine-b/FRAMEWORK.md
+  sha256: 00e870819bc1a02aa28e86e49162f7ca93c5f3a05bde072c8b4679c00d5b43af
+research_gate:
+  required_total: 20
+  classes: {x: 2, reddit: 2, linkedin: 2, specialist_forums: 4, official_primary: 5, independent: 5}
+  required_challenging: 3
+revision_budget: 2
+artifact_owners:
+  orchestrator: [run.yaml, state.json, workflow.json, version.json, handoff.md]
+  source_research: [sources, research, source-manifest.yaml, claim-ledger.yaml]
+  strategist: [brief.yaml, editorial-stance.yaml, outline.yaml]
+  writer: [article-vN.md, writer-notes]
+  reviewer: [evals/review-vN.yaml]
+approval: not_granted
+medium_mutation_authorized: false
+notification_delivery: cron_final_response_only

@@ -44,7 +44,8 @@ export function mergeHistory(entries: XHistoryEntry[]): XHistoryEntry[] {
         kept.kind === entry.kind &&
         Math.abs(kept.ts - entry.ts) <= COLLAPSE_MS &&
         ((entry.id && kept.id && entry.id === kept.id) ||
-          (key !== "" && normalizedKey(kept.text) === key))
+          // Same text from two different sources is one post seen twice; two rows of one source are distinct posts.
+          (kept.source !== entry.source && key !== "" && normalizedKey(kept.text) === key))
     );
     if (!twin) out.push(entry);
   }
@@ -83,12 +84,25 @@ export function normalizeHandle(value: string | null | undefined): string {
   return (value ?? "").trim().replace(/^@/, "").toLowerCase();
 }
 
+/** config.handle first, then its aliases, normalized (no @, lowercase, trimmed). */
+export function configHandleNames(config: XGateConfig): string[] {
+  const aliases = Array.isArray(config.handle_aliases) ? config.handle_aliases : [];
+  return [config.handle, ...aliases].filter((v): v is string => typeof v === "string").map(normalizeHandle).filter(Boolean);
+}
+
+/** Every spelling of the post's account: config.handle + aliases when the post's handle is one of them, else just its own. */
+export function accountHandles(config: XGateConfig, input: XPostInput): string[] {
+  const own = normalizeHandle(input.account?.handle);
+  if (!own) return [];
+  const names = configHandleNames(config);
+  return names.includes(own) ? names : [own];
+}
+
 /** The rules are Max-specific: other accounts pass through untouched. An unknown account handle keeps the rules on. */
 export function appliesToAccount(config: XGateConfig, input: XPostInput): boolean {
   const target = normalizeHandle(input.account?.handle);
-  const own = normalizeHandle(config.handle);
-  if (!target || !own) return true;
-  const names = [own, ...(config.handle_aliases ?? []).map(normalizeHandle)];
+  const names = configHandleNames(config);
+  if (!target || names.length === 0 || !normalizeHandle(config.handle)) return true;
   return names.includes(target);
 }
 
@@ -107,21 +121,22 @@ export function evaluateXPost(input: XPostInput, options: EvaluateOptions): XGat
   const scheduled = input.scheduledAt ? Date.parse(input.scheduledAt) : NaN;
   // Schedule phase judges the slot. Publish phase judges the real publish time, except quiet_hours (see below).
   const at = phase === "schedule" && Number.isFinite(scheduled) ? scheduled : now;
-  const slotAt = Number.isFinite(scheduled) ? scheduled : now;
+  // quiet_hours: a due slot (late cron or retry) is judged at its slot; an early manual publish is judged at now.
+  const slotAt = Number.isFinite(scheduled) && (phase === "schedule" || scheduled <= now) ? scheduled : now;
   const history = mergeHistory(options.history);
   const failures: XGateIssue[] = [];
   const warnings: XGateIssue[] = [];
 
   for (const rule of config.rules) {
-    if (rule.runtimes && !rule.runtimes.includes("ts")) {
+    if (Array.isArray(rule.runtimes) && !rule.runtimes.includes("ts")) {
       note(rule.id, "skipped", "runtime");
       continue;
     }
-    if (rule.kinds && !rule.kinds.includes(input.kind)) {
+    if (Array.isArray(rule.kinds) && !rule.kinds.includes(input.kind)) {
       note(rule.id, "skipped", "kind");
       continue;
     }
-    if (rule.phases && !rule.phases.includes(phase)) {
+    if (Array.isArray(rule.phases) && !rule.phases.includes(phase)) {
       note(rule.id, "skipped", "phase");
       continue;
     }
@@ -308,6 +323,7 @@ function runRule(rule: XGateRule, input: XPostInput, ctx: Ctx): string[] {
     case "quiet_hours": {
       const start = num(rule, "start_hour", 0);
       const end = num(rule, "end_hour", 0);
+      if (start === end) return []; // empty window, not all day
       const hour = localParts(ctx.at, ctx.config.timezone).hour;
       const inside = start < end ? hour >= start && hour < end : hour >= start || hour < end;
       return inside ? [`local hour ${hour} is inside quiet hours ${start}:00-${end}:00 ${ctx.config.timezone}`] : [];

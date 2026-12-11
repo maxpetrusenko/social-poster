@@ -1,0 +1,89 @@
+{
+  "_comment": "Priority for the YouTube playlist to Medium lane, keyed by videoId. tier: news|trend|evergreen. Optional deadline (ISO date) sorts first, optional rank (lower first). Videos not listed default to trend and are reported as untagged by scripts/pick-next-playlist-video.mjs.",
+  "videos": {
+    "NzBelP6Srgo": {
+      "tier": "news",
+      "rank": 1
+    },
+    "Vi2NovsCHpk": {
+      "tier": "news",
+      "rank": 2
+    },
+    "XzeaDyRy7Bc": {
+      "tier": "news",
+      "rank": 3
+    },
+    "awjlMCCdqXw": {
+      "tier": "news",
+      "rank": 4
+    },
+    "0HIiKwuVH34": {
+      "tier": "news",
+      "rank": 5
+    },
+    "dAzs_rU6080": {
+      "tier": "news",
+      "rank": 6
+    },
+    "tTnUcSj-QPA": {
+      "tier": "news",
+      "rank": 7
+    },
+    "or7HNFrK3Lg": {
+      "tier": "trend",
+      "rank": 8
+    },
+    "K1hEAeEOzcE": {
+      "tier": "trend",
+      "rank": 9
+    },
+    "xFYUo0ZmK-A": {
+      "tier": "trend",
+      "rank": 10
+    },
+    "1V_o8tfuGdw": {
+      "tier": "trend",
+      "rank": 11
+    },
+    "SC69VqCjRoQ": {
+      "tier": "trend",
+      "rank": 12
+    },
+    "y3vnFozXouE": {
+      "tier": "trend",
+      "rank": 13
+    },
+    "lz6FLIgzFps": {
+      "tier": "trend",
+      "rank": 14
+    },
+    "PPkKOoPj_Zc": {
+      "tier": "evergreen",
+      "rank": 15
+    },
+    "QW_jlUn4gA8": {
+      "tier": "evergreen",
+      "rank": 16
+    },
+    "Hv7f1bedXOE": {
+      "tier": "evergreen",
+      "rank": 17
+    },
+    "DAN9mpLnOqA": {
+      "tier": "evergreen",
+      "rank": 18
+    },
+    "FLcrvMfHUJM": {
+      "tier": "evergreen",
+      "rank": 19
+    },
+    "QN_LVgvik-k": {
+      "tier": "evergreen",
+      "rank": 20
+    },
+    "uAMfVhii0x8": {
+      "tier": "evergreen",
+      "rank": 21
+    }
+  }
+}

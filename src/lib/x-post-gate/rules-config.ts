@@ -12,9 +12,24 @@ function validate(raw: unknown): XGateConfig {
   } catch {
     throw new Error(`x-post-rules config has an invalid timezone "${config.timezone}"`);
   }
+  if (config.handle !== undefined && typeof config.handle !== "string") {
+    throw new Error("x-post-rules config handle must be a string");
+  }
+  if (
+    config.handle_aliases !== undefined &&
+    (!Array.isArray(config.handle_aliases) || config.handle_aliases.some((a) => typeof a !== "string"))
+  ) {
+    throw new Error("x-post-rules config handle_aliases must be an array of strings");
+  }
   for (const rule of config.rules) {
     if (!rule || typeof rule !== "object" || typeof rule.id !== "string" || typeof rule.type !== "string") {
       throw new Error("x-post-rules config has a rule without string id and type");
+    }
+    for (const key of ["runtimes", "kinds", "phases", "lanes"]) {
+      const value = (rule as Record<string, unknown>)[key];
+      if (value !== undefined && !Array.isArray(value)) {
+        throw new Error(`x-post-rules rule ${rule.id} has a non-array ${key}`);
+      }
     }
   }
   return config;

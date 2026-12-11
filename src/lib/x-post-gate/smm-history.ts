@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { db } from "@/db";
 import { buildSmmHistorySql, smmRowsToHistory, type SmmHistoryRow } from "./history";
 import { historyWindowMs, checkXPostWithHistory, type CheckOptions } from "./index";
+import { accountHandles } from "./engine";
 import { loadXGateConfigSafe } from "./rules-config";
 import type { XGateIssue, XGateVerdict, XHistoryEntry, XPostInput } from "./types";
 
@@ -28,6 +29,7 @@ export async function checkXPost(
           nowSeconds: Math.floor(now / 1000),
           nearTermOnly: phase === "publish",
           scope: input.account,
+          handles: accountHandles(config, input),
         })
       )
     ) as SmmHistoryRow[];

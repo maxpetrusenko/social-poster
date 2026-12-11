@@ -1,0 +1,25 @@
+{
+  "articleFile": "article-v3.md",
+  "articleHash": "b3079152c3ac75c200de78a85faeed015c8ee3e3174e9a6495b482007e36ab1f",
+  "score": 9.0,
+  "requiredTarget": 9.5,
+  "blockers": [],
+  "dimensions": {
+    "source_faithful_storyline": 9.5,
+    "story_engine": 9.5,
+    "title": 9.5,
+    "subtitle": 9.5,
+    "body_content": 9.5,
+    "standalone_voice": 9.5,
+    "ai_slop": 9.5,
+    "shareability": 9.0,
+    "research_depth": 9.5,
+    "visual_evidence": 9.0,
+    "medium_formatting": 9.5,
+    "seo": 9.0,
+    "aeo_geo": 9.0
+  },
+  "reviewer": "claude",
+  "verdict": "reviewable_at_cap",
+  "note": "Zero blockers. 9.0 minimum dimension; exported as a labeled review copy."
+}

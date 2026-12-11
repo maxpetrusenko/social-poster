@@ -4,7 +4,7 @@ const mocks = vi.hoisted(() => ({ checkXPost: vi.fn() }));
 vi.mock("@/db", () => ({ db: { select: vi.fn(), all: vi.fn() } }));
 vi.mock("./smm-history", () => ({ checkXPost: mocks.checkXPost }));
 
-import { guardXOriginalForPublish } from "./publish-guard";
+import { guardXOriginalForPublish, guardXSelfReplyForPublish, platformCaptionOverrides } from "./publish-guard";
 
 const block = {
   verdict: "block",
@@ -36,7 +36,7 @@ describe("publish guard modes", () => {
     err.mockRestore();
   });
 
-  it("passes the target account and a scheduled slot through, marking the slot approved", async () => {
+  it("passes the target account and a scheduled slot through, never inferring slot approval", async () => {
     mocks.checkXPost.mockResolvedValue({ verdict: "pass", failures: [], warnings: [] });
     const slot = new Date("2026-12-07T19:00:00Z");
     await guardXOriginalForPublish({
@@ -49,11 +49,35 @@ describe("publish guard modes", () => {
       expect.objectContaining({
         account: { workspaceId: "w1", platformId: "pl1", accountId: "a1", handle: "@petrusenko_max" },
         scheduledAt: slot.toISOString(),
-        slotApproved: true,
       })
     );
     await guardXOriginalForPublish({ text: "x" });
-    expect(mocks.checkXPost).toHaveBeenLastCalledWith(expect.objectContaining({ scheduledAt: null, slotApproved: false }));
+    expect(mocks.checkXPost).toHaveBeenLastCalledWith(expect.objectContaining({ scheduledAt: null }));
+  });
+
+  it("#1 does not set slotApproved from scheduledAt alone", async () => {
+    mocks.checkXPost.mockResolvedValue({ verdict: "pass", failures: [], warnings: [] });
+    await guardXOriginalForPublish({ text: "x", scheduledAt: new Date("2026-12-08T19:00:00Z") });
+    expect(mocks.checkXPost.mock.calls.at(-1)?.[0].slotApproved).toBeUndefined();
+  });
+
+  it("#5 logs every gate_error warning loudly while failing open", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.checkXPost.mockResolvedValueOnce({ verdict: "pass", failures: [], warnings: [{ rule_id: "gate_error", detail: "rule r1: bad regex, skipped" }] });
+    expect((await guardXOriginalForPublish({ text: "x" })).ok).toBe(true);
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("bad regex"));
+    err.mockRestore();
+  });
+
+  it("#6 self-replies run as kind reply with selfReply set", async () => {
+    mocks.checkXPost.mockResolvedValue({ verdict: "pass", failures: [], warnings: [] });
+    await guardXSelfReplyForPublish({ text: "https://example.com", platform: { id: "p", handle: "@petrusenko_max" } });
+    expect(mocks.checkXPost).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "reply", selfReply: true, phase: "publish" }));
+  });
+
+  it("#8 platformCaptionOverrides keeps only non-empty string captions", () => {
+    expect(platformCaptionOverrides({ a: { caption: " hi " }, b: { caption: "" }, c: {}, d: null })).toEqual({ a: "hi" });
+    expect(platformCaptionOverrides(null)).toEqual({});
   });
 
   it("warn mode never blocks and off mode skips the check", async () => {

@@ -295,7 +295,8 @@ async function publishToBirdWithCredentials(
     const firstComment = await publishBirdFirstComment(
       target.firstComment,
       lastUrl,
-      credentials
+      credentials,
+      target.platform
     );
 
     return {
@@ -330,11 +331,18 @@ async function publishToBirdWithCredentials(
 async function publishBirdFirstComment(
   comment: string | undefined,
   replyToUrl: string,
-  credentials: BirdCredentials
+  credentials: BirdCredentials,
+  platform: BirdPublishTarget["platform"]
 ): Promise<FirstCommentOutcome | undefined> {
   const text = comment?.trim();
   if (!text) return undefined;
   try {
+    if (gateMode() !== "off") {
+      // The original already went out (gateChecked covers only it); the self-reply gets its own reply-rule check.
+      const { guardXSelfReplyForPublish } = await import("@/lib/x-post-gate/publish-guard");
+      const gate = await guardXSelfReplyForPublish({ text, platform });
+      if (!gate.ok) return { success: false, error: gate.error };
+    }
     const output = await runBird(["reply", "--plain", replyToUrl, text], credentials);
     const url = extractBirdUrl(output);
     if (!url) {

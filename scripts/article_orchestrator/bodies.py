@@ -1,0 +1,396 @@
+"""Stage bodies. A body takes a StageCtx and returns a dict (or None for plain success).
+
+Result keys: ok (default True), reason, article_hash, exit_code, stderr. Raise NotConfigured when a later
+slice has not filled the stage yet. Model stages call ctx.call_model, never a provider directly.
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import time
+
+try:
+    from . import hero, model_call
+except ImportError:  # pragma: no cover
+    import hero
+    import model_call
+
+HERO_WRITE_RESERVE_S = 5.0  # budget kept back from the hero chain for writing the files
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+
+
+class NotConfigured(Exception):
+    reason = "not_configured"
+
+
+def sha256_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+ARTICLE_RE = re.compile(r"^article(?:-(medium))?-v(\d+)(?:-(packaged))?\.md$")
+
+
+def current_article(pkg_dir):
+    """(file name, sha256) of the file the gate treats as the article, same ranking as latestArticleFile."""
+    try:
+        names = os.listdir(pkg_dir)
+    except OSError:
+        return None, ""
+    declared = ""
+    try:
+        with open(os.path.join(pkg_dir, "version.json")) as fh:
+            declared = (json.load(fh) or {}).get("articleFile") or ""
+    except Exception:
+        pass
+    parsed = []
+    for n in names:
+        m = ARTICLE_RE.match(n)
+        if m:
+            parsed.append((int(m.group(2)) * 10 + (2 if m.group(3) else 0) + (1 if m.group(1) else 0), n))
+    if not parsed:
+        return None, ""
+    name = declared if declared in [n for _, n in parsed] else sorted(parsed, reverse=True)[0][1]
+    with open(os.path.join(pkg_dir, name), "rb") as fh:
+        return name, sha256_bytes(fh.read())
+
+
+def read(ctx, rel, default=""):
+    try:
+        with open(ctx.path(rel)) as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+def write(ctx, rel, text):
+    p = ctx.path(rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as fh:
+        fh.write(text)
+    return p
+
+
+def fill(template, **vals):
+    for k, v in vals.items():
+        template = template.replace("{{%s}}" % k, v)
+    return template
+
+
+def prompt_for(ctx):
+    rel = ctx.stage.get("prompt")
+    with open(os.path.join(HERE, rel)) as fh:
+        return fh.read()
+
+
+def strip_fence(text):
+    t = text.strip()
+    m = re.match(r"^```[a-zA-Z]*\n(.*)\n```$", t, re.S)
+    return (m.group(1) if m else t).rstrip() + "\n"
+
+
+def source_text(ctx):
+    for rel in ("sources/youtube/transcript.md", "sources/supplied-video/youtube/transcript.md"):
+        t = read(ctx, rel)
+        if t:
+            return t
+    return ""
+
+
+# ------------------------------------------------------------- code stages
+
+def pick(ctx):
+    argv = ["node", os.path.join(REPO, "scripts/pick-next-playlist-video.mjs")]
+    if ctx.runner.shadow or ctx.runner.dry_run:
+        argv.append("--no-record")
+    rc, out, err = ctx.run(argv, cwd=REPO)
+    if rc != 0:
+        return {"ok": False, "reason": "picker_exit_%s" % rc, "exit_code": rc, "stderr": err}
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return {"ok": False, "reason": "picker_output_not_json", "exit_code": rc, "stderr": err}
+    if not data.get("videoId"):
+        return {"ok": False, "reason": "no_unprocessed_video", "exit_code": rc, "stderr": err}
+    write(ctx, "sources/pick.json", json.dumps(data, indent=2) + "\n")
+    return {"exit_code": rc, "stderr": err}
+
+
+def _node_gate(ctx, extra_args, report_rel):
+    argv = ["node", os.path.join(REPO, "scripts/verify-article-package.mjs")] + extra_args + [ctx.pkg]
+    rc, out, err = ctx.run(argv, cwd=REPO)
+    res = {"exit_code": rc, "stderr": err}
+    try:
+        report = json.loads(read(ctx, report_rel))
+        res["article_hash"] = report.get("articleHash") or ""
+    except Exception:
+        pass
+    if rc != 0:
+        res.update(ok=False, reason="gate_failed" if rc == 1 else "gate_error_%s" % rc)
+    return res
+
+
+def pre_review_gate(ctx):
+    return _node_gate(ctx, ["--phase", "pre-review"], "evals/pre-review-gate.json")
+
+
+def package_gate(ctx):
+    extra = []
+    if "hero_image" in ctx.runner.stages or "hero_gate" in ctx.runner.stages:
+        # a graph with a hero stage always needs the sidecar, and the stage log ties its provider and image to hero_image
+        extra = ["--require-hero", "--stage-log", ctx.runner.log_path]
+    return _node_gate(ctx, extra, "evals/gate-pass.json")
+
+
+def preview(ctx):
+    rc, out, err = ctx.run(["node", os.path.join(REPO, "scripts/export-medium-public-preview.mjs"),
+                            "--package", ctx.pkg], cwd=REPO)
+    if rc != 0:
+        return {"ok": False, "reason": "preview_exit_%s" % rc, "exit_code": rc, "stderr": err}
+    return {"exit_code": rc, "stderr": err}
+
+
+# ------------------------------------------------------------- model stages
+
+def strategy_brief(ctx):
+    research = "\n\n".join("--- %s ---\n%s" % (rel, read(ctx, rel))
+                           for rel in sorted(os.path.relpath(p, ctx.pkg) for p in glob.glob(ctx.path("research/batch*.json"))))
+    prompt = fill(prompt_for(ctx), metadata=read(ctx, "sources/youtube/metadata.json"),
+                  source_text=source_text(ctx), research=research)
+    res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("strategy_brief", FAKE_STRATEGY))
+    parts = re.split(r"^=== (brief\.yaml|claim-ledger\.yaml) ===\s*$", res.text, flags=re.M)
+    docs = {parts[i]: parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)}
+    if "brief.yaml" not in docs or "claim-ledger.yaml" not in docs:
+        raise_malformed("strategy output lacks the two delimited documents")
+    for name, body in docs.items():
+        write(ctx, name, body + "\n")
+    return {"model": res}
+
+
+def write_v1(ctx):
+    prompt = fill(prompt_for(ctx), brief=read(ctx, "brief.yaml"), claim_ledger=read(ctx, "claim-ledger.yaml"),
+                  metadata=read(ctx, "sources/youtube/metadata.json"), source_text=source_text(ctx))
+    res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("write_v1", FAKE_ARTICLE))
+    if res.text.lstrip().startswith("BLOCKER:"):
+        return {"ok": False, "reason": "writer_blocker: " + res.text.strip()[:200]}
+    write(ctx, "article-v1.md", strip_fence(res.text))
+    return {"model": res}
+
+
+def gate_fix(ctx):
+    name, _ = current_article(ctx.pkg)
+    if not name:
+        return {"ok": False, "reason": "no_article_to_fix"}
+    try:
+        report = json.loads(read(ctx, "evals/pre-review-gate.json"))
+        failures = "\n".join("- %s: %s" % (c.get("id"), c.get("detail")) for c in report.get("checks", []) if not c.get("ok"))
+    except Exception:
+        failures = "(gate report unreadable)"
+    article = read(ctx, name)
+    prompt = fill(prompt_for(ctx), failures=failures or "(none listed)", article=article)
+    res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("gate_fix", fake_fixed(article)))
+    n = ctx.runner.gate_fix_runs()
+    write(ctx, "evals/gate-fix/%d-before.md" % n, article)
+    write(ctx, name, strip_fence(res.text))
+    return {"model": res}
+
+
+def raise_malformed(msg):
+    from . import model_call  # local import keeps the module importable standalone
+    raise model_call.Malformed(msg)
+
+
+def hero_brief(ctx):
+    name, _ = current_article(ctx.pkg)
+    if not name:
+        return {"ok": False, "reason": "no_article_for_hero_brief"}
+    prompt = fill(prompt_for(ctx), article=read(ctx, name))
+    res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("hero_brief", FAKE_HERO_BRIEF))
+    try:
+        brief = hero.parse_brief(res.text)
+    except hero.BriefError as ex:
+        raise_malformed(str(ex))
+    write(ctx, hero.BRIEF_REL, json.dumps(brief, indent=2) + "\n")
+    return {"model": res}
+
+
+def hero_image(ctx):
+    """Provider chain (hero_providers.json order), sidecar, hero block in the article. The article hash changes,
+    so stages.json sets regate: pre_review_gate on this stage.
+
+    One monotonic budget covers the whole chain (each provider gets what is left), providers run in their own
+    process group, and the hero is moved into place only if ctx.deadline has not passed. Files are prepared as temp
+    files and renamed over the earlier hero at the end, so a timed-out attempt never damages a good earlier hero;
+    the only window left is the few renames after the last deadline check."""
+    try:
+        brief = json.loads(read(ctx, hero.BRIEF_REL))
+        cfg = hero.load_config(ctx.runner.hero_config)
+    except (ValueError, OSError) as ex:
+        return {"ok": False, "reason": "hero_config_or_brief_unreadable: %s" % ex}
+    t0 = time.monotonic()
+
+    def expired():
+        return time.monotonic() >= ctx.deadline
+
+    def on_attempt(rec):
+        if rec["status"] == "ok":
+            return  # the winner is logged once, with the image sha, after the files are written
+        ctx.rows.append("failed")
+        ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(), seconds=rec.get("seconds", 0.0),
+                           status="failed", provider=rec["provider"],
+                           reason=("%s:%s %s" % (rec["status"], rec["reason"], rec["detail"]))[:300],
+                           input_hash=getattr(ctx, "input_hash", None))
+
+    adapters = ctx.runner.hero_adapters(cfg)
+    work = os.path.join(ctx.pkg, "assets", ".hero-work")
+    try:
+        res, attempts = hero.run_chain(cfg, brief, work, max(0.0, ctx.deadline - time.monotonic() - HERO_WRITE_RESERVE_S),
+                                       adapters=adapters, on_attempt=on_attempt)
+        if res is None:
+            return {"ok": False, "reason": "hero_no_provider: " + "; ".join(
+                "%s=%s:%s" % (a["provider"], a["status"], a["reason"]) for a in attempts)}
+        if expired():
+            return {"ok": False, "reason": "hero_deadline: stage deadline passed before the image was kept"}
+        # Everything is built as temp files first; an earlier good hero, its sidecar and the article are only replaced
+        # (atomic renames) when all of it is ready and the deadline has not passed. On a deadline trip the temp files
+        # go with the work dir and nothing else is touched.
+        prep = hero.prepare_hero(ctx.pkg, res, brief, work)
+        name, _ = current_article(ctx.pkg)
+        if not name:
+            return {"ok": False, "reason": "no_article_to_attach_hero"}
+        tmp_article = os.path.join(work, "stage-article.md")
+        with open(tmp_article, "w") as fh:
+            fh.write(hero.insert_hero(read(ctx, name), prep.side))
+        if expired():
+            return {"ok": False, "reason": "hero_deadline: stage deadline passed before the hero was moved into place; earlier hero kept"}
+        hero.commit_hero(prep)
+        os.replace(tmp_article, ctx.path(name))
+        side = prep.side
+        binding = hero.hero_binding(ctx.pkg)
+        if binding is None:
+            return {"ok": False, "reason": "hero_binding_unreadable_after_write"}
+        ctx.rows.append("ok")
+        ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(),
+                           seconds=round(time.monotonic() - t0, 3), status="ok", provider=side["provider"],
+                           input_hash=getattr(ctx, "input_hash", None), hero_binding=binding)
+        return {"hero_provider": side["provider"], "seconds": round(time.monotonic() - t0, 1)}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def hero_gate(ctx):
+    """hero_caption_rights through the node gate (with the stage log, so provider and image sha are cross-checked), then
+    the hero binding: the image and sidecar bytes the gate hashed must be the bytes on disk now."""
+    res = _node_gate(ctx, ["--phase", "hero", "--stage-log", ctx.runner.log_path], "evals/hero-gate.json")
+    if res.get("ok") is False:
+        return res
+    binding = hero.hero_binding(ctx.pkg)
+    try:
+        report = json.loads(read(ctx, "evals/hero-gate.json"))
+    except ValueError:
+        report = {}
+    _, h = current_article(ctx.pkg)
+    if (binding is None or report.get("heroImageSha256") != binding["image_sha256"]
+            or report.get("heroSidecarSha256") != binding["sidecar_sha256"] or report.get("articleHash") != h):
+        res.update(ok=False, reason="hero_binding_mismatch: image, sidecar or article changed while the gate ran")
+        return res
+    res["hero_binding"] = binding
+    return res
+
+
+REAL = {"pick": pick, "pre_review_gate": pre_review_gate, "package_gate": package_gate, "preview": preview,
+        "write_v1": write_v1, "strategy_brief": strategy_brief, "gate_fix": gate_fix, "hero_brief": hero_brief,
+        "hero_image": hero_image, "hero_gate": hero_gate}
+NOT_CONFIGURED = ("intake", "research", "judge", "revise", "verify_score")
+
+
+# ------------------------------------------------------------- dry run
+
+FAKE_ARTICLE = ("# A Fake Title For The Dry Run\n\nThe city kept its ledgers in a locked drawer, and the drawer "
+                "was the story. Nobody outside the office had seen the numbers move.\n\n"
+                + "The practical rule is simple: ask who holds the pen when the figure changes. " * 30 + "\n")
+FAKE_STRATEGY = ("=== brief.yaml ===\nreader: operators\nstance: fake thesis for the dry run, not a real stance\n"
+                 "outline: [open on the drawer, the turning point, the practical rule]\n=== claim-ledger.yaml ===\n"
+                 "- id: c1\n  claim: fake claim for the dry run\n  status: verified\n  support: https://example.invalid/c1\n")
+
+
+FAKE_HERO_BRIEF = json.dumps({"headline": "Who holds the pen when the figure changes", "sub": "A rule for reading any ledger",
+                              "image_prompt": "A quiet desk with a closed ledger and a single pen, soft daylight, no text.",
+                              "caption": "A closed ledger and a pen on a desk, drawn for this article."})
+
+
+def fake_fixed(article):
+    return article.replace("[[FAIL]]", "").replace("—", ",")
+
+
+def dry_pick(ctx):
+    write(ctx, "sources/pick.json", json.dumps({"videoId": "FAKEVIDEO01", "dryRun": True}) + "\n")
+
+
+def dry_gate(ctx):
+    name, h = current_article(ctx.pkg)
+    text = read(ctx, name) if name else ""
+    ids = ["timestamp_links", "recap_narration", "disclaimer_headings", "em_dash", "label_definition_fragments", "v6_format"]
+    bad = (not name) or "[[FAIL]]" in text or "—" in text
+    checks = [{"id": i, "ok": not (bad and i == "em_dash"), "detail": "dry-run fake gate"} for i in ids]
+    report = {"phase": "pre-review", "ok": not bad, "articleFile": name, "articleHash": h, "dryRun": True,
+              "passed": [c["id"] for c in checks if c["ok"]], "failed": [c["id"] for c in checks if not c["ok"]],
+              "checks": checks}
+    write(ctx, "evals/pre-review-gate.json", json.dumps(report, indent=2) + "\n")
+    if bad:
+        return {"ok": False, "reason": "gate_failed", "article_hash": h}
+    return {"article_hash": h}
+
+
+def dry_package_gate(ctx):
+    name, h = current_article(ctx.pkg)
+    write(ctx, "evals/gate-pass.json", json.dumps({"ok": True, "articleFile": name, "articleHash": h, "dryRun": True}) + "\n")
+
+
+def dry_generic(ctx):
+    """Write placeholder outputs so the whole graph runs end to end offline."""
+    if ctx.stage["kind"] == "model":
+        ctx.call_model(ctx.stage["role"], "dry-run prompt for %s" % ctx.sid, fake_text="dry-run text for %s" % ctx.sid)
+    for pat in ctx.stage.get("outputs", []):
+        rel = pat.replace("*", "1")
+        if ctx.sid == "revise":
+            name, _ = current_article(ctx.pkg)
+            write(ctx, rel, read(ctx, name) + "\nRevised in dry run.\n")
+        else:
+            write(ctx, rel, "dry-run placeholder for %s\n" % ctx.sid)
+    return {"dry_placeholder": True}
+
+
+def dry_hero_image(ctx):
+    """Offline: a solid PNG under the provider name dry_run, plus the sidecar and the article block."""
+    brief = json.loads(read(ctx, hero.BRIEF_REL) or json.dumps(json.loads(FAKE_HERO_BRIEF)))
+    work = os.path.join(ctx.pkg, "assets", ".hero-work")
+    os.makedirs(work, exist_ok=True)
+    raw = os.path.join(work, "hero-raw.png")
+    hero.write_png(raw, 1600, 900)
+    res = hero.ok("dry_run", raw, "none", "dry run placeholder", c2pa=False)
+    side = hero.write_hero(ctx.pkg, res, brief)
+    shutil.rmtree(work, ignore_errors=True)
+    name, _ = current_article(ctx.pkg)
+    if name:
+        write(ctx, name, hero.insert_hero(read(ctx, name), side))
+    return {"dry_placeholder": True}
+
+
+def dry_hero_gate(ctx):
+    """Offline ordering stand-in: no hero check runs. Its row is stamped dry_run, which a real runner never accepts
+    as a passed hero_gate (assert_review_allowed and resumable ignore dry rows outside a dry run)."""
+    name, h = current_article(ctx.pkg)
+    binding = hero.hero_binding(ctx.pkg)
+    write(ctx, "evals/hero-gate.json", json.dumps({"phase": "hero", "ok": binding is not None, "articleFile": name, "articleHash": h,
+                                                    "dryRun": True, "failed": [], "checks": []}, indent=2) + "\n")
+    if binding is None:
+        return {"ok": False, "reason": "dry_hero_missing", "article_hash": h}
+    return {"article_hash": h, "hero_binding": binding}
+
+
+DRY = dict(REAL)
+DRY.update({"pick": dry_pick, "pre_review_gate": dry_gate, "package_gate": dry_package_gate,
+            "preview": dry_generic, "hero_image": dry_hero_image, "hero_gate": dry_hero_gate})
