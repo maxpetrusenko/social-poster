@@ -1,0 +1,16 @@
+{
+  "_doc": "intake stage settings. No model runs here. The fetch reuses what the weekly Hermes cron already uses: yt-dlp for captions (the recipe in the medium-article-from-source skill, references/youtube-source-capture.md, narrowed to one language because --sub-langs 'en.*' is rate limited) and that skill's vtt2md.py for the transcript text; nothing in this repo fetches or converts captions itself. locate_roots = existing article workspaces searched read-only for a package of the same video id before any download (a package already holds the captured transcript). The first existing path of each candidate list is used. Gate numbers: min_transcript_words 300 (a 3 minute video is about 450 spoken words), words_per_second_range 0.4..7 (the Apple video, run A: 3.7; below the range means captions of another or a partial video, above means rolling-caption duplication), min_english_stopword_ratio 0.15 (English prose runs 0.25 to 0.45), languages = accepted metadata language prefixes.",
+  "fetch_timeout_s": 240,
+  "min_transcript_words": 300,
+  "words_per_second_range": [0.4, 7.0],
+  "min_english_stopword_ratio": 0.15,
+  "languages": ["en"],
+  "yt_dlp_candidates": ["yt-dlp", "/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"],
+  "vtt2md_candidates": [
+    "~/.hermes/skills/medium-article-from-source/scripts/vtt2md.py",
+    "~/.agent-fleet/skills/medium-article-from-source/scripts/vtt2md.py"
+  ],
+  "locate_roots": [
+    "~/Desktop/Projects/social-poster/data/article-workspace/articles"
+  ]
+}

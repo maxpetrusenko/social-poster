@@ -17,7 +17,7 @@ SCRIPTS = os.path.dirname(HERE)
 sys.path.insert(0, SCRIPTS)
 
 from article_orchestrator import bodies, hero, model_call, runner  # noqa: E402
-from article_orchestrator.test_orchestrator import clean_env, log_rows  # noqa: E402
+from article_orchestrator.test_orchestrator import clean_env, log_rows, seed_inputs  # noqa: E402
 
 BRIEF = {"headline": "Who holds the pen", "sub": "", "image_prompt": "A quiet desk, no text.",
          "caption": "A closed ledger and a pen, drawn for this article"}
@@ -686,6 +686,7 @@ class BindingRule(StageWiring):
         hero.write_hero(self.pkg, hero.ok("claude_post_media", raw, "m", "r"), BRIEF)  # a hero, never gated
         g = self.graph_without_hero_gate()
         runner.validate_graph(g)
+        seed_inputs(self.pkg, g)
         r = runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only="pre_review_gate")
         self.assertEqual(r.run()["status"], "ok")
         res = runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only="judge").run()
@@ -696,6 +697,7 @@ class BindingRule(StageWiring):
         with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
             fh.write("text\n")
         g = self.graph_without_hero_gate()
+        seed_inputs(self.pkg, g)
         for only in ("pre_review_gate", "feedback"):
             self.assertEqual(runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only=only).run()["status"], "ok")
 

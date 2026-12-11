@@ -1,0 +1,38 @@
+{
+  "_doc": "research stage settings. Chain order = file order: Gemini Deep Research through the signed-in web app first, then the fleet research CLIs. research_cap_seconds is one monotonic budget for the whole stage, enforced by the orchestrator (rx has only a 120 s per-route limit and no global cap). 720 s is just above the slowest research phase measured in the Hermes baseline (run A, 2026-12-07: 677 s; run B, 2026-11-23: 332 s; docs and scratchpad baseline.md), so the capped stage is never slower than the old agent run on its slow day and a Deep Research timeout still leaves the fallback about the length of run B. share = the most of the cap one provider may use (Deep Research 0.6 of 720 s = 432 s), so the fallback always has at least 288 s left; a provider after it gets whatever is left. gate = the research_sources gate, numbers taken from the stricter of the two owner documents: the Hermes cron prompt asks for 20 opened unique external sources with a class mix (2 X, 2 Reddit, 2 LinkedIn, 4 forums, 5 official, 5 independent: at least 6 distinct hosts), the V6 framework in medium-automation/FRAMEWORK.md sets no quota at all ('source count is not a quality target') and asks for independent corroboration. Default = 20 sources and 8 distinct domains. OPEN OWNER DECISION: keep the 20-source quota, or follow V6 and drop it. The class mix is not checked by the gate (the sources carry a platform, not a class). The fleet fallback reaches HN, Reddit, GitHub and the pages those link to; X works only through bird on the pro machine, so it is not in the route list.",
+  "research_cap_seconds": 720,
+  "min_attempt_seconds": 5,
+  "cleanup_reserve_seconds": 6,
+  "gate": {"min_sources": 20, "min_domains": 8, "min_quote_chars": 20},
+  "providers": [
+    {
+      "name": "gemini_deep_research",
+      "adapter": "gemini_deep_research",
+      "enabled": true,
+      "share": 0.6,
+      "lane": "general",
+      "allowed_ports": [9341],
+      "app_url": "https://gemini.google.com/app",
+      "poll_seconds": 15,
+      "command_timeout_seconds": 45,
+      "prompt_max_chars": 3500,
+      "note": "Signed-in check proven (signed out on 2026-12-11: unavailable, falls through). Submit, wait and export steps behind it are UNPROVEN: the lane has no Google session. Never logs in, fills credentials or accepts consent."
+    },
+    {
+      "name": "fleet_research",
+      "adapter": "fleet_research",
+      "enabled": true,
+      "share": null,
+      "mode": "standard",
+      "queries_per_platform": 3,
+      "per_call_timeout_seconds": 120,
+      "parallel": 4,
+      "routes": [
+        {"platform": "hn", "args": ["hn", "search", "{q}", "-n", "20"]},
+        {"platform": "reddit", "args": ["reddit", "search", "--q", "{q}", "-n", "20"]},
+        {"platform": "github", "args": ["github", "search", "issues", "{q}", "-n", "10"]}
+      ],
+      "expand_links": {"enabled": true, "max": 16, "parallel": 4}
+    }
+  ]
+}

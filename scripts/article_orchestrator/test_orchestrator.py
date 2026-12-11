@@ -57,6 +57,14 @@ def log_rows(pkg):
         return [json.loads(l) for l in fh if l.strip()]
 
 
+def seed_inputs(pkg, graph=None, **kw):
+    """Run pick, intake, research and research_gate (dry bodies, so the real intake and research_sources gates run on fake
+    files) so that a test of a later stage starts from a package whose inputs gates are ok."""
+    for sid in ("pick", "intake", "research", "research_gate"):
+        r = runner.Runner(pkg, graph=graph or default_graph(), dry_run=True, shadow=True, only=sid, **kw)
+        assert r.run()["status"] == "ok", sid
+
+
 class TmpCase(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="orch-test-")
@@ -77,14 +85,16 @@ class GraphValidation(unittest.TestCase):
     def test_default_graph_is_valid_and_has_the_declared_shape(self):
         g = default_graph()
         runner.validate_graph(g, model_call.load_roles())
-        self.assertEqual(list(g["stages"]), ["pick", "intake", "research", "hero_brief", "strategy_brief", "write_v1",
+        self.assertEqual(list(g["stages"]), ["pick", "intake", "research", "research_gate", "strategy_brief", "hero_brief", "write_v1",
                                              "pre_review_gate", "gate_fix", "hero_image", "hero_gate", "rubric_before",
                                              "feedback", "revise", "links_retained", "link_fix", "judge", "pairwise_ab",
                                              "pairwise_ba", "judge_round", "verify_score", "package_gate", "preview"])
         st = g["stages"]
-        for sid in ("intake", "research"):
-            self.assertEqual(st[sid]["needs"], ["pick"])
-        self.assertEqual(st["hero_brief"]["needs"], ["write_v1"])  # the brief and caption come from the article
+        self.assertEqual(st["intake"]["needs"], ["pick"])
+        self.assertEqual(st["research"]["needs"], ["intake"])  # the question is the title and the claims of the transcript
+        self.assertEqual(st["research_gate"]["needs"], ["research"])
+        self.assertEqual(st["strategy_brief"]["needs"], ["intake", "research_gate"])  # only gated research reaches a model
+        self.assertEqual(st["hero_brief"]["needs"], ["strategy_brief"])  # from brief.yaml: runs beside write_v1
         self.assertEqual(st["hero_gate"]["needs"], ["hero_image"])
         for sid in ("rubric_before", "feedback"):  # no model review before both gates; the two do not depend on each other
             self.assertEqual(st[sid]["needs"], ["pre_review_gate", "hero_gate"])
@@ -129,21 +139,22 @@ class Parallel(TmpCase):
         print("\nparallel overlap: wall %.3f s for 3x0.5 s stages, latest start %.3f s before earliest end"
               % (wall, min(ends) - max(starts)))
 
-    def test_default_graph_runs_intake_and_research_together(self):
+    def test_default_graph_runs_hero_brief_beside_write_v1(self):
         g = default_graph()
-        for sid in ("intake", "research"):
+        for sid in ("hero_brief", "write_v1"):
             g["stages"][sid]["cmd"] = ["sh", "-c", "sleep 0.4"]
             g["stages"][sid]["kind"] = "code"
             g["stages"][sid].pop("role", None)
             g["stages"][sid]["outputs"] = []
-        g["stages"]["strategy_brief"]["needs"] = ["intake", "research"]
+        g["stages"]["pre_review_gate"]["needs"] = ["write_v1", "hero_brief"]
         r = self.dry(g)
-        t0 = time.monotonic()
         r.run()
         rows = {x["stage"]: x for x in log_rows(self.pkg)}
-        self.assertLess(max(PARSE(rows[s]["start"]) for s in ("intake", "research")),
-                        min(PARSE(rows[s]["end"]) for s in ("intake", "research")))
-        self.assertGreaterEqual(PARSE(rows["intake"]["start"]), PARSE(rows["pick"]["end"]) - 0.001)
+        self.assertLess(max(PARSE(rows[s]["start"]) for s in ("hero_brief", "write_v1")),
+                        min(PARSE(rows[s]["end"]) for s in ("hero_brief", "write_v1")))
+        self.assertGreaterEqual(PARSE(rows["hero_brief"]["start"]), PARSE(rows["strategy_brief"]["end"]) - 0.001)
+        self.assertGreaterEqual(PARSE(rows["write_v1"]["start"]), PARSE(rows["strategy_brief"]["end"]) - 0.001)
+        self.assertGreaterEqual(PARSE(rows["research"]["start"]), PARSE(rows["intake"]["end"]) - 0.001)
 
 
 class Timeouts(TmpCase):
@@ -255,6 +266,7 @@ class GateRule(TmpCase):
     def test_only_judge_without_a_gate_row_is_refused_and_stale_hash_is_refused(self):
         with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
             fh.write("text\n")
+        seed_inputs(self.pkg)
         r = self.dry(only="feedback")
         self.assertEqual(r.run()["status"], "failed")
         self.assertIn("review_blocked_by_gate", log_rows(self.pkg)[-1]["reason"])
@@ -491,7 +503,7 @@ class LogAndDryRun(TmpCase):
             else:
                 self.assertEqual(set(x["usage"]), {"input", "output", "cache_read", "cache_creation"})
         ran = {x["stage"] for x in rows}
-        self.assertEqual(ran, {"pick", "intake", "research", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
+        self.assertEqual(ran, {"pick", "intake", "research", "research_gate", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
                                "rubric_before", "feedback", "revise", "links_retained", "judge", "pairwise_ab", "pairwise_ba",
                                "judge_round", "hero_image", "hero_gate", "verify_score", "package_gate"})
         model_rows = [x for x in rows if x["stage"] in ("write_v1", "judge", "verify_score")]
@@ -519,13 +531,13 @@ class LogAndDryRun(TmpCase):
         self.assertGreaterEqual(PARSE(rows["judge"]["start"]), PARSE(rows["hero_gate"]["end"]) - 0.001)
 
     def test_real_mode_unfilled_stage_fails_not_configured(self):
-        g = {"stages": {"intake": stage(), "research": stage(["intake"])}}
+        g = {"stages": {"verify_score": stage(), "package_gate": stage(["verify_score"])}}
         r = runner.Runner(self.pkg, graph=g)
         summary = r.run()
         self.assertEqual(summary["status"], "failed")
         row = log_rows(self.pkg)[0]
-        self.assertEqual((row["stage"], row["status"], row["reason"]), ("intake", "failed", "not_configured"))
-        self.assertNotIn("research", [x["stage"] for x in log_rows(self.pkg)])
+        self.assertEqual((row["stage"], row["status"], row["reason"]), ("verify_score", "failed", "not_configured"))
+        self.assertNotIn("package_gate", [x["stage"] for x in log_rows(self.pkg)])
 
     def test_cli_dry_run_and_shadow_root_guard(self):
         out = subprocess.run([sys.executable, os.path.join(SCRIPTS, "run-article-orchestrator.py"), "--article-id", "demo", "--dry-run"],
@@ -692,6 +704,7 @@ class TimeoutHardening(TmpCase):
 class RepairCap(TmpCase):
     def test_only_gate_fix_respects_the_two_run_cap(self):
         put(os.path.join(self.pkg, "article-v1.md"), LONG)
+        seed_inputs(self.pkg)
         statuses = []
         for _ in range(4):
             r = self.dry(only="gate_fix")

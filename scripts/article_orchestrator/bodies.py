@@ -12,12 +12,15 @@ import shutil
 import time
 
 try:
-    from . import hero, model_call
+    from . import hero, intake as intake_mod, model_call, research as research_mod
 except ImportError:  # pragma: no cover
     import hero
+    import intake as intake_mod
     import model_call
+    import research as research_mod
 
 HERO_WRITE_RESERVE_S = 5.0  # budget kept back from the hero chain for writing the files
+RESEARCH_WRITE_RESERVE_S = 5.0  # budget kept back from the research chain for writing sources.json
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 
@@ -118,6 +121,91 @@ def pick(ctx):
     return {"exit_code": rc, "stderr": err}
 
 
+def intake(ctx):
+    """Transcript and metadata of the picked video (located read-only or fetched with yt-dlp), then the intake gate. No model.
+    The stage is ok only when the gate is; its row carries the sha256 binding the runner checks before any model call."""
+    try:
+        cfg = intake_mod.load_config(ctx.runner.intake_config)
+    except (OSError, ValueError, KeyError) as ex:
+        return {"ok": False, "reason": "intake_config_unreadable: %s" % ex}
+    res = intake_mod.run_intake(ctx.pkg, cfg, ctx.deadline - time.monotonic(), run=ctx.runner.intake_run)
+    rep = res.get("report") or {}
+    if not res["ok"]:
+        return {"ok": False, "reason": res["reason"], "extra": {"failed": rep.get("failed"), "checks": rep.get("checks")}}
+    return {"extra": dict(res["binding"], video_id=rep.get("videoId"), transcript_words=rep.get("transcriptWords"),
+                          source=res["source"])}
+
+
+def _log_provider_attempt(ctx, rec):
+    status = {"ok": "ok", "timeout": "timeout"}.get(rec["status"], "failed")
+    reason = None if rec["status"] == "ok" else ("%s:%s %s" % (rec["status"], rec["reason"], rec["detail"]))[:300]
+    ctx.rows.append(status)
+    ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(), seconds=rec["seconds"],
+                       status=status, provider=rec["provider"], reason=reason, input_hash=getattr(ctx, "input_hash", None),
+                       extra={k: rec[k] for k in ("status", "reason", "budget_seconds", "sources_returned", "sources_added",
+                                                   "partial", "extra")})
+
+
+def research(ctx):
+    """Provider chain (research_providers.json order) under one cap: Gemini Deep Research (signed-in web app, allowed lane),
+    then the fleet research CLIs. Writes research/sources.json (+ the batch1.json mirror) with whatever was collected, also
+    when partial; the research_gate stage decides whether that is enough. One row per provider tried (status, reason,
+    seconds, budget) and a last row with the cap, the seconds used and whether the result is partial."""
+    try:
+        cfg = research_mod.load_config(ctx.runner.research_config)
+    except (OSError, ValueError, research_mod.ResearchConfigError) as ex:
+        return {"ok": False, "reason": "research_config_unreadable: %s" % ex}
+    t0 = time.monotonic()
+    req = research_mod.build_request(ctx.pkg)
+    if not req["title"]:
+        return {"ok": False, "reason": "no_topic: intake metadata has no title"}
+    write(ctx, research_mod.QUESTION_REL, json.dumps(req, indent=2) + "\n")
+    cap = min(float(cfg["research_cap_seconds"]), ctx.deadline - time.monotonic() - RESEARCH_WRITE_RESERVE_S)
+    work = ctx.path(research_mod.WORK_REL)
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    try:
+        adapters = ctx.runner.research_adapters(cfg) or research_mod.build_adapters(cfg)
+        chain = research_mod.run_chain(cfg, req, work, cap, adapters, clock=ctx.runner.clock,
+                                       on_attempt=lambda rec: _log_provider_attempt(ctx, rec))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    doc = research_mod.sources_document(req, chain)
+    summary = {"cap_seconds": cap, "seconds_used": chain["seconds"], "partial": chain["partial"], "sufficient": chain["sufficient"],
+               "sources": len(doc["sources"]), "domains": len({s["domain"] for s in doc["sources"]}),
+               "rejected": len(chain["rejected"]),
+               "providers": [{k: a[k] for k in ("provider", "status", "reason", "seconds", "budget_seconds")} for a in chain["attempts"]]}
+    if not doc["sources"]:
+        ctx.rows.append("failed")
+        ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(),
+                           seconds=round(time.monotonic() - t0, 3), status="failed", reason="research_no_sources",
+                           input_hash=getattr(ctx, "input_hash", None), extra=summary)
+        return {"ok": False, "reason": "research_no_sources: " + "; ".join(
+            "%s=%s:%s" % (a["provider"], a["status"], a["reason"]) for a in chain["attempts"]), "extra": summary}
+    research_mod.write_sources(ctx.pkg, doc)
+    ctx.rows.append("ok")
+    ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(),
+                       seconds=round(time.monotonic() - t0, 3), status="ok", input_hash=getattr(ctx, "input_hash", None),
+                       extra=summary)
+    return {"extra": summary}
+
+
+def research_gate(ctx):
+    """Deterministic research_sources gate on research/sources.json: enough distinct sources and domains, every source with
+    a valid http(s) item URL, title, fetched_at and a verbatim quote, no duplicate canonical URL, no search or listing URL.
+    Bound to the sha256 of the sources file (report and stage-log row)."""
+    try:
+        cfg = research_mod.load_config(ctx.runner.research_config)
+    except (OSError, ValueError, research_mod.ResearchConfigError) as ex:
+        return {"ok": False, "reason": "research_config_unreadable: %s" % ex}
+    rep = research_mod.gate_package(ctx.pkg, cfg)
+    extra = {"sources_sha256": rep["sourcesSha256"], "reasons": rep["reasons"], "counts": rep.get("counts"),
+             "partial": rep.get("partial")}
+    if not rep["ok"]:
+        return {"ok": False, "reason": "research_sources_failed: " + ", ".join(rep["reasons"]), "extra": extra}
+    return {"extra": extra}
+
+
 def _node_gate(ctx, extra_args, report_rel):
     argv = ["node", os.path.join(REPO, "scripts/verify-article-package.mjs")] + extra_args + [ctx.pkg]
     rc, out, err = ctx.run(argv, cwd=REPO)
@@ -155,10 +243,9 @@ def preview(ctx):
 # ------------------------------------------------------------- model stages
 
 def strategy_brief(ctx):
-    research = "\n\n".join("--- %s ---\n%s" % (rel, read(ctx, rel))
-                           for rel in sorted(os.path.relpath(p, ctx.pkg) for p in glob.glob(ctx.path("research/batch*.json"))))
+    # only the gated sources file: strategy never reads research files the research_sources gate did not bind
     prompt = fill(prompt_for(ctx), metadata=read(ctx, "sources/youtube/metadata.json"),
-                  source_text=source_text(ctx), research=research)
+                  source_text=source_text(ctx), research=research_mod.sources_prompt_text(ctx.pkg))
     res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("strategy_brief", FAKE_STRATEGY))
     parts = re.split(r"^=== (brief\.yaml|claim-ledger\.yaml) ===\s*$", res.text, flags=re.M)
     docs = {parts[i]: parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)}
@@ -171,12 +258,38 @@ def strategy_brief(ctx):
 
 def write_v1(ctx):
     prompt = fill(prompt_for(ctx), brief=read(ctx, "brief.yaml"), claim_ledger=read(ctx, "claim-ledger.yaml"),
-                  metadata=read(ctx, "sources/youtube/metadata.json"), source_text=source_text(ctx))
+                  metadata=read(ctx, "sources/youtube/metadata.json"), source_text=source_text(ctx),
+                  sources=research_mod.sources_prompt_text(ctx.pkg))
     res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("write_v1", FAKE_ARTICLE))
     if res.text.lstrip().startswith("BLOCKER:"):
         return {"ok": False, "reason": "writer_blocker: " + res.text.strip()[:200]}
-    write(ctx, "article-v1.md", strip_fence(res.text))
+    text = strip_fence(res.text)
+    bad = check_cited_sources(ctx, text)
+    if bad:
+        write(ctx, "evals/write-v1-rejected.md", text)  # kept for the human, never taken for the article
+        return {"ok": False, "reason": "invented_sources: %d link(s) not in the gated sources: %s" % (
+            len(bad), ", ".join(b["url"] for b in bad[:5])), "extra": {"added_links": bad}}
+    write(ctx, "article-v1.md", text)
     return {"model": res}
+
+
+def check_cited_sources(ctx, text):
+    """Post-write deterministic check: every link a reader sees in the draft must be a gated source (or the video's own
+    page). Uses the same reader-visible link logic as the links_retained gate (judge_harness.check_links_retained with an
+    empty earlier text, so every link counts as added unless the allowed list names it). Returns the added links, [] when ok;
+    writes evals/sources-cited.json either way."""
+    try:
+        from . import rounds as rounds_mod  # lazy: rounds imports this module
+    except ImportError:  # pragma: no cover
+        import rounds as rounds_mod
+    jh, _ = rounds_mod.harness()
+    allowed = research_mod.allowed_source_urls(ctx.pkg)
+    added = jh.check_links_retained("", text, allowed)["added"]
+    binding = research_mod.gate_binding(ctx.pkg) or {}
+    write(ctx, "evals/sources-cited.json", json.dumps(
+        {"ok": not added, "sourcesSha256": binding.get("sources_sha256"), "allowed": len(allowed),
+         "articleSha256": sha256_bytes(text.encode("utf-8")), "added_links": added}, indent=2) + "\n")
+    return added
 
 
 def gate_fix(ctx):
@@ -203,10 +316,11 @@ def raise_malformed(msg):
 
 
 def hero_brief(ctx):
-    name, _ = current_article(ctx.pkg)
-    if not name:
-        return {"ok": False, "reason": "no_article_for_hero_brief"}
-    prompt = fill(prompt_for(ctx), article=read(ctx, name))
+    brief = read(ctx, "brief.yaml")
+    if not brief.strip():
+        return {"ok": False, "reason": "no_brief_for_hero_brief"}
+    # from the strategy brief, not the article, so it runs beside write_v1 instead of after it
+    prompt = fill(prompt_for(ctx), brief=brief, claim_ledger=read(ctx, "claim-ledger.yaml"))
     res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("hero_brief", FAKE_HERO_BRIEF))
     try:
         brief = hero.parse_brief(res.text)
@@ -308,10 +422,11 @@ def hero_gate(ctx):
     return res
 
 
-REAL = {"pick": pick, "pre_review_gate": pre_review_gate, "package_gate": package_gate, "preview": preview,
+REAL = {"pick": pick, "intake": intake, "research": research, "research_gate": research_gate,
+        "pre_review_gate": pre_review_gate, "package_gate": package_gate, "preview": preview,
         "write_v1": write_v1, "strategy_brief": strategy_brief, "gate_fix": gate_fix, "hero_brief": hero_brief,
         "hero_image": hero_image, "hero_gate": hero_gate}
-NOT_CONFIGURED = ("intake", "research", "judge", "revise", "verify_score")
+NOT_CONFIGURED = ("judge", "revise", "verify_score")
 
 
 # ------------------------------------------------------------- dry run
@@ -399,6 +514,41 @@ def dry_hero_gate(ctx):
     return {"article_hash": h, "hero_binding": binding}
 
 
+DRY_TRANSCRIPT_SENTENCE = ("The city kept the ledger in a locked drawer and the drawer was the story that the whole office "
+                           "knew about but nobody in the building had ever seen the numbers move. ")
+
+
+def dry_intake(ctx):
+    """Offline: a fake transcript and metadata for the fake pick, then the real intake gate over them."""
+    vid = intake_mod.read_pick(ctx.pkg)
+    words = DRY_TRANSCRIPT_SENTENCE * 12
+    text = "# Transcript\n\nSource: Dry run video\nURL: https://www.youtube.com/watch?v=%s\nvideoId: %s\n\n[00:00] %s\n" % (vid, vid, words)
+    meta = {"id": vid, "title": "Dry run video", "channel": "dry", "upload_date": "20260101", "duration": 200, "language": "en",
+            "webpage_url": "https://www.youtube.com/watch?v=%s" % vid, "description": "", "caption_type": "", "intake_source": "dry_run"}
+    intake_mod._write_atomic(ctx.path(intake_mod.TRANSCRIPT_REL), text)
+    intake_mod._write_atomic(ctx.path(intake_mod.METADATA_REL), json.dumps(meta, indent=2) + "\n")
+    rep = intake_mod.gate(ctx.pkg, intake_mod.load_config(ctx.runner.intake_config), vid)
+    intake_mod.write_gate(ctx.pkg, rep)
+    if not rep["ok"]:
+        return {"ok": False, "reason": "intake_gate_failed: " + ", ".join(rep["failed"])}
+    return {"extra": dict(intake_mod.binding(ctx.pkg), video_id=vid, transcript_words=rep["transcriptWords"], source="dry_run")}
+
+
+def dry_research(ctx):
+    """Offline: as many fake https sources, over as many fake domains, as the gate config asks for, so the real gate passes."""
+    cfg = research_mod.load_config(ctx.runner.research_config)
+    g = cfg["gate"]
+    now = research_mod.now_iso()
+    n, d = g["min_sources"], g["min_domains"]
+    srcs = [{"url": "https://dry%d.invalid/item/%d" % (i % d, i), "title": "Dry source %d" % i, "fetched_at": now,
+             "quote": "A fake verbatim extract for dry source number %d." % i, "provider": "dry_run", "platform": "web"} for i in range(n)]
+    req = {"question": "dry run", "queries": ["dry run"]}
+    chain = {"sources": srcs, "rejected": [], "attempts": [], "partial": False, "sufficient": True, "seconds": 0.0,
+             "cap": cfg["research_cap_seconds"]}
+    research_mod.write_sources(ctx.pkg, research_mod.sources_document(req, chain))
+    return {"dry_placeholder": True}
+
+
 DRY = dict(REAL)
-DRY.update({"pick": dry_pick, "pre_review_gate": dry_gate, "package_gate": dry_package_gate,
+DRY.update({"pick": dry_pick, "intake": dry_intake, "research": dry_research, "pre_review_gate": dry_gate, "package_gate": dry_package_gate,
             "preview": dry_generic, "hero_image": dry_hero_image, "hero_gate": dry_hero_gate})
