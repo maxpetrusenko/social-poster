@@ -291,7 +291,8 @@ class Runner(object):
                "exit_code": f.get("exit_code"),
                "stderr_tail_path": self._stderr_path(sid, invocation, attempt, f.get("stderr")),
                "input_hash": f.get("input_hash"), "article_hash": f.get("article_hash") or self.article_hash(),
-               "reason": f.get("reason"), "independence": (self.independence or {}).get("independence"),
+               "reason": f.get("reason"), "hero_binding": f.get("hero_binding"), "dry_run": bool(self.dry_run),
+               "independence": (self.independence or {}).get("independence"),
                "independence_reason": (self.independence or {}).get("reason") if self.degraded else None}
         if row["status"] not in STATUSES:
             raise ValueError("bad status %s" % row["status"])
@@ -324,12 +325,22 @@ class Runner(object):
             last = rows[-1].get("status") if rows else "no row"
             raise GateRefused("stage %s refused: newest %s row for article hash %s is %s"
                               % (sid, GATE_STAGE, h[:12], last))
-        if HERO_GATE_STAGE in self.stages:
-            hrows = [r for r in self.read_log() if r.get("stage") == HERO_GATE_STAGE and r.get("article_hash") == h]
+        if self.hero_required():
+            cur = hero.hero_binding(self.pkg)
+            hrows = [r for r in self.read_log() if r.get("stage") == HERO_GATE_STAGE and r.get("article_hash") == h
+                     and (not r.get("dry_run") or self.dry_run)]
             if not hrows or hrows[-1].get("status") not in ("ok", "skipped_resume"):
                 last = hrows[-1].get("status") if hrows else "no row"
                 raise GateRefused("stage %s refused: newest %s row for article hash %s is %s"
                                   % (sid, HERO_GATE_STAGE, h[:12], last))
+            if cur is None or hrows[-1].get("hero_binding") != cur:
+                raise GateRefused("stage %s refused: the %s row does not match the hero image and sidecar on disk "
+                                  "(image swapped, sidecar edited or row predates the binding)" % (sid, HERO_GATE_STAGE))
+
+    def hero_required(self):
+        """Unconditional once a hero exists: the graph has a hero stage, or the package holds a hero sidecar or image.
+        A graph without a hero_gate stage then has no row that can satisfy it, so a gated stage is refused (fail closed)."""
+        return bool({"hero_image", HERO_GATE_STAGE} & set(self.stages)) or hero.hero_present(self.pkg)
 
     def hero_adapters(self, cfg):
         """Adapters for the hero chain: the real ones, or a test double list of (config entry, adapter)."""
@@ -381,6 +392,8 @@ class Runner(object):
                             # stage upstream of it counts as its input
                             raw = hero.strip_hero(raw.decode("utf-8", "replace")).encode("utf-8")
                         files[os.path.relpath(p, self.pkg)] = hashlib.sha256(raw).hexdigest()
+            if d == HERO_GATE_STAGE:
+                files["_hero_binding"] = hero.hero_binding(self.pkg)  # the image bytes, not only the sidecar's claim
             parts["deps"][d] = files
         if s.get("prompt"):
             try:
@@ -390,7 +403,9 @@ class Runner(object):
                 parts["prompt"] = None
         if s["kind"] == "model":
             parts["role"] = self.roles["roles"].get(s.get("role"))
-        if sid in (GATE_STAGE, "package_gate"):
+        if sid == HERO_GATE_STAGE:
+            parts["hero"] = hero.hero_binding(self.pkg)
+        if sid in (GATE_STAGE, "package_gate", HERO_GATE_STAGE):
             parts["article"] = self.article_hash()
         return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
 
@@ -401,7 +416,8 @@ class Runner(object):
     def resumable(self, sid, ihash):
         if not self.resume or self.stages[sid].get("trigger") or self.stages[sid].get("fallback_only"):
             return None
-        rows = [r for r in self.read_log() if r.get("stage") == sid and r.get("status") in ("ok", "fallback_used", "skipped_resume")]
+        rows = [r for r in self.read_log() if r.get("stage") == sid and r.get("status") in ("ok", "fallback_used", "skipped_resume")
+                and (not r.get("dry_run") or self.dry_run)]
         if rows and rows[-1].get("input_hash") == ihash and self.stages[sid].get("outputs") and self.outputs_exist(sid):
             return rows[-1]
         return None
@@ -476,7 +492,7 @@ class Runner(object):
                          exit_code=res.get("exit_code", 124 if status == "timeout" else None),
                          stderr=res.get("stderr") or (getattr(exc, "stderr", "") if exc else "") or (str(exc) if exc and status == "failed" else ""),
                          reason=reason, input_hash=ihash,
-                         article_hash=res.get("article_hash"))
+                         article_hash=res.get("article_hash"), hero_binding=res.get("hero_binding"))
         elif ctx.rows and status == "ok":
             pass
         return {"status": status, "reason": reason, "ctx": ctx, "res": res, "article_hash": res.get("article_hash")}
@@ -524,6 +540,7 @@ class Runner(object):
             now = model_call.now_iso()
             self.log_row(sid, invocation, start=now, end=now, seconds=0.0, status="skipped_resume",
                          provider=hit.get("provider"), model=hit.get("model"), family=hit.get("family"),
+                         hero_binding=hit.get("hero_binding"),
                          input_hash=ihash, article_hash=hit.get("article_hash"), reason="outputs exist, input hash matches")
             return {"status": "ok", "reason": "skipped_resume"}
         body = self.body_for(sid)

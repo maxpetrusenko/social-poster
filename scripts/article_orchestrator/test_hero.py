@@ -2,10 +2,12 @@
 the wiring that keeps model review behind the hero gate. No network, no model call, no paid API."""
 import json
 import os
+import copy
 import shutil
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -321,6 +323,230 @@ class StageWiring(unittest.TestCase):
         with self.assertRaises(runner.GateRefused) as cm:
             r.assert_review_allowed("judge")
         self.assertIn("hero_gate", str(cm.exception))
+
+
+class Timeouts(unittest.TestCase):
+    """A provider that spawns a child and sleeps: the group is killed, the budget is shared, nothing runs after it."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="hero-to-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def script(self, name, body):
+        p = os.path.join(self.tmp, name)
+        with open(p, "w") as fh:
+            fh.write("#!/bin/sh\n" + body)
+        os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+        return p
+
+    def adapter(self, name, cmd):
+        cfg = {"name": name, "cmd": cmd}
+        return hero.ExecImageAdapter(cfg, name, "m", "r")
+
+    def alive(self, pid):
+        for _ in range(40):  # an orphan is reaped by init a moment after SIGKILL
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False
+            time.sleep(0.05)
+        return True
+
+    def test_timeout_kills_the_providers_child_processes(self):
+        pidfile = os.path.join(self.tmp, "child.pid")
+        cli = self.script("slow", 'sleep 60 &\necho $! > "%s"\nsleep 60\n' % pidfile)
+        t0 = time.monotonic()
+        r = self.adapter("gpt_codex_imagegen", [cli, "{out}"]).generate(BRIEF, os.path.join(self.tmp, "o"), 1.5)
+        self.assertEqual(r.status, "error")
+        self.assertIn("timeout", r.detail)
+        self.assertLess(time.monotonic() - t0, 6)
+        with open(pidfile) as fh:
+            pid = int(fh.read().strip())
+        self.assertFalse(self.alive(pid), "the provider's child process survived the timeout")
+
+    def test_the_chain_shares_one_deadline(self):
+        started = []
+        a = self.adapter("gemini_antigravity", [self.script("a", 'echo a >> "%s"\nsleep 60\n' % os.path.join(self.tmp, "started")), "{out}"])
+        seen = []
+
+        class Spy(object):
+            name = "claude_post_media"
+
+            def generate(self, brief, out_dir, deadline_s):
+                seen.append(deadline_s)
+                return hero.error(self.name, "spy")
+        t0 = time.monotonic()
+        res, attempts = hero.run_chain({"providers": []}, BRIEF, os.path.join(self.tmp, "o"), 2.5,
+                                       adapters=pairs(a, Spy()))
+        self.assertIsNone(res)
+        self.assertLess(time.monotonic() - t0, 2.5 + 3.5)  # budget plus one kill grace, never two full deadlines
+        self.assertEqual(attempts[0]["status"], "error")
+        self.assertTrue(not seen or seen[0] < 1.5, "second provider was given a fresh full deadline: %s" % seen)
+        if not seen:
+            self.assertIn("deadline", attempts[1]["detail"])
+
+    def test_no_file_is_kept_after_the_stage_deadline(self):
+        pkg = os.path.join(self.tmp, "pkg")
+        os.makedirs(pkg)
+        with open(os.path.join(pkg, "article-v1.md"), "w") as fh:
+            fh.write("# T\n\nBody.\n")
+        os.makedirs(os.path.join(pkg, "assets"))
+        with open(os.path.join(pkg, "assets", "hero-brief.json"), "w") as fh:
+            json.dump(BRIEF, fh)
+
+        class Late(FakeAdapter):
+            def generate(self, brief, out_dir, deadline_s):
+                time.sleep(2.5)  # ignores its budget and answers ok after the stage deadline
+                return FakeAdapter.generate(self, brief, out_dir, deadline_s)
+        g = copy.deepcopy(runner.load_graph())
+        g["stages"]["hero_image"]["timeout_s"] = 2
+        with clean_env(), mock.patch.object(bodies, "HERO_WRITE_RESERVE_S", 0.0):
+            r = runner.Runner(pkg, graph=g, dry_run=True, shadow=True, only="hero_image",
+                              hero_adapters=lambda cfg: pairs(Late("claude_post_media")),
+                              body_overrides={"hero_image": bodies.hero_image})
+            r.run()
+        for rel in ("assets/hero.png", "assets/hero.jpg", "assets/hero.json"):
+            self.assertFalse(os.path.exists(os.path.join(pkg, rel)), rel)
+        self.assertFalse(os.path.exists(os.path.join(pkg, "assets", ".hero-work")))
+        with open(os.path.join(pkg, "article-v1.md")) as fh:
+            self.assertNotIn("assets/hero", fh.read())
+        self.assertIn([x["status"] for x in log_rows(pkg) if x["stage"] == "hero_image"][-1], ("failed", "timeout"))
+
+
+class Hardening(unittest.TestCase):
+    def test_allow_env_is_validated_like_the_other_providers(self):
+        path = os.path.join(tempfile.mkdtemp(prefix="hero-env-"), "c.json")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), True)
+        with open(path, "w") as fh:
+            json.dump({"providers": [{"name": "x", "adapter": "gpt_codex_imagegen", "allow_env": ["OPENAI_API_KEY"]}]}, fh)
+        with self.assertRaises(ValueError):
+            hero.load_config(path)
+        r = hero.ExecImageAdapter({"name": "x", "cmd": ["sh"], "allow_env": ["ANTHROPIC_API_KEY"]}, "x", "m", "r").generate(
+            BRIEF, tempfile.mkdtemp(prefix="hero-env2-"), 5)
+        self.assertEqual(r.status, "error")
+
+    def test_markdown_characters_in_the_brief_never_reach_the_alt_text_or_caption(self):
+        b = hero.parse_brief(json.dumps({**BRIEF, "headline": "Pen](http://evil) *now*\nline", "caption": "See [x](http://evil) and `code`"}))
+        for key in ("headline", "caption"):
+            self.assertNotRegex(b[key], r"[\[\]()*_`<>\n]")
+        side = {"file": "assets/hero.png", "headline": "A](http://evil) b\nc", "caption": "Cap. Image made with AI (X)."}
+        img = hero.insert_hero("# T\n\nBody.\n", side).split("\n")[2]
+        self.assertEqual(img, "![A http://evil b c](assets/hero.png)")
+        with self.assertRaises(hero.BriefError):
+            hero.parse_brief(json.dumps({**BRIEF, "headline": "[]()"}))
+
+    def test_binding_ignores_a_symlinked_image(self):
+        tmp = tempfile.mkdtemp(prefix="hero-bind-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        pkg = os.path.join(tmp, "pkg")
+        raw = os.path.join(tmp, "raw.png")
+        hero.write_png(raw, 1600, 900)
+        hero.write_hero(pkg, hero.ok("claude_post_media", raw, "m", "r"), BRIEF)
+        self.assertIsNotNone(hero.hero_binding(pkg))
+        os.remove(os.path.join(pkg, "assets", "hero.png"))
+        os.symlink(raw, os.path.join(pkg, "assets", "hero.png"))
+        self.assertIsNone(hero.hero_binding(pkg))
+
+
+class BindingRule(StageWiring):
+    """The hero gate row is bound to the image bytes; a graph without hero_gate cannot reach a gated stage."""
+
+    def full_run(self):
+        summary = self.runner(self.good_chain()).run()
+        self.assertEqual(summary["status"], "ok", summary)
+
+    def refused(self, r, text):
+        with self.assertRaises(runner.GateRefused) as cm:
+            r.assert_review_allowed("judge")
+        self.assertIn(text, str(cm.exception))
+
+    def test_image_swapped_after_the_gate_is_refused(self):
+        self.full_run()
+        r = runner.Runner(self.pkg, dry_run=True, shadow=True)
+        r.assert_review_allowed("judge")  # passes before the swap
+        hero.write_png(os.path.join(self.pkg, "assets", "hero.png"), 1600, 900, rgb=(1, 2, 3))
+        self.refused(r, "does not match")
+
+    def test_sidecar_edited_after_the_gate_is_refused(self):
+        self.full_run()
+        p = os.path.join(self.pkg, "assets", "hero.json")
+        side = jload(p)
+        side["model"] = "something else"
+        with open(p, "w") as fh:
+            json.dump(side, fh)
+        self.refused(runner.Runner(self.pkg, dry_run=True, shadow=True), "does not match")
+
+    def test_a_row_without_a_binding_is_stale(self):
+        self.full_run()
+        path = os.path.join(self.pkg, "evals", "stage-log.jsonl")
+        rows = log_rows(self.pkg)
+        with open(path, "w") as fh:
+            for x in rows:
+                if x["stage"] == "hero_gate":
+                    x["hero_binding"] = None
+                fh.write(json.dumps(x) + "\n")
+        self.refused(runner.Runner(self.pkg, dry_run=True, shadow=True), "does not match")
+
+    def test_resume_after_an_image_swap_reruns_the_gate_and_does_not_reach_judge(self):
+        self.full_run()
+        before = len([x for x in log_rows(self.pkg) if x["stage"] == "judge"])
+        hero.write_png(os.path.join(self.pkg, "assets", "hero.png"), 1600, 900, rgb=(9, 9, 9))
+        summary = self.runner(self.good_chain(), resume=True).run()
+        self.assertEqual(summary["status"], "failed", summary)
+        gate_rows = [x for x in log_rows(self.pkg) if x["stage"] == "hero_gate"]
+        self.assertNotEqual(gate_rows[-1]["status"], "skipped_resume")
+        self.assertEqual(gate_rows[-1]["status"], "failed")
+        self.assertEqual(len([x for x in log_rows(self.pkg) if x["stage"] == "judge"]), before)
+        self.assertIn("sha256_mismatch", jload(os.path.join(self.pkg, "evals", "hero-gate.json"))["reasons"])
+
+    def test_a_swapped_image_with_a_rewritten_sidecar_fails_the_stage_log_cross_check(self):
+        self.full_run()
+        side_path = os.path.join(self.pkg, "assets", "hero.json")
+        img = os.path.join(self.pkg, "assets", "hero.png")
+        hero.write_png(img, 1600, 900, rgb=(5, 6, 7))
+        side = jload(side_path)
+        side["sha256"] = hero.sha256_file(img)
+        with open(side_path, "w") as fh:
+            json.dump(side, fh)
+        rc = runner.Runner(self.pkg, dry_run=True, shadow=True, only="hero_gate",
+                           body_overrides={"hero_gate": bodies.hero_gate}).run()
+        self.assertEqual(rc["status"], "failed")
+        self.assertIn("image_not_in_stage_log", jload(os.path.join(self.pkg, "evals", "hero-gate.json"))["reasons"])
+
+    def graph_without_hero_gate(self):
+        g = copy.deepcopy(runner.load_graph())
+        for sid in ("hero_gate", "hero_image", "hero_brief"):
+            del g["stages"][sid]
+        g["stages"]["judge"]["needs"] = ["pre_review_gate"]
+        g["stages"]["package_gate"]["needs"] = ["verify_score"]
+        g["stages"]["revise"]["regate"] = ["pre_review_gate"]
+        return g
+
+    def test_a_graph_without_hero_gate_cannot_reach_judge_when_a_hero_is_present(self):
+        with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
+            fh.write("text\n")
+        raw = os.path.join(self.root, "raw.png")
+        hero.write_png(raw, 1600, 900)
+        hero.write_hero(self.pkg, hero.ok("claude_post_media", raw, "m", "r"), BRIEF)  # a hero, never gated
+        g = self.graph_without_hero_gate()
+        runner.validate_graph(g)
+        r = runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only="pre_review_gate")
+        self.assertEqual(r.run()["status"], "ok")
+        res = runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only="judge").run()
+        self.assertEqual(res["status"], "failed")
+        self.assertIn("hero_gate", log_rows(self.pkg)[-1]["reason"])
+
+    def test_a_graph_without_any_hero_stage_still_reviews_a_heroless_package(self):
+        with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
+            fh.write("text\n")
+        g = self.graph_without_hero_gate()
+        for only in ("pre_review_gate", "judge"):
+            self.assertEqual(runner.Runner(self.pkg, graph=g, dry_run=True, shadow=True, only=only).run()["status"], "ok")
+
+    def test_a_dry_run_hero_gate_row_does_not_satisfy_a_real_runner(self):
+        self.full_run()
+        real = runner.Runner(self.pkg, dry_run=False, shadow=True)
+        self.refused(real, "hero_gate")
 
 
 if __name__ == "__main__":

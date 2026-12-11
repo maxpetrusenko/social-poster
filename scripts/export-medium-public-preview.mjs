@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { checkHeroCaptionRights, loadPackage, readAssetFile } from "./lib/article-package-gate.mjs";
 
 const DEFAULT_SITE_ROOT = "/Users/maxpetrusenko/Desktop/Projects/maxpetrusenko.com/nextjs";
 const DEFAULT_PUBLIC_BASE_URL = "https://www.maxpetrusenko.com";
@@ -85,13 +86,16 @@ function imageSrcForPreview(src, assetBasePath = "") {
   return `${assetBasePath.replace(/\/$/, "")}/${src.replace(/^\.\//, "")}`;
 }
 
+// The figure and its rights caption come from the sidecar only after hero_caption_rights passes on the package as it is
+// now, so a standalone preview cannot publish a caption for an image the gate would reject.
 function readHeroSidecar(packageDir) {
-  try {
-    const side = JSON.parse(fs.readFileSync(path.join(packageDir, "assets", "hero.json"), "utf8"));
-    return side && typeof side.file === "string" && typeof side.caption === "string" && side.caption.trim() ? side : null;
-  } catch {
-    return null;
+  const check = checkHeroCaptionRights(loadPackage(packageDir), {});
+  if (check.notApplicable) return null;
+  if (!check.ok) {
+    throw new Error(`Refusing to export a hero figure: hero_caption_rights failed (${(check.reasons || []).join(", ")}).`);
   }
+  const side = JSON.parse(readAssetFile(packageDir, "assets/hero.json").buf.toString("utf8"));
+  return side && typeof side.file === "string" && typeof side.caption === "string" && side.caption.trim() ? side : null;
 }
 
 const stripEmphasis = (value) => value.replace(/[*_]/g, "").replace(/\s+/g, " ").trim();

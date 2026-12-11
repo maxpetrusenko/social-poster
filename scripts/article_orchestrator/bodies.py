@@ -17,6 +17,7 @@ except ImportError:  # pragma: no cover
     import hero
     import model_call
 
+HERO_WRITE_RESERVE_S = 5.0  # budget kept back from the hero chain for writing the files
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 
@@ -136,7 +137,11 @@ def pre_review_gate(ctx):
 
 
 def package_gate(ctx):
-    return _node_gate(ctx, [], "evals/gate-pass.json")
+    extra = []
+    if "hero_image" in ctx.runner.stages or "hero_gate" in ctx.runner.stages:
+        # a graph with a hero stage always needs the sidecar, and the stage log ties its provider and image to hero_image
+        extra = ["--require-hero", "--stage-log", ctx.runner.log_path]
+    return _node_gate(ctx, extra, "evals/gate-pass.json")
 
 
 def preview(ctx):
@@ -213,41 +218,92 @@ def hero_brief(ctx):
 
 def hero_image(ctx):
     """Provider chain (hero_providers.json order), sidecar, hero block in the article. The article hash changes,
-    so stages.json sets regate: pre_review_gate on this stage."""
+    so stages.json sets regate: pre_review_gate on this stage.
+
+    One monotonic budget covers the whole chain (each provider gets what is left), providers run in their own
+    process group, and nothing is written or kept once ctx.deadline has passed. The checks are made before each
+    write; the window between a check and its write is the only gap left, and a write that lands inside it is
+    removed again by the check that follows it."""
     try:
         brief = json.loads(read(ctx, hero.BRIEF_REL))
         cfg = hero.load_config(ctx.runner.hero_config)
     except (ValueError, OSError) as ex:
         return {"ok": False, "reason": "hero_config_or_brief_unreadable: %s" % ex}
     t0 = time.monotonic()
-    log_state = {"n": 0}
+
+    def expired():
+        return time.monotonic() >= ctx.deadline
 
     def on_attempt(rec):
-        log_state["n"] += 1
-        st = "ok" if rec["status"] == "ok" else "failed"
-        ctx.rows.append(st)
+        if rec["status"] == "ok":
+            return  # the winner is logged once, with the image sha, after the files are written
+        ctx.rows.append("failed")
         ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(), seconds=rec.get("seconds", 0.0),
-                           status=st, provider=rec["provider"],
-                           reason=None if st == "ok" else ("%s:%s %s" % (rec["status"], rec["reason"], rec["detail"]))[:300],
+                           status="failed", provider=rec["provider"],
+                           reason=("%s:%s %s" % (rec["status"], rec["reason"], rec["detail"]))[:300],
                            input_hash=getattr(ctx, "input_hash", None))
+
+    def remove_hero():
+        for rel in (hero.SIDECAR_REL, "assets/hero.png", "assets/hero.jpg"):
+            try:
+                os.remove(ctx.path(rel))
+            except OSError:
+                pass
+
     adapters = ctx.runner.hero_adapters(cfg)
     work = os.path.join(ctx.pkg, "assets", ".hero-work")
-    res, attempts = hero.run_chain(cfg, brief, work, max(5.0, ctx.deadline - time.monotonic() - 5), adapters=adapters,
-                                   on_attempt=on_attempt)
-    if res is None:
-        return {"ok": False, "reason": "hero_no_provider: " + "; ".join(
-            "%s=%s:%s" % (a["provider"], a["status"], a["reason"]) for a in attempts)}
-    side = hero.write_hero(ctx.pkg, res, brief)
-    shutil.rmtree(work, ignore_errors=True)
-    name, _ = current_article(ctx.pkg)
-    if not name:
-        return {"ok": False, "reason": "no_article_to_attach_hero"}
-    write(ctx, name, hero.insert_hero(read(ctx, name), side))
-    return {"hero_provider": side["provider"], "seconds": round(time.monotonic() - t0, 1)}
+    try:
+        res, attempts = hero.run_chain(cfg, brief, work, max(0.0, ctx.deadline - time.monotonic() - HERO_WRITE_RESERVE_S),
+                                       adapters=adapters, on_attempt=on_attempt)
+        if res is None:
+            return {"ok": False, "reason": "hero_no_provider: " + "; ".join(
+                "%s=%s:%s" % (a["provider"], a["status"], a["reason"]) for a in attempts)}
+        if expired():
+            return {"ok": False, "reason": "hero_deadline: stage deadline passed before the image was kept"}
+        side = hero.write_hero(ctx.pkg, res, brief)
+        if expired():
+            remove_hero()
+            return {"ok": False, "reason": "hero_deadline: stage deadline passed while writing the image"}
+        name, _ = current_article(ctx.pkg)
+        if not name:
+            return {"ok": False, "reason": "no_article_to_attach_hero"}
+        if expired():
+            remove_hero()
+            return {"ok": False, "reason": "hero_deadline: stage deadline passed before the article was edited"}
+        write(ctx, name, hero.insert_hero(read(ctx, name), side))
+        binding = hero.hero_binding(ctx.pkg)
+        if binding is None:
+            return {"ok": False, "reason": "hero_binding_unreadable_after_write"}
+        if expired():
+            remove_hero()
+            return {"ok": False, "reason": "hero_deadline: stage deadline passed after the article was edited"}
+        ctx.rows.append("ok")
+        ctx.runner.log_row(ctx.sid, ctx.invocation, start=model_call.now_iso(), end=model_call.now_iso(),
+                           seconds=round(time.monotonic() - t0, 3), status="ok", provider=side["provider"],
+                           input_hash=getattr(ctx, "input_hash", None), hero_binding=binding)
+        return {"hero_provider": side["provider"], "seconds": round(time.monotonic() - t0, 1)}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def hero_gate(ctx):
-    return _node_gate(ctx, ["--phase", "hero"], "evals/hero-gate.json")
+    """hero_caption_rights through the node gate (with the stage log, so provider and image sha are cross-checked), then
+    the hero binding: the image and sidecar bytes the gate hashed must be the bytes on disk now."""
+    res = _node_gate(ctx, ["--phase", "hero", "--stage-log", ctx.runner.log_path], "evals/hero-gate.json")
+    if res.get("ok") is False:
+        return res
+    binding = hero.hero_binding(ctx.pkg)
+    try:
+        report = json.loads(read(ctx, "evals/hero-gate.json"))
+    except ValueError:
+        report = {}
+    _, h = current_article(ctx.pkg)
+    if (binding is None or report.get("heroImageSha256") != binding["image_sha256"]
+            or report.get("heroSidecarSha256") != binding["sidecar_sha256"] or report.get("articleHash") != h):
+        res.update(ok=False, reason="hero_binding_mismatch: image, sidecar or article changed while the gate ran")
+        return res
+    res["hero_binding"] = binding
+    return res
 
 
 REAL = {"pick": pick, "pre_review_gate": pre_review_gate, "package_gate": package_gate, "preview": preview,
@@ -330,10 +386,15 @@ def dry_hero_image(ctx):
 
 
 def dry_hero_gate(ctx):
+    """Offline ordering stand-in: no hero check runs. Its row is stamped dry_run, which a real runner never accepts
+    as a passed hero_gate (assert_review_allowed and resumable ignore dry rows outside a dry run)."""
     name, h = current_article(ctx.pkg)
-    write(ctx, "evals/hero-gate.json", json.dumps({"phase": "hero", "ok": True, "articleFile": name, "articleHash": h,
+    binding = hero.hero_binding(ctx.pkg)
+    write(ctx, "evals/hero-gate.json", json.dumps({"phase": "hero", "ok": binding is not None, "articleFile": name, "articleHash": h,
                                                     "dryRun": True, "failed": [], "checks": []}, indent=2) + "\n")
-    return {"article_hash": h}
+    if binding is None:
+        return {"ok": False, "reason": "dry_hero_missing", "article_hash": h}
+    return {"article_hash": h, "hero_binding": binding}
 
 
 DRY = dict(REAL)

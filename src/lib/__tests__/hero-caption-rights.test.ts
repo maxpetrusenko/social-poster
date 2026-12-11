@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -68,7 +68,9 @@ function makePackage(opts: { side?: Side; article?: string; image?: Buffer | nul
   writeFileSync(join(dir, "article-v1.md"), opts.article ?? `# Title\n\n### Sub\n\n![Alt](assets/hero.png)\n\n*${CAPTION}*\n\nBody text here.\n`);
   return dir;
 }
-const check = (dir: string, options = {}) => checkHeroCaptionRights(loadPackage(dir), options);
+// The gate is plain JS, so its result is a union of "not applicable" and a real result; the tests read the real one.
+type HeroCheck = { id: string; ok?: boolean; reasons?: string[]; notApplicable?: boolean; detail?: string; binding?: { imageFile: string | null; imageSha256: string | null; sidecarSha256: string | null } };
+const check = (dir: string, options: Record<string, unknown> = {}): HeroCheck => checkHeroCaptionRights(loadPackage(dir), options) as HeroCheck;
 
 describe("hero_caption_rights gate", () => {
   it("passes a complete package", () => {
@@ -105,6 +107,9 @@ describe("hero_caption_rights gate", () => {
     ["caption_empty", () => makePackage({ side: { caption: "" } }), "sidecar_incomplete:caption"],
     ["caption_too_long", () => makePackage({ side: { caption: `${"x".repeat(HERO_CAPTION_MAX)} Image made with AI (Claude).` } }), "caption_too_long"],
     ["caption_no_ai_disclosure", () => makePackage({ side: { caption: "A closed ledger and a pen." } }), "caption_no_ai_disclosure"],
+    ["caption_negated_without_suffix", () => makePackage({ side: { caption: "This is not AI-generated." } }), "caption_no_ai_disclosure"],
+    ["caption_disclosure_for_another_provider", () => makePackage({ side: { caption: "A pen. Image made with AI (Gemini)." } }), "caption_no_ai_disclosure"],
+    ["caption_denies_ai_before_suffix", () => makePackage({ side: { caption: "A pen, not AI-generated. Image made with AI (Claude and HyperFrames)." } }), "caption_denies_ai"],
     ["third_party_origin_without_license", () => makePackage({ side: { source_url: "https://example.com/photo.jpg" } }), "third_party_origin_without_license"],
     ["third_party_with_unlisted_license", () => makePackage({ side: { source_url: "https://example.com/p.jpg", license: "all-rights-reserved" } }), "third_party_origin_without_license"],
     ["article_missing_hero_reference", () => makePackage({ article: "# Title\n\nBody only.\n" }), "article_missing_hero_reference"],
@@ -123,11 +128,12 @@ describe("hero_caption_rights gate", () => {
     expect(r.ok).toBe(true);
   });
 
-  it("does not apply without a sidecar in the full gate (no check row, no skip row), and fails in the hero phase", () => {
+  it("keeps the old behaviour for a package with no sidecar, no flag and no orchestrator stage log", () => {
     const d = makePackage();
     rmSync(join(d, "assets/hero.json"));
     expect(check(d)).toMatchObject({ notApplicable: true });
     expect(check(d, { requireHero: true }).ok).toBe(false);
+    expect(check(d, { requireHero: true }).reasons).toEqual(["sidecar_missing"]);
     const full = runChecks(loadPackage(d), {});
     expect(full.checks.map((c: { id: string }) => c.id)).not.toContain("hero_caption_rights");
     expect(full.skipped.map((s: { id: string }) => s.id)).not.toContain("hero_caption_rights");
@@ -192,11 +198,129 @@ describe("preview figcaption", () => {
     expect(html.split("Image made with AI").length - 1).toBe(1);
   });
 
+  it("refuses to emit a figure from a sidecar that fails the hero check", () => {
+    const d = makePackage({ side: { caption: "A pen, not AI-generated." } });
+    expect(() => preview(d)).toThrow();
+  });
+
   it("keeps the old output when there is no hero sidecar", () => {
     const d = makePackage();
     rmSync(join(d, "assets/hero.json"));
     const html = preview(d);
     expect(html).toContain('<figure><img src="/medium/hero-test/assets/hero.png" alt="Alt"></figure>');
     expect(html).not.toContain("<figcaption");
+  });
+});
+
+describe("symlinks and image structure", () => {
+  function outsideImage() {
+    const outside = mkdtempSync(join(tmpdir(), "hero-outside-"));
+    cleanup.push(outside);
+    const img = png(1600, 900);
+    writeFileSync(join(outside, "secret.png"), img);
+    return { outside, img };
+  }
+
+  it("rejects assets/hero.png that is a symlink to a file outside the package, even with a matching sha and size", () => {
+    const { outside, img } = outsideImage();
+    const d = makePackage({ image: img });
+    rmSync(join(d, "assets/hero.png"));
+    symlinkSync(join(outside, "secret.png"), join(d, "assets/hero.png"));
+    const r = check(d, { requireHero: true });
+    expect(r.ok).toBe(false);
+    expect(r.reasons).toContain("image_symlink");
+  });
+
+  it("rejects a symlink to another file inside the package too", () => {
+    const d = makePackage();
+    writeFileSync(join(d, "assets/other.png"), png(1600, 900));
+    rmSync(join(d, "assets/hero.png"));
+    symlinkSync(join(d, "assets/other.png"), join(d, "assets/hero.png"));
+    expect(check(d, { requireHero: true }).reasons).toContain("image_symlink");
+  });
+
+  it("rejects a symlinked sidecar and a symlinked assets directory", () => {
+    const { outside, img } = outsideImage();
+    const d = makePackage({ image: img });
+    writeFileSync(join(outside, "hero.json"), readFileSync(join(d, "assets/hero.json")));
+    rmSync(join(d, "assets/hero.json"));
+    symlinkSync(join(outside, "hero.json"), join(d, "assets/hero.json"));
+    expect(check(d, { requireHero: true }).reasons).toEqual(["sidecar_symlink"]);
+
+    const e = makePackage();
+    const real = join(outside, "assets");
+    mkdirSync(real);
+    for (const f of ["hero.png", "hero.json"]) writeFileSync(join(real, f), readFileSync(join(e, "assets", f)));
+    rmSync(join(e, "assets"), { recursive: true });
+    symlinkSync(real, join(e, "assets"));
+    expect(check(e, { requireHero: true }).reasons).toEqual(["sidecar_symlink"]);
+  });
+
+  it("does not trust a forged 24-byte PNG header or a truncated file", () => {
+    const forged = Buffer.concat([png(1600, 900).subarray(0, 24)]);
+    const a = makePackage({ image: forged, side: { sha256: sha(forged) } });
+    expect(check(a, { requireHero: true }).reasons).toContain("image_unreadable");
+    const full = png(1600, 900);
+    const cut = full.subarray(0, full.length - 20);
+    const b = makePackage({ image: cut, side: { sha256: sha(cut) } });
+    expect(check(b, { requireHero: true }).reasons).toContain("image_unreadable");
+    const bad = Buffer.from(full);
+    bad[40] ^= 0xff; // a flipped byte inside the pixel stream fails the CRC
+    const c = makePackage({ image: bad, side: { sha256: sha(bad) } });
+    expect(check(c, { requireHero: true }).reasons).toContain("image_unreadable");
+  });
+
+  it("reads JPEG size only from a well-formed file that ends with EOI", () => {
+    const sof = Buffer.from([0xff, 0xc0, 0x00, 0x0b, 0x08, 0x03, 0x84, 0x06, 0x40, 0x01, 0x01, 0x11, 0x00]); // 900 x 1600
+    const sos = Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+    const ok = Buffer.concat([Buffer.from([0xff, 0xd8]), sof, sos, Buffer.from([1, 2, 3]), Buffer.from([0xff, 0xd9])]);
+    expect(imageSize(ok)).toEqual({ width: 1600, height: 900 });
+    expect(imageSize(ok.subarray(0, ok.length - 2))).toBeNull();
+  });
+});
+
+describe("binding and stage log", () => {
+  const imageSha = (d: string) => sha(readFileSync(join(d, "assets/hero.png")));
+  const logRow = (d: string, row: Record<string, unknown>) => {
+    mkdirSync(join(d, "evals"), { recursive: true });
+    writeFileSync(join(d, "evals/stage-log.jsonl"), `${JSON.stringify({ stage: "hero_image", status: "ok", provider: "claude_post_media", hero_binding: { image_sha256: imageSha(d) }, ...row })}\n`);
+    return join(d, "evals/stage-log.jsonl");
+  };
+
+  it("reports the sha256 of the exact image and sidecar bytes it checked", () => {
+    const d = makePackage();
+    const r = check(d, { requireHero: true });
+    expect(r.binding).toEqual({ imageFile: "assets/hero.png", imageSha256: imageSha(d), sidecarSha256: sha(readFileSync(join(d, "assets/hero.json"))) });
+  });
+
+  it("writes the binding into evals/hero-gate.json", () => {
+    const d = makePackage();
+    execFileSync(process.execPath, [GATE, d, "--phase", "hero"], { encoding: "utf8" });
+    const file = JSON.parse(readFileSync(join(d, "evals/hero-gate.json"), "utf8"));
+    expect(file).toMatchObject({ heroImageFile: "assets/hero.png", heroImageSha256: imageSha(d), heroSidecarSha256: sha(readFileSync(join(d, "assets/hero.json"))) });
+  });
+
+  it("passes when the stage log names the same provider and image bytes", () => {
+    const d = makePackage();
+    expect(check(d, { requireHero: true, stageLog: logRow(d, {}) }).ok).toBe(true);
+  });
+
+  it("fails when the stage log has no ok hero_image row, a different provider, or a different image", () => {
+    const d = makePackage();
+    expect(check(d, { requireHero: true, stageLog: join(d, "evals/none.jsonl") }).reasons).toContain("hero_not_in_stage_log");
+    expect(check(d, { requireHero: true, stageLog: logRow(d, { provider: "gemini_antigravity" }) }).reasons).toContain("provider_not_in_stage_log");
+    expect(check(d, { requireHero: true, stageLog: logRow(d, { hero_binding: { image_sha256: "2".repeat(64) } }) }).reasons).toContain("image_not_in_stage_log");
+  });
+
+  it("the full gate requires a sidecar once the orchestrator stage log has a hero_image row, and not before", () => {
+    const d = makePackage();
+    rmSync(join(d, "assets/hero.json"));
+    expect(check(d)).toMatchObject({ notApplicable: true });
+    logRow(d, {});
+    const r = check(d);
+    expect(r.ok).toBe(false);
+    expect(r.reasons).toEqual(["sidecar_missing"]);
+    const cli = spawnSync(process.execPath, [GATE, d, "--no-write", "--require-hero"], { encoding: "utf8" });
+    expect(JSON.parse(cli.stdout).reasons).toContain("sidecar_missing");
   });
 });

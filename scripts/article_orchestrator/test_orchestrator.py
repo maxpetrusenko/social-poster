@@ -21,7 +21,7 @@ SCRIPTS = os.path.dirname(HERE)
 REPO = os.path.dirname(SCRIPTS)
 sys.path.insert(0, SCRIPTS)
 
-from article_orchestrator import bodies, model_call, runner  # noqa: E402
+from article_orchestrator import bodies, hero, model_call, runner  # noqa: E402
 
 PARSE = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").timestamp()  # noqa: E731
 FORBIDDEN = model_call.FORBIDDEN_ENV + model_call.DEEPSEEK_ENV
@@ -257,6 +257,11 @@ class GateRule(TmpCase):
         # a passing gate for the old text does not cover edited text
         r2 = self.dry(only="pre_review_gate")
         self.assertEqual(r2.run()["status"], "ok")
+        # a hero on disk makes the hero gate row a precondition even before any gate has run
+        raw = os.path.join(self.pkg, "raw.png")
+        hero.write_png(raw, 1600, 900)
+        hero.write_hero(self.pkg, hero.ok("dry_run", raw, "none", "dry"), {"image_prompt": "p", "headline": "H", "caption": "c"})
+        os.remove(raw)
         # the hero gate row is a second precondition: a passing pre_review_gate alone is not enough
         r2b = self.dry(only="judge")
         self.assertEqual(r2b.run()["status"], "failed")

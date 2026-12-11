@@ -10,7 +10,7 @@
      "end": {"first_of": [["research/batch*.json"], ["research/lane-*.json"]], "agg": "max"}},
     {"id": "video_hero", "label": "Video, frames, hero", "required": true,
      "start": {"first_of": [["research/access-evidence/video-download.*", "sources/frames/*"]], "agg": "min"},
-     "end": {"first_of": [["assets/hero.jpg"]], "agg": "max"}},
+     "end": {"first_of": [["assets/hero.png", "assets/hero.jpg"]], "agg": "max"}},
     {"id": "strategy_brief", "label": "Strategy and brief", "required": true,
      "end": {"first_of": [["claim-ledger.yaml"], ["brief.yaml"]], "agg": "max"}},
     {"id": "write_v1", "label": "Write v1", "required": true,

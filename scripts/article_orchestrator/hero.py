@@ -16,14 +16,20 @@ import os
 import re
 import shutil
 import struct
-import subprocess
 import tempfile
 import time
 import zlib
 
+try:
+    from . import model_call, procutil
+except ImportError:  # pragma: no cover
+    import model_call
+    import procutil
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 OK, UNAVAILABLE, ERROR = "ok", "unavailable", "error"
+MIN_ATTEMPT_S = 1.0  # below this much budget an attempt is not started
 UNAVAILABLE_REASONS = ("quota", "not_installed", "not_reachable_from_host", "disabled")
 AI_DISCLOSURE = "Image made with AI"
 CAPTION_MAX = 200  # keep in step with HERO_CAPTION_MAX in scripts/lib/article-package-gate.mjs
@@ -122,6 +128,14 @@ class BriefError(Exception):
     pass
 
 
+MARKDOWN_CHARS = re.compile(r"[\[\]()*_`<>\\]")
+
+
+def plain_text(value):
+    """One line with no markdown link, emphasis, code or HTML characters (used for alt text and the caption)."""
+    return re.sub(r"\s+", " ", MARKDOWN_CHARS.sub(" ", str(value or ""))).strip()
+
+
 def parse_brief(text):
     """The hero_brief model reply: one JSON object with headline, sub, image_prompt, caption."""
     t = (text or "").strip()
@@ -143,6 +157,10 @@ def parse_brief(text):
     out["sub"] = str(data.get("sub") or "").strip()
     for key in list(out):
         out[key] = out[key].replace("—", ", ").replace("–", ", ")
+    for key in ("headline", "caption"):  # these land in markdown (alt text, italic caption): no link or emphasis syntax
+        out[key] = plain_text(out[key])
+        if not out[key]:
+            raise BriefError("hero brief %s is empty after removing markdown characters" % key)
     if len(out["headline"]) > 90:
         raise BriefError("headline is %d chars, limit is 90" % len(out["headline"]))
     return out
@@ -179,13 +197,19 @@ class Adapter(object):
 
 
 def _run(argv, timeout, env, cwd=None, input_text=None):
-    p = subprocess.run(argv, input=input_text, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd)
-    return p.returncode, p.stdout, p.stderr
+    """Run in its own process group; on timeout the whole group is killed (procutil.run_group) and
+    procutil.ProcTimeout is raised, so a provider's child processes (chromium, HyperFrames) do not outlive it."""
+    return procutil.run_group(argv, timeout, input_text=input_text, env=env, cwd=cwd)
 
 
 def _base_env(extra=()):
     keep = ("PATH", "HOME", "LANG", "TMPDIR") + tuple(extra)
     return {k: os.environ[k] for k in keep if k in os.environ}
+
+
+def check_env_names(names):
+    """Error text when an allow_env list names a key the other providers may not pass (same rule as model_call)."""
+    return model_call.check_allow_env({"allow_env": list(names or ())})
 
 
 QUOTA_RE = re.compile(r"(quota|usage limit|rate limit|limit reached|exhausted|resets? (at|on|in))", re.I)
@@ -215,10 +239,13 @@ class ExecImageAdapter(Adapter):
         with open(pf, "w") as fh:
             fh.write(brief["image_prompt"])
         argv = [a.replace("{prompt_file}", pf).replace("{out}", out) for a in cmd]
+        bad = check_env_names(self.cfg.get("allow_env"))
+        if bad:
+            return error(self.name, bad)
         try:
             rc, so, se = _run(argv, deadline_s, _base_env(self.cfg.get("allow_env", ())))
-        except subprocess.TimeoutExpired:
-            return error(self.name, "timeout after %ss" % deadline_s)
+        except procutil.ProcTimeout:
+            return error(self.name, "timeout after %.0fs" % deadline_s)
         tail = (se or "")[-400:] + (so or "")[-200:] if rc else ""
         if rc != 0:
             if QUOTA_RE.search(tail):
@@ -256,8 +283,8 @@ class ClaudePostMediaAdapter(Adapter):
             env["POST_MEDIA_HOME"] = home
             try:
                 rc, so, se = _run([pm, "stills", slug, "--formats", "still-wide"], deadline_s, env)
-            except subprocess.TimeoutExpired:
-                return error(self.name, "post-media timeout after %ss" % deadline_s)
+            except procutil.ProcTimeout:
+                return error(self.name, "post-media timeout after %.0fs" % deadline_s)
             if rc != 0:
                 return error(self.name, "post-media exit %s: %s" % (rc, (se or so)[-300:].strip()))
             made = os.path.join(proj, "stills", "%s-1600x900.png" % slug)
@@ -299,26 +326,36 @@ def load_config(path=None):
     for p in cfg["providers"]:
         if not p.get("enabled", True) and not (p.get("disabled_reason") and p.get("reenable_after")):
             raise ValueError("disabled provider %s needs disabled_reason and reenable_after" % p["name"])
+        bad = check_env_names(p.get("allow_env"))
+        if bad:
+            raise ValueError("hero provider %s: %s" % (p["name"], bad))
     return cfg
 
 
 # ---------------------------------------------------------------- chain
 
 def run_chain(cfg, brief, out_dir, deadline_s, adapters=None, on_attempt=None):
-    """Try providers in config order. Returns (result or None, attempts).
+    """Try providers in config order within ONE shared budget of deadline_s seconds. Returns (result or None, attempts).
+
+    Each adapter gets the time that is left, never a fresh full deadline. When nothing is left the remaining enabled
+    providers are recorded as error (deadline) without being started, so the chain cannot run past the stage.
 
     attempts: one dict per provider tried (provider, status, reason, detail). The winning result carries the
     provider name of the adapter that produced the file; a mismatch with the config entry is an error."""
     attempts = []
     pairs = adapters if adapters is not None else build_adapters(cfg)
+    end = time.monotonic() + deadline_s
     for entry, adapter in pairs:
         t0 = time.monotonic()
+        left = end - t0
         if not entry.get("enabled", True):
             res = unavailable(entry["name"], "disabled", "%s; re-enable after %s" % (
                 entry.get("disabled_reason"), entry.get("reenable_after")))
+        elif left <= MIN_ATTEMPT_S:
+            res = error(entry["name"], "deadline: %.1fs left of the %.0fs hero budget, provider not started" % (max(left, 0.0), deadline_s))
         else:
             try:
-                res = adapter.generate(brief, out_dir, deadline_s)
+                res = adapter.generate(brief, out_dir, left)
             except Exception as ex:  # an adapter bug must not stop the chain
                 res = error(entry["name"], "adapter raised %s" % ex)
             if res.status == OK and res.provider != entry["name"]:
@@ -390,7 +427,7 @@ def strip_hero(markdown):
 
 def insert_hero(markdown, side, alt=None):
     """Put the image and its caption under the title (and subtitle). Replaces an earlier hero block."""
-    img = "![%s](%s)" % (alt or side["headline"], side["file"])
+    img = "![%s](%s)" % (plain_text(alt or side["headline"]), side["file"])
     cap = "*%s*" % side["caption"]
     lines = strip_hero(markdown).split("\n")
     at = 0
@@ -406,3 +443,55 @@ def insert_hero(markdown, side, alt=None):
     block = ["", img, "", cap]
     new = lines[:at] + block + ([""] if at < len(lines) and lines[at].strip() else []) + lines[at:]
     return "\n".join(new)
+
+
+# ---------------------------------------------------------------- binding
+
+HERO_FILE_RE = re.compile(r"^assets/[A-Za-z0-9._-]+\.(png|jpe?g)$", re.I)
+
+
+def _plain_file(pkg, rel):
+    """Bytes of pkg/rel when it is a regular file inside pkg/assets, not a symlink; None otherwise."""
+    assets = os.path.join(pkg, "assets")
+    path = os.path.join(pkg, rel)
+    try:
+        if os.path.islink(assets) or os.path.islink(path) or not os.path.isfile(path):
+            return None
+        real_assets = os.path.realpath(assets)
+        if not os.path.realpath(path).startswith(real_assets + os.sep):
+            return None
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def hero_binding(pkg):
+    """What the hero gate vouches for: sha256 of the sidecar bytes and of the image bytes it names.
+    None when there is no sidecar, or the sidecar or image is unreadable, a symlink or outside assets/."""
+    raw = _plain_file(pkg, SIDECAR_REL)
+    if raw is None:
+        return None
+    try:
+        side = json.loads(raw.decode("utf-8"))
+        rel = side["file"]
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        return None
+    if not isinstance(rel, str) or not HERO_FILE_RE.match(rel) or ".." in rel:
+        return None
+    img = _plain_file(pkg, rel)
+    if img is None:
+        return None
+    return {"image_file": rel, "image_sha256": hashlib.sha256(img).hexdigest(),
+            "sidecar_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def hero_present(pkg):
+    """True when the package holds a hero sidecar or an assets/hero.* image (even a symlink): a hero must be gated."""
+    assets = os.path.join(pkg, "assets")
+    if os.path.lexists(os.path.join(pkg, SIDECAR_REL)):
+        return True
+    try:
+        return any(re.match(r"^hero\.(png|jpe?g)$", n, re.I) for n in os.listdir(assets))
+    except OSError:
+        return False
