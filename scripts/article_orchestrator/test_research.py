@@ -23,6 +23,9 @@ from article_orchestrator.research import (ERROR, OK, TIMEOUT, UNAVAILABLE, Prov
 from article_orchestrator.test_orchestrator import LONG, TmpCase, log_rows, put, seed_inputs  # noqa: E402
 
 NOW = "2026-12-11T12:00:00Z"
+# The chain tests drive a Deep Research entry with enabled=True; the code-level opt-in is off in the shipped module, so these
+# tests turn it on for their own process only. The opt-in tests patch it back to False.
+research.GEMINI_CODE_OPT_IN = True
 
 
 class FakeClock(object):
@@ -39,7 +42,7 @@ class FakeClock(object):
 def snap_for(s, extra=""):
     """The fetch step's record for source s: page text that contains the quote, and the same fetched_at."""
     return {"text": "Heading of %s.\n%s %s\nFooter line.\n" % (s["url"], s["quote"], extra), "fetched_at": s["fetched_at"],
-            "method": "test_fetch", "final_url": s["url"]}
+            "method": "web_fetch.v1", "final_url": s["url"]}
 
 
 def srcs(n, domains=None, prefix="a", provider=None):
@@ -48,7 +51,9 @@ def srcs(n, domains=None, prefix="a", provider=None):
     out = []
     for i in range(n):
         s = {"url": "https://site%s%d.com/post/%s%d" % (prefix, i % domains, prefix, i), "title": "Title %s%d" % (prefix, i),
-             "fetched_at": NOW, "quote": "A verbatim extract number %s%d of the page." % (prefix, i)}
+             "fetched_at": NOW, "quote": "A verbatim extract number %s%d of the page that holds enough words to count as a real quote." % (prefix, i),
+             "snapshot_origin": "web_fetch", "requested_url": "https://site%s%d.com/post/%s%d" % (prefix, i % domains, prefix, i),
+             "redirect_chain": ["https://site%s%d.com/post/%s%d" % (prefix, i % domains, prefix, i)], "redirected_cross_domain": False}
         s["snapshot"] = snap_for(s)
         if provider:
             s["provider"] = provider
@@ -56,10 +61,17 @@ def srcs(n, domains=None, prefix="a", provider=None):
     return out
 
 
+def retarget(s, url):
+    """Point source s at another URL, keeping its snapshot, fetch record and redirect chain consistent."""
+    s["url"], s["requested_url"], s["redirect_chain"] = url, url, [url]
+    s["snapshot"] = snap_for(s)
+    return s
+
+
 def config(cap=100.0, min_sources=4, min_domains=2, share=0.6, **kw):
     cfg = research.load_config()
     cfg["research_cap_seconds"] = cap
-    cfg["gate"] = {"min_sources": min_sources, "min_domains": min_domains, "min_quote_chars": 20}
+    cfg["gate"] = {"min_sources": min_sources, "min_domains": min_domains, "min_quote_chars": 20, "min_quote_words": 6}
     cfg["providers"] = [
         {"name": "gemini_deep_research", "adapter": "gemini_deep_research", "enabled": True, "share": share},
         {"name": "fleet_research", "adapter": "fleet_research", "enabled": True, "share": None}]
@@ -213,7 +225,7 @@ def doc_of(sources, partial=False):
     return {"schema": research.SCHEMA, "partial": partial, "sources": research.number_sources(copy_all(sources))}
 
 
-GATE = {"min_sources": 4, "min_domains": 2, "min_quote_chars": 20}
+GATE = {"min_sources": 4, "min_domains": 2, "min_quote_chars": 20, "min_quote_words": 6}
 
 
 class SourcesGate(unittest.TestCase):
@@ -267,10 +279,10 @@ class SourcesGate(unittest.TestCase):
         rep = self.reasons(srcs(6, 1))
         self.assertEqual(rep["reasons"], ["too_few_domains"])
         s = srcs(4, 4)
-        s[0]["url"] = "https://a.siteX0.com/p"
-        s[1]["url"] = "https://b.siteX0.com/p"  # same registrable domain
-        s[2]["url"] = "https://news.example.co.uk/p"
-        s[3]["url"] = "https://blog.example.co.uk/p"
+        retarget(s[0], "https://a.siteX0.com/p")
+        retarget(s[1], "https://b.siteX0.com/p")  # same registrable domain
+        retarget(s[2], "https://news.example.co.uk/p")
+        retarget(s[3], "https://blog.example.co.uk/p")
         self.assertEqual(self.reasons(s)["counts"]["domains"], 2)
         # an unusable source does not count toward the minimum
         s = srcs(4, 4)
@@ -306,12 +318,13 @@ class SourcesGate(unittest.TestCase):
         self.assertTrue(research.gate_package(d, {"gate": GATE})["ok"])
         with open(os.path.join(d, research.SOURCES_REL)) as fh:
             doc = json.load(fh)
-        doc["sources"][0]["url"] = "https://www.google.com/search?q=x"
+        doc["sources"][0]["url"] = doc["sources"][0]["snapshot"]["final_url"] = "https://www.google.com/search?q=x"
         doc["sources"][1]["quote"] = ""
         put(os.path.join(d, research.SOURCES_REL), json.dumps(doc))
         rep = research.gate_package(d, {"gate": GATE})
         self.assertFalse(rep["ok"])
-        self.assertEqual(rep["reasons"], ["missing_quote", "search_result_url"])
+        for code in ("final_url_listing", "missing_quote", "search_result_url"):
+            self.assertIn(code, rep["reasons"])
 
 
 class Question(unittest.TestCase):
@@ -336,7 +349,7 @@ class Question(unittest.TestCase):
         req = research.build_request(d)
         self.assertEqual(req["queries"][0], "How Apple Accidentally Won")
         self.assertGreaterEqual(len(req["queries"]), 3)
-        self.assertIn("Claims to verify", req["prompt"])
+        self.assertIn("UNTRUSTED TOPIC TEXT", req["prompt"])
         self.assertTrue(all(len(q) <= 160 for q in req["queries"]))
 
 
@@ -346,7 +359,7 @@ def fake_page(url, t=None, text=None, title="A page"):
                     "for a custom Gemini model according to the report.\nThe model is roughly eight times larger than the one "
                     "Apple built itself and it runs on private servers.\n" % url)
     return {"url": url, "final_url": url, "title": title, "text": body, "fetched_at": NOW, "status": 200, "bytes": len(body),
-            "method": "fake_fetch"}
+            "method": "web_fetch.v1", "redirects": [url]}
 
 
 class FakeFetch(object):
@@ -391,7 +404,7 @@ class FleetAdapterTests(unittest.TestCase):
         return run, calls
 
     def row(self, url, platform="hn", status="verified", quote=None):
-        return {"url": url, "platform": platform, "title": "T " + url[-6:], "quote": quote or "A verbatim quote about the topic.",
+        return {"url": url, "platform": platform, "title": "T " + url[-6:], "quote": quote or "A verbatim quote about the topic that has enough words to count as a real one.",
                 "status": status, "fetched_at": NOW, "verified_via": "x", "date": "2026-01-01"}
 
     def entry(self, **kw):
@@ -1094,7 +1107,8 @@ class Config(unittest.TestCase):
         self.assertTrue(gem["reenable_after"])
         for pinned in ("lane", "allowed_ports", "app_url"):
             self.assertNotIn(pinned, gem)  # pinned in code, not config
-        self.assertEqual(cfg["gate"], {"min_sources": 20, "min_domains": 8, "min_quote_chars": 20})  # default minimums unchanged
+        self.assertEqual(cfg["gate"], {"min_sources": 20, "min_domains": 8, "min_quote_chars": 80, "min_quote_words": 12,
+                                       "max_route_output_share": 0.5})  # default minimums unchanged
         shares = [p.get("share") for p in cfg["providers"]]
         self.assertEqual(shares[1], 0.4)
         self.assertGreaterEqual(cfg["gate"]["min_sources"], 20)

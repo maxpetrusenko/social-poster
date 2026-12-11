@@ -20,6 +20,7 @@ import concurrent.futures as cf
 import datetime
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -58,6 +59,14 @@ GEMINI_LANE = "general"
 GEMINI_PORT = 9341
 GEMINI_HOST = "gemini.google.com"
 GEMINI_APP_URL = "https://gemini.google.com/app"
+# Code-level opt-in for the Deep Research provider. It stays False until the fleet owner has put gemini.google.com on the
+# research-lease allowlist, supplied the two extractors and signed the lane in; flipping it is a reviewed code change. The
+# config `enabled` flag alone never starts the provider: load_config and run_chain both ignore it (with a logged reason)
+# while this constant is False, so `--research-config` cannot turn the provider on.
+GEMINI_CODE_OPT_IN = False
+GEMINI_OPT_IN_REASON = "config_enable_ignored_no_code_opt_in"
+GATE_DEFAULTS = {"min_quote_words": 12, "max_route_output_share": 0.5}  # repo choices, see README
+log = logging.getLogger("article_orchestrator.research")
 
 
 class ResearchConfigError(Exception):
@@ -97,13 +106,23 @@ def load_config(path=None):
     if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap <= 0:
         raise ResearchConfigError("research_cap_seconds must be a positive number")
     g = cfg.get("gate") or {}
-    for k in ("min_sources", "min_domains", "min_quote_chars"):
-        if not isinstance(g.get(k), int) or g[k] < 1:
+    g = cfg["gate"] = dict(GATE_DEFAULTS, **g)
+    for k in ("min_sources", "min_domains", "min_quote_chars", "min_quote_words"):
+        if not isinstance(g.get(k), int) or isinstance(g.get(k), bool) or g[k] < 1:
             raise ResearchConfigError("gate.%s must be a positive integer" % k)
+    sh = g.get("max_route_output_share")
+    if not isinstance(sh, (int, float)) or isinstance(sh, bool) or not (0 <= sh <= 1):
+        raise ResearchConfigError("gate.max_route_output_share must be a number in [0, 1]")
     names = [p["name"] for p in cfg.get("providers", [])]
     if not names or len(set(names)) != len(names):
         raise ResearchConfigError("providers missing or duplicate names")
     for p in cfg["providers"]:
+        if p.get("adapter") == "gemini_deep_research" and p.get("enabled", True) and not GEMINI_CODE_OPT_IN:
+            msg = "%s: enabled in config but GEMINI_CODE_OPT_IN is False in research.py; the config flag is ignored" % p["name"]
+            log.warning(msg)
+            cfg.setdefault("config_notes", []).append(msg)
+            p.update(enabled=False, disabled_reason=GEMINI_OPT_IN_REASON,
+                     reenable_after="the repo owner sets GEMINI_CODE_OPT_IN = True in research.py after the fleet owner's lease allowlist, extractors and sign-in exist")
         sh = p.get("share")
         if sh is not None and not (0 < sh <= 1):
             raise ResearchConfigError("provider %s: share must be in (0, 1]" % p["name"])
@@ -204,7 +223,11 @@ def parse_http(url):
         return None
     if p.scheme.lower() not in ("http", "https") or not host or "." not in host or host.endswith("."):
         return None
-    if not re.match(r"^[a-z0-9.-]+$", host.lower().encode("idna").decode("ascii") if not host.isascii() else host.lower()):
+    try:
+        ascii_host = host.lower().encode("idna").decode("ascii") if not host.isascii() else host.lower()
+    except UnicodeError:  # a host the IDNA codec cannot encode (empty label, overlong label) is an invalid URL, not a crash
+        return None
+    if not re.match(r"^[a-z0-9.-]+$", ascii_host):
         return None
     return p
 
@@ -267,7 +290,7 @@ def listing_reason(url):
         return "search_result_url"
     if dom == "reddit.com" and not re.search(r"/comments/", path):
         return "listing_url"
-    if dom == "x.com" and not re.search(r"/status(es)?/\d+", path):
+    if dom in ("x.com", "twitter.com") and not re.search(r"/status(es)?/\d+", path):
         return "listing_url"
     if dom == "news.ycombinator.com" and not re.search(r"^/item$", path):
         return "listing_url"
@@ -285,6 +308,59 @@ def listing_reason(url):
     if LISTING_PATH.search(path):
         return "listing_url"
     return None
+
+
+LOGIN_PATH = re.compile(r"(^|/)(log-?in|sign-?in|sign_in|signin|sso|oauth2?|authorize|auth|consent|cookie-?consent|accept-cookies|"
+                        r"gdpr|privacy-consent|captcha)(/|$|\.)", re.I)
+LOGIN_HOST = re.compile(r"^(login|signin|sso|auth|accounts|consent|id)\.", re.I)
+ROUTE_ITEM = {  # platform -> (host pattern, item path pattern, query pattern); a listing, profile or search URL is not an item
+    "reddit": (re.compile(r"^(www\.|old\.|np\.|new\.)?reddit\.com$"), re.compile(r"^(?:/r/[^/]+)?/comments/[a-z0-9]+(?:/.*)?$", re.I), None),
+    "hn": (re.compile(r"^news\.ycombinator\.com$"), re.compile(r"^/item$"), re.compile(r"(^|&)id=\d+(&|$)")),
+    "github": (re.compile(r"^(www\.)?github\.com$"), re.compile(r"^/[^/]+/[^/]+/(issues|pull|discussions)/\d+(/.*)?$"), None),
+}
+
+
+def route_item_url(platform, url):
+    """True when `url` is an item page of the platform's own pattern (reddit /comments/<id>, hn /item?id=<n>, github
+    issue, pull or discussion number), not a listing, profile or search URL."""
+    spec = ROUTE_ITEM.get(platform)
+    p = parse_http(url)
+    if not spec or not p or not spec[0].match(host_of(url)) or urlpolicy.url_problem(url):
+        return False
+    if not spec[1].match(p.path or "/"):
+        return False
+    return spec[2] is None or bool(spec[2].search(p.query or ""))
+
+
+def final_url_problem(url):
+    """Code when the page a fetch landed on may not back a source: final_url_non_public (policy fails), final_url_listing
+    (search, listing, redirect or front page) or final_url_login_or_consent. None when it is an item page."""
+    if urlpolicy.url_problem(url):
+        return "final_url_non_public"
+    if listing_reason(url):
+        return "final_url_listing"
+    p = parse_http(url)
+    if p and (LOGIN_PATH.search(p.path or "") or LOGIN_HOST.match((p.hostname or "").lower())):
+        return "final_url_login_or_consent"
+    return None
+
+
+def strip_fragment(url):
+    return url.split("#")[0] if isinstance(url, str) else url
+
+
+def counted_domain(s):
+    """The registrable domain a source counts under: the final URL's (the page the fetch landed on), else the url's."""
+    snap = s.get("snapshot") if isinstance(s, dict) else None
+    final = snap.get("final_url") if isinstance(snap, dict) else None
+    return domain_of(final) if isinstance(final, str) and final else domain_of(s.get("url"))
+
+
+def origin_kind(s):
+    o = s.get("snapshot_origin") if isinstance(s, dict) else None
+    if isinstance(o, str) and o.startswith("route_output:"):
+        return "route_output"
+    return "web_fetch" if o == "web_fetch" else (o if isinstance(o, str) else "unknown")
 
 
 # ---------------------------------------------------------------- sources
@@ -337,7 +413,57 @@ def snapshot_problems(s, pkg=None):
     return out
 
 
-def validate_source(s, min_quote_chars=20, now=None, pkg=None):
+def origin_problems(s, text):
+    """Problems of the snapshot_origin evidence rule. `snapshot_origin` is written by code only: `web_fetch` (the page was
+    fetched by web_fetch.fetch_page) or `route_output:<route>` (the text is what a fleet route returned; NOT an independent
+    re-fetch, see the README). For route_output the URL must be an item URL of the platform's pattern and the quote a proper
+    excerpt of the item body (shorter than the snapshot, not the title). For web_fetch the final URL must be a public item
+    page of the source's own domain and the redirect chain must lead from the requested URL to it."""
+    out = []
+    snap = s.get("snapshot") if isinstance(s.get("snapshot"), dict) else {}
+    method, origin = snap.get("method"), s.get("snapshot_origin")
+    q = norm_ws(s.get("quote") if isinstance(s.get("quote"), str) else "")
+    if not isinstance(origin, str) or not origin:
+        return ["snapshot_origin_missing"]
+    if origin == "dry_run":
+        return [] if method == "dry_run" else ["snapshot_origin_mismatch"]
+    if origin.startswith("route_output:"):
+        platform = origin.split(":", 1)[1]
+        if method != "rx_row:%s" % platform:
+            out.append("snapshot_origin_mismatch")
+        if not route_item_url(platform, s.get("url")):
+            out.append("route_output_not_item_url")
+        if text is not None and q and (len(q) >= len(norm_ws(text)) or q == norm_ws(s.get("title") or "")):
+            out.append("route_output_quote_not_excerpt")
+    elif origin == "web_fetch":
+        if not (isinstance(method, str) and method.startswith("web_fetch")):
+            out.append("snapshot_origin_mismatch")
+        final = snap.get("final_url")
+        if not isinstance(final, str) or not final:
+            out.append("final_url_missing")
+        else:
+            why = final_url_problem(final)
+            if why:
+                out.append(why)
+            elif domain_of(final) != domain_of(s.get("url")):
+                out.append("final_url_domain_mismatch")
+            chain = s.get("redirect_chain")
+            if not isinstance(chain, list) or not chain or not all(isinstance(u, str) for u in chain):
+                out.append("redirect_chain_missing")
+            else:
+                if any(urlpolicy.url_problem(u) for u in chain):
+                    out.append("redirect_hop_non_public")
+                if strip_fragment(chain[-1]) != strip_fragment(final) or (s.get("requested_url") and chain[0] != s["requested_url"]):
+                    out.append("redirect_chain_mismatch")
+                crossed = bool(s.get("requested_url")) and domain_of(chain[0]) != domain_of(final)
+                if crossed != bool(s.get("redirected_cross_domain")):
+                    out.append("redirect_flag_mismatch")
+    else:
+        out.append("snapshot_origin_invalid")
+    return out
+
+
+def validate_source(s, min_quote_chars=20, now=None, pkg=None, min_quote_words=None):
     """Problem codes for one source dict (empty list = usable). Evidence: see snapshot_problems; `pkg` None checks an adapter
     result whose snapshot is still in memory, a package dir checks the stored snapshot file."""
     bad = []
@@ -372,26 +498,44 @@ def validate_source(s, min_quote_chars=20, now=None, pkg=None):
     q = s.get("quote")
     if not isinstance(q, str) or not q.strip():
         bad.append("missing_quote")
-    elif len(q.strip()) < min_quote_chars:
+    elif not web_fetch.quote_long_enough(q, min_quote_chars, min_quote_words):
         bad.append("quote_too_short")
-    bad.extend(snapshot_problems(s, pkg))
+    snap_bad = snapshot_problems(s, pkg)
+    bad.extend(snap_bad)
+    if not snap_bad or snap_bad == ["quote_not_in_snapshot"]:
+        text, _ = snapshot_text(s, pkg)
+        bad.extend(origin_problems(s, text))
+        if isinstance(q, str) and q.strip() and text is not None and web_fetch.quote_is_boilerplate(q, text):
+            bad.append("quote_boilerplate")
+    else:
+        bad.extend(origin_problems(s, None))
     return bad
+
+
+def gate_params(gate_cfg):
+    """(min quote chars, min quote words, max share of the source minimum that route-output sources may fill)."""
+    return (gate_cfg["min_quote_chars"], gate_cfg.get("min_quote_words", GATE_DEFAULTS["min_quote_words"]),
+            gate_cfg.get("max_route_output_share", GATE_DEFAULTS["max_route_output_share"]))
 
 
 def check_sources(doc, gate_cfg, now=None, pkg=None):
     """The research_sources gate over a parsed sources document. Returns {ok, reasons[], failures{reason: [source ids]},
     counts{}}. Reason codes: sources_not_a_list, too_few_sources, too_few_domains, duplicate_canonical_url and every
     code of validate_source. Only a source with no problem counts toward the minimums, so one without a verified snapshot
-    or with a quote that is not in its snapshot counts for nothing."""
+    or with a quote that is not in its snapshot counts for nothing. Sources whose text is a fleet route's output
+    (snapshot_origin route_output:*) may fill at most max_route_output_share of min_sources (and their domains count only
+    for those); counts report usable sources per origin."""
     reasons, failures = [], {}
     srcs = doc.get("sources") if isinstance(doc, dict) else None
     if not isinstance(srcs, list):
         return {"ok": False, "reasons": ["sources_not_a_list"], "failures": {},
                 "counts": {"sources": 0, "domains": 0, "usable": 0}}
-    seen, domains, usable = {}, set(), 0
+    mq_chars, mq_words, share = gate_params(gate_cfg)
+    route_cap = int(gate_cfg["min_sources"] * share)
+    seen, web_domains, route_domains, by_origin, web_usable, route_usable = {}, set(), [], {}, 0, 0
     for i, s in enumerate(srcs):
         sid = (s.get("id") if isinstance(s, dict) else None) or "#%d" % (i + 1)
-        probs = validate_source(s, gate_cfg["min_quote_chars"], now, pkg)
+        probs = validate_source(s, mq_chars, now, pkg, mq_words)
         key = canonical_url(s.get("url")) if isinstance(s, dict) and isinstance(s.get("url"), str) else ""
         if key and key in seen:
             probs.append("duplicate_canonical_url")
@@ -400,24 +544,36 @@ def check_sources(doc, gate_cfg, now=None, pkg=None):
         for p in probs:
             failures.setdefault(p, []).append(sid)
         if not probs:
-            usable += 1
-            domains.add(domain_of(s["url"]))
-    if len(srcs) < gate_cfg["min_sources"] or usable < gate_cfg["min_sources"]:
+            o = s.get("snapshot_origin")
+            by_origin[o] = by_origin.get(o, 0) + 1
+            if origin_kind(s) == "route_output":
+                route_usable += 1
+                route_domains.append(counted_domain(s))
+            else:
+                web_usable += 1
+                web_domains.add(counted_domain(s))
+    usable = web_usable + route_usable
+    route_counted = min(route_usable, route_cap)
+    domains = set(web_domains) | set(route_domains[:route_cap])
+    if len(srcs) < gate_cfg["min_sources"] or web_usable + route_counted < gate_cfg["min_sources"]:
         failures.setdefault("too_few_sources", [])
     if len(domains) < gate_cfg["min_domains"]:
         failures.setdefault("too_few_domains", [])
     reasons = sorted(failures)
     return {"ok": not reasons, "reasons": reasons, "failures": failures,
             "counts": {"sources": len(srcs), "usable": usable, "domains": len(domains),
-                       "min_sources": gate_cfg["min_sources"], "min_domains": gate_cfg["min_domains"]}}
+                       "min_sources": gate_cfg["min_sources"], "min_domains": gate_cfg["min_domains"],
+                       "usable_by_origin": dict(sorted(by_origin.items())), "web_fetch_usable": web_usable,
+                       "route_output_usable": route_usable, "route_output_counted": route_counted,
+                       "route_output_cap": route_cap, "max_route_output_share": share}}
 
 
-def merge_sources(existing, new, min_quote_chars=20, rejected=None):
+def merge_sources(existing, new, min_quote_chars=20, rejected=None, min_quote_words=None):
     """Append usable, new-canonical-URL sources from `new` to `existing`; the rest goes to `rejected` (list of dicts)."""
     out = list(existing)
     seen = {canonical_url(s["url"]) for s in out}
     for s in new:
-        probs = validate_source(s, min_quote_chars)
+        probs = validate_source(s, min_quote_chars, None, None, min_quote_words)
         key = canonical_url(s.get("url")) if isinstance(s, dict) and isinstance(s.get("url"), str) else ""
         if probs:
             if rejected is not None:
@@ -435,7 +591,7 @@ def number_sources(srcs):
     for i, s in enumerate(srcs):
         s["id"] = "S%d" % (i + 1)
         s["canonical_url"] = canonical_url(s["url"])
-        s["domain"] = domain_of(s["url"])
+        s["domain"] = counted_domain(s)
     return srcs
 
 
@@ -535,12 +691,34 @@ def build_request(pkg, max_claims=6):
             seen.add(q.lower())
             queries.append(q)
     question = title or "article topic"
+    block = fence_untrusted(["topic: " + prompt_safe(title, 200)] + ["claim: " + prompt_safe(c, 240) for c in claims]
+                            or ["claim: (none extracted)"], label="UNTRUSTED TOPIC TEXT")  # transcript and title are untrusted data
     prompt = ("Research this topic for a magazine-quality article and cite every claim with the URL of the page you read. "
               "Prefer primary and official sources, independent reporting and first-hand accounts, and include sources "
-              "that challenge the thesis.\n\nTopic: %s\n\nClaims to verify, correct or challenge:\n%s\n\nReturn a report "
-              "where every fact carries an inline link to the original page (no search-result or redirect links)."
-              % (title, "\n".join("- " + c for c in claims) or "- (none extracted)"))
+              "that challenge the thesis. The topic and the claims to verify, correct or challenge are in the block below.\n\n%s"
+              "\n\nReturn a report where every fact carries an inline link to the original page (no search-result or redirect links)."
+              % block)
     return {"title": title, "question": question, "claims": claims, "queries": queries, "prompt": prompt}
+
+
+def safe_value(text):
+    """An untrusted string as ONE argv value that no CLI can read as an option: whitespace collapsed, leading dashes removed."""
+    return re.sub(r"^[\s-]+", "", re.sub(r"\s+", " ", str(text or ""))).strip()
+
+
+def route_argv(template, q):
+    """argv of a route from its template with the untrusted query `q`. `--opt {q}` becomes `--opt=<value>`; a positional {q}
+    gets a value with no leading dash (safe_value), so a title such as "--help" or "-n 99" can never be parsed as a flag."""
+    out, v = [], safe_value(q)
+    for a in template:
+        if a == "{q}":
+            if out and out[-1].startswith("--") and "=" not in out[-1]:
+                out[-1] = out[-1] + "=" + v
+            else:
+                out.append(v)
+        else:
+            out.append(a.replace("{q}", v))
+    return out
 
 
 # ---------------------------------------------------------------- chain
@@ -567,6 +745,9 @@ def run_chain(cfg, request, out_dir, cap_s, adapters, clock=time.monotonic, on_a
         if not entry.get("enabled", True):
             res = unavailable(entry["name"], "disabled", "%s; re-enable after %s" % (
                 entry.get("disabled_reason"), entry.get("reenable_after")))
+        elif entry.get("adapter") == "gemini_deep_research" and not GEMINI_CODE_OPT_IN:
+            log.warning("%s: config enabled, code opt-in missing; not started", entry["name"])
+            res = unavailable(entry["name"], "disabled", "%s: GEMINI_CODE_OPT_IN is False in research.py, the config flag alone does not start it" % GEMINI_OPT_IN_REASON)
         elif left < min_attempt:
             res = unavailable(entry["name"], "cap_exhausted", "%.1fs left of the %.0fs research cap" % (max(left, 0.0), cap_s))
         else:
@@ -586,7 +767,7 @@ def run_chain(cfg, request, out_dir, cap_s, adapters, clock=time.monotonic, on_a
         before = len(collected)
         for s in res.sources:
             s.setdefault("provider", entry["name"])
-        collected = merge_sources(collected, res.sources, gate_cfg["min_quote_chars"], rejected)
+        collected = merge_sources(collected, res.sources, gate_cfg["min_quote_chars"], rejected, gate_params(gate_cfg)[1])
         if res.status == TIMEOUT:
             timed_out = True
         rec = {"provider": entry["name"], "status": res.status, "reason": res.reason, "detail": (res.detail or "")[:300],
@@ -796,28 +977,40 @@ def parse_rx_rows(stdout):
     return rows, errs
 
 
-def row_to_source(row, provider):
-    """A fleet ledger row as a source. The row is rx's own deterministic fetch of the thread or item; its text (title and
-    extract) is stored as the snapshot, so the quote is a substring of what rx returned. That is a thin snapshot, not the
-    whole page, and the README says so."""
-    title, quote = str(row.get("title") or "").strip(), str(row.get("quote") or "").strip()
+def row_to_source(row, provider, min_chars=20, min_words=None):
+    """A fleet ledger row as a source, or None when its body has no sentence that can serve as a quote. The row is what a fleet
+    route (rx) returned for the thread or item: its text (title and body) is stored as the snapshot, and the quote is cut by
+    code (web_fetch.pick_quote) from the body, so it is a proper excerpt. `snapshot_origin` is `route_output:<platform>`: the
+    text came from a route's output, not from an independent fetch of the page, and the gate counts it accordingly."""
+    title = str(row.get("title") or "").strip()
+    body = str(row.get("body") or row.get("text") or row.get("quote") or "").strip()
+    platform = str(row.get("platform") or "unknown")
+    url = str(row.get("url") or "").strip()
+    quote = web_fetch.pick_quote(body, title, min_chars, min_words=min_words)
+    if not quote:
+        return None
     fetched = row.get("fetched_at")
-    return {"url": str(row.get("url") or "").strip(), "title": title, "fetched_at": fetched, "quote": quote,
+    return {"url": url, "title": title, "fetched_at": fetched, "quote": quote,
             "provider": provider, "platform": row.get("platform"), "date": row.get("date"),
-            "verified_via": row.get("verified_via"), "evidence": row.get("status"),
-            "snapshot": {"text": (title + "\n" + quote + "\n").strip() + "\n", "fetched_at": fetched,
-                         "method": "rx_row:%s" % (row.get("platform") or "unknown"), "final_url": str(row.get("url") or "").strip()}}
+            "verified_via": row.get("verified_via"), "evidence": row.get("status"), "snapshot_origin": "route_output:%s" % platform,
+            "snapshot": {"text": (title + "\n" + body + "\n").strip() + "\n", "fetched_at": fetched,
+                         "method": "rx_row:%s" % platform, "final_url": url}}
+
+
+FETCH_JOIN_GRACE = 2.0  # seconds past the shared deadline that fetch_candidates still waits for running fetches to return
 
 
 def fetch_candidates(cands, left, provider, parallel=6, per_fetch=25.0, fetch=None, min_quote_chars=20, platform="web",
-                     verified_via="web_fetch.v1", limit=None):
+                     verified_via="web_fetch.v1", limit=None, min_quote_words=None):
     """Candidate pages ({"url", "claim"}, from untrusted text or a model) -> sources, through the public-host filter and the
     deterministic fetch step. Returns (sources, stats). A candidate is dropped, with a counted reason, when its URL fails
     urlpolicy or is a search, listing or redirect page, when the fetch fails or lands on such a URL, or when no sentence of
     the fetched text qualifies as a quote. The quote is cut from the fetched text by code (web_fetch.pick_quote); the
     candidate's `claim` only ranks sentences. The snapshot is the fetched text. `left()` is the seconds left of the
     caller's budget. `limit` caps how many surviving candidates are fetched (the filter runs first, so junk URLs cannot
-    crowd out good ones)."""
+    crowd out good ones). Every fetch gets min(per_fetch, left()) seconds as ONE absolute deadline (web_fetch.fetch_page), and
+    the whole phase stops at left() == 0: a fetch still running FETCH_JOIN_GRACE seconds after it is abandoned and counted as
+    fetch_deadline_exceeded."""
     fetch = fetch or web_fetch.fetch_page
     stats = {"candidates": 0, "fetched": 0, "dropped": {}}
 
@@ -847,30 +1040,42 @@ def fetch_candidates(cands, left, provider, parallel=6, per_fetch=25.0, fetch=No
         try:
             page = fetch(c["url"], t)
         except web_fetch.FetchError as ex:
-            return "fetch_" + ex.code, None
+            return (ex.code if ex.code == "fetch_deadline_exceeded" else "fetch_" + ex.code), None
         final = page.get("final_url") or c["url"]
-        why = urlpolicy.url_problem(final) or listing_reason(final)
+        why = final_url_problem(final)
         if why:
-            return "final_url_" + why, None
+            return why, None
         text = str(page.get("text") or "")[:SNAPSHOT_MAX_CHARS]
-        quote = web_fetch.pick_quote(text, c.get("claim"), min_quote_chars)
+        quote = web_fetch.pick_quote(text, c.get("claim"), min_quote_chars, min_words=min_quote_words)
         if not quote:
             return "no_quote", None
-        final = final.split("#")[0]
-        return None, {"url": final, "title": str(page.get("title") or "").strip()[:200] or domain_of(final),
+        final = strip_fragment(final)
+        chain = [strip_fragment(u) for u in (page.get("redirects") or [c["url"], final])]
+        crossed = domain_of(c["url"]) != domain_of(final)
+        return None, {"url": final, "requested_url": c["url"], "redirect_chain": chain, "redirected_cross_domain": crossed,
+                      "snapshot_origin": "web_fetch", "title": str(page.get("title") or "").strip()[:200] or domain_of(final),
                       "fetched_at": page["fetched_at"], "quote": quote, "provider": provider, "platform": platform,
                       "verified_via": verified_via, "evidence": "fetched_page",
                       "snapshot": {"text": text, "fetched_at": page["fetched_at"], "method": page.get("method") or "web_fetch.v1",
                                    "final_url": final}}
     out = []
     if todo:
-        with cf.ThreadPoolExecutor(max_workers=max(1, min(int(parallel), len(todo)))) as pool:
-            for why, src in [f.result() for f in [pool.submit(one, c) for c in todo]]:
-                if why:
-                    drop(why)
-                else:
-                    stats["fetched"] += 1
-                    out.append(src)
+        pool = cf.ThreadPoolExecutor(max_workers=max(1, min(int(parallel), len(todo))))
+        futs = [pool.submit(one, c) for c in todo]
+        _, pending = cf.wait(futs, timeout=max(left(), 0.0) + FETCH_JOIN_GRACE)
+        for f in pending:
+            f.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        for f in futs:
+            if f in pending:
+                drop("fetch_deadline_exceeded")
+                continue
+            why, src = f.result()
+            if why:
+                drop(why)
+            else:
+                stats["fetched"] += 1
+                out.append(src)
     return out, stats
 
 
@@ -915,7 +1120,7 @@ class FleetResearchAdapter(object):
             return self.proc(argv, t, env=env)
 
         try:
-            rc, out, err = call([tools["research-plan"], "--question", request["question"], "--mode", entry.get("mode", "standard"),
+            rc, out, err = call([tools["research-plan"], "--question=" + safe_value(request["question"]), "--mode", entry.get("mode", "standard"),
                                  "--platforms", ",".join(r["platform"] for r in routes), "--json", "--no-health", "--no-history"], 30)
         except procutil.ProcTimeout:
             return timeout(name, "research-plan did not finish inside the budget")
@@ -931,7 +1136,7 @@ class FleetResearchAdapter(object):
             rows_all = []
             for q in queries[:int(entry.get("queries_per_platform", 3))]:
                 try:
-                    rc2, so, se = call([tools["rx"], "--run-id", run_id] + [a.replace("{q}", q) for a in route["args"]])
+                    rc2, so, se = call([tools["rx"], "--run-id", run_id] + route_argv(route["args"], q))
                 except procutil.ProcTimeout:
                     with lock:
                         killed["n"] += 1
@@ -991,7 +1196,8 @@ class FleetResearchAdapter(object):
                     cands.append({"url": u, "claim": str(r.get("title") or "")})
             fetched_srcs, fetch_stats = fetch_candidates(cands, left, name, int(ex.get("parallel", 4)),
                                                          float(ex.get("per_fetch_seconds", 25)), self.fetch,
-                                                         int(entry.get("min_quote_chars", 20)), limit=int(ex.get("max", 16)))
+                                                         int(entry.get("min_quote_chars", 20)), limit=int(ex.get("max", 16)),
+                                                         min_quote_words=entry.get("min_quote_words"))
 
         rows_all, seen_rows = [], set()  # the fleet validator rejects duplicate canonical URLs, and queries overlap
         for r in collected:
@@ -1024,7 +1230,12 @@ class FleetResearchAdapter(object):
             notes.append("ledger write failed: %s" % ex2)
 
         # community rows: only what rx itself graded verified (an item page with a date and a verbatim extract)
-        srcs = [row_to_source(r, name) for r in rows_all if r.get("status") == "verified"] + fetched_srcs
+        route_srcs = [row_to_source(r, name, int(entry.get("min_quote_chars", 20)), entry.get("min_quote_words")) for r in rows_all
+                      if r.get("status") == "verified"]
+        no_excerpt = len([x for x in route_srcs if x is None])
+        srcs = [x for x in route_srcs if x] + fetched_srcs
+        if no_excerpt:
+            notes.append("%d route rows had no sentence usable as a quote" % no_excerpt)
         detail = "plan %s; %d rows (%d verified), %d linked pages fetched (%s); %s" % (
             run_id, len(rows_all), len(verified), len(fetched_srcs), json.dumps(fetch_stats.get("dropped") or {}, sort_keys=True),
             "; ".join(notes) or "no route errors")
@@ -1171,7 +1382,8 @@ class WebDiscoveryAdapter(object):
             return ProviderResult(ERROR, name, reason="error", extra=extra,
                                   detail="discovery returned no candidate URLs; %s" % ("; ".join(notes) or "empty reply"))
         srcs, stats = fetch_candidates(cands, lambda: t_end - clock(), name, int(entry.get("parallel", 8)),
-                                       float(entry.get("per_fetch_seconds", 25)), self.fetch, int(entry.get("min_quote_chars", 20)))
+                                       float(entry.get("per_fetch_seconds", 25)), self.fetch, int(entry.get("min_quote_chars", 20)),
+                                       min_quote_words=entry.get("min_quote_words"))
         extra["fetch"] = stats
         detail = "%d candidates, %d fetched with a verified quote, dropped %s; tokens %s" % (
             len(cands), len(srcs), json.dumps(stats["dropped"], sort_keys=True), json.dumps(usage, sort_keys=True))
@@ -1204,6 +1416,21 @@ def parse_json_obj(out):
         return v if isinstance(v, dict) else {}
     except (ValueError, IndexError):
         return {}
+
+
+LEASE_WORKER = "medium-deep-research"
+
+
+def held_leases(status_out, worker):
+    """Lease ids held by `worker` in a `research-lease status --json` answer: a list (or {"leases": [...]}) of objects with
+    `worker` and `lease_id` (or `id`). Anything else yields no ids. UNVERIFIED against the real wrapper's output shape."""
+    try:
+        v = json.loads((status_out or "").strip() or "null")
+    except ValueError:
+        return []
+    items = v.get("leases") if isinstance(v, dict) else v
+    return [str(x.get("lease_id") or x.get("id")) for x in (items if isinstance(items, list) else [])
+            if isinstance(x, dict) and x.get("worker") == worker and (x.get("lease_id") or x.get("id"))]
 
 
 def report_candidates(links):
@@ -1266,8 +1493,17 @@ class GeminiDeepResearchAdapter(object):
                 return unavailable(name, "desktop_reserved", "the desktop is reserved by its owner or the check failed (exit %s)" % rc)
             if not (re.search(r"reserved\s*[=:]\s*false", out or "", re.I) or re.search(r'"reserved"\s*:\s*false', out or "")):
                 return unavailable(name, "desktop_reserved", "desktop-reserve output not understood, adapter fails closed")
-            rc, out, err = wrapper(["acquire", "--lane", GEMINI_LANE, "--worker", "medium-deep-research", "--ttl",
-                                    str(int(budget_s + 60)), "--json"], 20)
+            try:
+                rc, out, err = wrapper(["acquire", "--lane", GEMINI_LANE, "--worker", LEASE_WORKER, "--ttl",
+                                        str(int(budget_s + 60)), "--json"], 20)
+            except procutil.ProcTimeout as ex:
+                # the wrapper may have taken the lease before it was killed: use its output if it has an id, else ask `status`
+                got = parse_json_obj(getattr(ex, "stdout", "")).get("lease_id")
+                if got:
+                    state["lease"] = got
+                else:
+                    state["stale"] = True
+                raise
             lease = parse_json_obj(out)
             if lease.get("lease_id"):
                 state["lease"] = lease["lease_id"]
@@ -1291,10 +1527,12 @@ class GeminiDeepResearchAdapter(object):
             if rc != 0 or not probe:
                 return unavailable(name, "lane_unavailable", "session probe extractor %s gave no answer: %s" % (
                     PROBE_EXTRACTOR, (parse_json_obj(out).get("error") or err or "")[:120]))
-            if probe.get("consent"):
+            if probe.get("consent") is True:
                 return unavailable(name, "consent_required", "a consent screen is showing; this adapter never accepts one")
             if probe.get("signed_in") is not True:
                 return unavailable(name, "signed_out", "the lane's Gemini session is not signed in")
+            if probe.get("consent") is not False:  # fail closed: a probe that does not say "no consent screen" is not a go
+                return unavailable(name, "consent_required", "the session probe did not report consent as false (absent or unreadable)")
             rc, out, err = wrapper(["extract", state["lease"], target, REPORT_EXTRACTOR, "--arg",
                                     "prompt=" + request["prompt"][:int(entry.get("prompt_max_chars", 3500))], "--wait", "1000"],
                                    max(t_end - clock(), 1.0))
@@ -1303,16 +1541,24 @@ class GeminiDeepResearchAdapter(object):
             cands = report_candidates(rep.get("links"))
             if rc != 0 or not cands:
                 return error(name, "report extractor returned no citations: %s" % (parse_json_obj(out).get("error") or err or "")[:120])
-            srcs, stats = fetch_candidates(cands, lambda: t_end - clock(), name, 6, 25.0, self.fetch, int(entry.get("min_quote_chars", 20)))
+            srcs, stats = fetch_candidates(cands, lambda: t_end - clock(), name, 6, 25.0, self.fetch, int(entry.get("min_quote_chars", 20)),
+                                           min_quote_words=entry.get("min_quote_words"))
             if not srcs:
                 return error(name, "no cited page survived the fetch; %s" % json.dumps(stats["dropped"], sort_keys=True))
             return ok(name, srcs, detail="%d cited pages fetched of %d citations" % (len(srcs), len(cands)), extra={"fetch": stats})
         except procutil.ProcTimeout:
             return timeout(name, "Deep Research stopped at its %.0fs sub-budget; process group killed" % budget_s)
         finally:
-            if state["lease"]:  # the wrapper's release closes every tab this lease opened, then frees the lane
+            ids = [state["lease"]] if state["lease"] else []
+            if state.get("stale") and not ids:  # acquire timed out with no id: release whatever lease this worker holds
                 try:
-                    self.proc([lease_tool, "release", state["lease"]], 5, env=env)
+                    _, so, _ = self.proc([lease_tool, "status", "--json"], 5, env=env)
+                    ids = held_leases(so, LEASE_WORKER)
+                except Exception:
+                    ids = []
+            for lid in ids:  # the wrapper's release closes every tab this lease opened, then frees the lane
+                try:
+                    self.proc([lease_tool, "release", lid], 5, env=env)
                 except Exception:
                     pass
 

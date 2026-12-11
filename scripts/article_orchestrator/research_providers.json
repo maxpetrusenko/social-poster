@@ -1,12 +1,14 @@
 {
-  "_doc": "research stage settings. Chain order = file order: Gemini Deep Research (shipped DISABLED), the fleet research CLIs (community threads and the pages they link to), then web discovery. research_cap_seconds is one monotonic budget for the whole stage, enforced by the orchestrator (rx has only a 120 s per-route limit and no global cap). 720 s is just above the slowest research phase measured in the Hermes baseline (run A, 2026-12-07: 677 s; run B, 2026-11-23: 332 s). share = the most of the cap one provider may use (fleet_research 0.4 of 720 s = 288 s), so the provider after it always has at least 432 s left. gate = the research_sources gate, numbers taken from the stricter of the two owner documents: the Hermes cron prompt asks for 20 opened unique external sources with a class mix, the V6 framework in medium-automation/FRAMEWORK.md sets no quota at all. Default = 20 sources and 8 distinct registrable domains. OPEN OWNER DECISION: keep the 20-source quota, or follow V6 and drop it; the default stays strict. The class mix is not checked by the gate. Every source must carry a fetched-content snapshot with its sha256 and a quote that is a verbatim substring of it. gemini_deep_research: lane general, port 9341 and host gemini.google.com are pinned in code (research.py); a config that sets lane, allowed_ports or app_url to anything else is a config error. web_discovery: `claude -p` on the Claude subscription, WebSearch as its only tool, names candidate URLs; each is fetched by code (public-host filter, pinned address) and its quote cut from the fetched text. No paid search or research API, no API key.",
+  "_doc": "research stage settings. Chain order = file order: Gemini Deep Research (shipped DISABLED), the fleet research CLIs (community threads and the pages they link to), then web discovery. research_cap_seconds is one monotonic budget for the whole stage, enforced by the orchestrator (rx has only a 120 s per-route limit and no global cap). 720 s is just above the slowest research phase measured in the Hermes baseline (run A, 2026-12-07: 677 s; run B, 2026-11-23: 332 s). share = the most of the cap one provider may use (fleet_research 0.4 of 720 s = 288 s), so the provider after it always has at least 432 s left. gate = the research_sources gate, numbers taken from the stricter of the two owner documents: the Hermes cron prompt asks for 20 opened unique external sources with a class mix, the V6 framework in medium-automation/FRAMEWORK.md sets no quota at all. Default = 20 sources and 8 distinct registrable domains. OPEN OWNER DECISION: keep the 20-source quota, or follow V6 and drop it; the default stays strict. The class mix is not checked by the gate. Every source must carry a snapshot with its sha256, a snapshot_origin written by code (web_fetch, or route_output:<route> for text a fleet route returned, which is not an independent re-fetch) and a quote that is a verbatim substring of the snapshot. Quote length: at least min_quote_words (12) words or min_quote_chars (80) characters, a repo choice. max_route_output_share (0.5, a repo choice): route-output sources may fill at most that share of min_sources, so one community platform cannot pass the gate alone. gemini_deep_research: enabling it needs the code constant GEMINI_CODE_OPT_IN in research.py as well as config (config alone is ignored with a logged reason); lane general, port 9341 and host gemini.google.com are pinned in code (research.py); a config that sets lane, allowed_ports or app_url to anything else is a config error. web_discovery: `claude -p` on the Claude subscription, WebSearch as its only tool, names candidate URLs; each is fetched by code (public-host filter, pinned address) and its quote cut from the fetched text. No paid search or research API, no API key.",
   "research_cap_seconds": 720,
   "min_attempt_seconds": 5,
   "cleanup_reserve_seconds": 6,
   "gate": {
     "min_sources": 20,
     "min_domains": 8,
-    "min_quote_chars": 20
+    "min_quote_chars": 80,
+    "min_quote_words": 12,
+    "max_route_output_share": 0.5
   },
   "providers": [
     {
@@ -27,6 +29,8 @@
       "share": 0.4,
       "mode": "standard",
       "queries_per_platform": 3,
+      "min_quote_chars": 80,
+      "min_quote_words": 12,
       "per_call_timeout_seconds": 120,
       "parallel": 4,
       "routes": [
@@ -99,7 +103,8 @@
       "fetch_reserve_seconds": 120,
       "parallel": 8,
       "per_fetch_seconds": 25,
-      "min_quote_chars": 20,
+      "min_quote_chars": 80,
+      "min_quote_words": 12,
       "note": "claude -p, --setting-sources '', prompt on stdin, WebSearch the only tool. Subscription route, no API key. Output is candidate URLs only."
     }
   ]

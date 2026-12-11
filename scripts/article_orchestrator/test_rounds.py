@@ -871,7 +871,8 @@ class LinksGateStrict(RoundCase):
         for i, u in enumerate(urls):
             q = "A verbatim extract number %d of the page that is long enough." % i
             srcs.append({"url": u, "title": "T%d" % i, "fetched_at": now, "quote": q,
-                         "snapshot": {"text": "Page.\n%s\n" % q, "fetched_at": now, "method": "test", "final_url": u}})
+                         "snapshot_origin": "web_fetch", "requested_url": u, "redirect_chain": [u], "redirected_cross_domain": False,
+                         "snapshot": {"text": "Page.\n%s\n" % q, "fetched_at": now, "method": "web_fetch.v1", "final_url": u}})
         doc = {"schema": research.SCHEMA, "partial": False, "sources": research.number_sources(srcs)}
         research.write_sources(self.pkg, doc)
         rep = research.gate_package(self.pkg, {"gate": {"min_sources": 1, "min_domains": 1, "min_quote_chars": 20}})

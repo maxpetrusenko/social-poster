@@ -20,9 +20,9 @@ sys.path.insert(0, SCRIPTS)
 from article_orchestrator import procutil, research, urlpolicy, web_fetch  # noqa: E402
 from article_orchestrator.research import ERROR, OK, TIMEOUT, UNAVAILABLE  # noqa: E402
 from article_orchestrator.test_orchestrator import put  # noqa: E402
-from article_orchestrator.test_research import FakeClock, FakeFetch, NOW, config, fake_page, snap_for, srcs  # noqa: E402
+from article_orchestrator.test_research import FakeClock, FakeFetch, NOW, config, fake_page, retarget, snap_for, srcs  # noqa: E402
 
-GATE = {"min_sources": 4, "min_domains": 2, "min_quote_chars": 20}
+GATE = {"min_sources": 4, "min_domains": 2, "min_quote_chars": 20, "min_quote_words": 6}
 
 
 class PublicHostPolicy(unittest.TestCase):
@@ -248,8 +248,7 @@ class SnapshotEvidence(unittest.TestCase):
         s = srcs(6, 6)
         hosts = ["a.siteX.com", "b.siteX.com", "c.d.siteX.com", "news.example.co.uk", "blog.example.co.uk", "other.org"]
         for x, h in zip(s, hosts):
-            x["url"] = "https://%s/p" % h
-            x["snapshot"] = snap_for(x)
+            retarget(x, "https://%s/p" % h)
         rep = research.check_sources({"sources": research.number_sources(s)}, dict(GATE, min_sources=6, min_domains=1))
         self.assertEqual(rep["counts"]["domains"], 3)
         self.assertEqual(research.domain_of("https://www.example.com.au/x"), "example.com.au")

@@ -576,9 +576,10 @@ def dry_research(ctx):
     n, d = g["min_sources"], g["min_domains"]
     srcs = []
     for i in range(n):
-        quote = "A fake verbatim extract for dry source number %d." % i
+        quote = "A fake verbatim extract for dry source number %d that carries enough words to pass the quote length rule." % i
         srcs.append({"url": "https://dry%d-example.com/item/%d" % (i % d, i), "title": "Dry source %d" % i, "fetched_at": now,
                      "quote": quote, "provider": "dry_run", "platform": "web",
+                     "snapshot_origin": "dry_run",
                      "snapshot": {"text": "Dry run page %d.\n%s\n" % (i, quote), "fetched_at": now, "method": "dry_run", "final_url": None}})
     req = {"question": "dry run", "queries": ["dry run"]}
     chain = {"sources": srcs, "rejected": [], "attempts": [], "partial": False, "sufficient": True, "seconds": 0.0,

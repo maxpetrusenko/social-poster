@@ -16,21 +16,55 @@ import urllib.parse
 BLOCKED_SUFFIXES = ("localhost", "local", "internal", "lan", "home", "corp", "intranet", "private", "localdomain",
                     "invalid", "test", "example", "arpa", "onion", "home.arpa")
 CGNAT = ipaddress.ip_network("100.64.0.0/10")
-_LABEL = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
-_TLD = re.compile(r"^(?:[a-z][a-z0-9-]*[a-z0-9]|xn--[a-z0-9-]+)$")
-_CTRL = re.compile(r"[\x00-\x20\x7f\\]")
+# Explicit lists: nothing here depends on how `ipaddress.is_global` and friends behave in a given Python version (they differ
+# between 3.9 and 3.13 for 6to4, site-local and several documentation ranges).
+V4_DENY = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+    "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4"))
+V6_DENY = tuple(ipaddress.ip_network(n) for n in (
+    "::/128", "::1/128", "fe80::/10", "fec0::/10", "fc00::/7", "ff00::/8", "2001:db8::/32", "3fff::/20", "100::/64",
+    "2001::/23", "2001:db8::/32", "5f00::/16"))
+V6_GLOBAL = ipaddress.ip_network("2000::/3")
+NET_6TO4 = ipaddress.ip_network("2002::/16")
+NET_TEREDO = ipaddress.ip_network("2001::/32")
+NET_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
+NET_COMPAT = ipaddress.ip_network("::/96")
+NET_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+NET_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+def _v4(n):
+    return ipaddress.IPv4Address(n & 0xFFFFFFFF)
 
 
 def ip_is_public(ip):
-    """True only for a globally routable address (ipaddress.is_global) outside the CGNAT range. IPv4-mapped IPv6 is unwrapped."""
+    """True only for a globally routable address. IPv6 forms that embed an IPv4 address are decoded and the IPv4 rule applies
+    to the embedded address(es): IPv4-mapped ::ffff:0:0/96, IPv4-compatible ::/96, NAT64 64:ff9b::/96, 6to4 2002::/16 (the
+    address after the prefix) and Teredo 2001::/32 (the server and the obfuscated client address); the local-use NAT64
+    prefix 64:ff9b:1::/48 is refused. Every other IPv6 address must be in 2000::/3 and outside the explicit deny list
+    (loopback, unspecified, link-local, site-local, unique-local, multicast, documentation, discard, protocol assignments).
+    IPv4: the explicit deny list (private, loopback, link-local, CGNAT, reserved, documentation, benchmarking, multicast)."""
     if isinstance(ip, str):
         ip = ipaddress.ip_address(ip.split("%")[0])
-    if getattr(ip, "ipv4_mapped", None) is not None:
-        ip = ip.ipv4_mapped
-    if ip.version == 4 and ip in CGNAT:
+    if ip.version == 4:
+        return not any(ip in n for n in V4_DENY)
+    n = int(ip)
+    if ip in NET_MAPPED or ip in NET_NAT64:
+        return ip_is_public(_v4(n))
+    if ip in NET_6TO4:
+        return ip_is_public(_v4(n >> 80))
+    if ip in NET_TEREDO:
+        return ip_is_public(_v4(n >> 64)) and ip_is_public(_v4(~n))
+    if ip in NET_NAT64_LOCAL:
         return False
-    return bool(ip.is_global) and not (ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_private
-                                       or ip.is_reserved or ip.is_unspecified)
+    if ip in NET_COMPAT:
+        return False  # ::/96 holds :: and ::1 and the deprecated IPv4-compatible form: never a public host
+    return ip in V6_GLOBAL and not any(ip in d for d in V6_DENY)
+
+
+_LABEL = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
+_TLD = re.compile(r"^(?:[a-z][a-z0-9-]*[a-z0-9]|xn--[a-z0-9-]+)$")
+_CTRL = re.compile(r"[\x00-\x20\x7f\\]")
 
 
 def host_problem(host):
