@@ -82,6 +82,7 @@
         "revise"
       ],
       "trigger": "links_retained",
+      "cap_since": "revise",
       "max_runs": 1,
       "timeout_s": 300,
       "kind": "model",

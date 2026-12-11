@@ -168,6 +168,8 @@ def expand_rounds(graph, rounds):
                             if b in ROUND_ENTRY else [ids.get(d, d) for d in src.get("needs", [])])
             if "trigger" in new:
                 new["trigger"] = ids.get(new["trigger"], new["trigger"])
+            if "cap_since" in new:
+                new["cap_since"] = ids.get(new["cap_since"], new["cap_since"])
             if "regate" in new:
                 rg = new["regate"] if isinstance(new["regate"], list) else [new["regate"]]
                 new["regate"] = [ids.get(x, x) for x in rg]

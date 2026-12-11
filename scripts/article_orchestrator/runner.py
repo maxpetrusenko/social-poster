@@ -418,9 +418,16 @@ class Runner(object):
         return not (sid in PRE_GATE_STAGE_IDS and role in PRE_GATE_ROLES)
 
     def repair_runs(self, sid):
-        """Distinct runs of a repair stage, counted from the stage log (survives restarts and --only)."""
+        """Distinct runs of a repair stage, counted from the stage log (survives restarts and --only). A stage with
+        cap_since (link_fix: "revise") counts only the runs after the newest ok run of that stage, so the cap is per
+        revision: a second run of the package gets its own fix attempt instead of inheriting the first run's."""
+        rows = self.read_log()
+        since = self.stages[sid].get("cap_since")
+        if since:
+            last = [i for i, r in enumerate(rows) if r.get("stage") == since and r.get("status") in ("ok", "fallback_used")]
+            rows = rows[last[-1] + 1:] if last else rows
         inv = set()
-        for r in self.read_log():
+        for r in rows:
             if r.get("stage") == sid and r.get("status") != "skipped_resume" and not str(r.get("reason") or "").startswith("repair_cap_reached"):
                 inv.add((r.get("run_id"), r.get("invocation")))
         return len(inv)

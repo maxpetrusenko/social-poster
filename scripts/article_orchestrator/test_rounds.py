@@ -872,6 +872,14 @@ class LinksGateStrict(RoundCase):
         self.assertEqual(self.make().run()["status"], "ok")
         self.assertEqual([g["status"] for g in self.rows("links_retained")], ["ok"])
 
+    def test_a_second_run_of_the_package_gets_its_own_link_fix(self):
+        self.plan["drop_links"] = ["https://example.com/regulator"]
+        self.write_plan()
+        self.assertEqual(self.make().run()["status"], "ok")
+        s = self.make().run()  # round on the revised text: the reviser drops the link again; the first run's fix does not count
+        self.assertEqual(s["status"], "ok", s)
+        self.assertEqual(len([r for r in self.rows("link_fix") if r["status"] == "ok"]), 2)
+
     def test_the_old_harness_check_keeps_its_behaviour_for_old_run_data(self):
         jh, _ = rounds.harness()
         md0 = "A [x](https://Example.com/a?Q=1) end.\n"
