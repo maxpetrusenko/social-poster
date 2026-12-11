@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -359,25 +360,23 @@ def extract_urls(md: str) -> List[str]:
     return out
 
 
-class _Follow308(urllib.request.HTTPRedirectHandler):
-    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
-
-
-_OPENER = urllib.request.build_opener(_Follow308)
-
-
-def http_status(url: str, timeout: int = 10) -> int:
+def http_status(url: str, timeout: int = 10, _depth: int = 0) -> int:
+    """HEAD then GET; follows 308 by hand (Python < 3.11 urllib does not)."""
     headers = {"User-Agent": "Mozilla/5.0 (compatible; judge-harness link check)"}
+    last = 0
     for method in ("HEAD", "GET"):
         try:
             req = urllib.request.Request(url, method=method, headers=headers)
-            with _OPENER.open(req, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 code = r.getcode()
             if code == 200:
                 return 200
             last = code
         except urllib.error.HTTPError as e:
             last = e.code
+            loc = e.headers.get("Location") if e.headers else None
+            if e.code == 308 and loc and _depth < 5:
+                return http_status(urllib.parse.urljoin(url, loc), timeout, _depth + 1)
         except Exception:
             last = 0
     return last
