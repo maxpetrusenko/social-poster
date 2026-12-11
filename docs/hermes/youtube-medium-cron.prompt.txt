@@ -52,6 +52,7 @@ Hard runtime rules:
 - Keep preview files live for at least 7 days or until Max explicitly asks to remove them.
 - Deploy through the public-site normal deploy from max-mini using Doppler `api_keys/prd` when needed; `api_keys/dev` may not exist on that host.
 - Verify the exact public preview URL from outside the local machine. Do not mark preview complete unless the clean phone URL returns HTTP 200 and contains the article title plus one unique research/source marker.
+- In workflow.json set `schemaVersion` to 2 and record the drafting model as `writer.model` (for example `"writer": {"model": "gpt-5.6-terra"}`) before the package gate runs; the gate fails `writer_model_missing` otherwise.
 - Package gate: before the review notification and before any Medium step, run `node scripts/verify-article-package.mjs <packageDir>`. It prints JSON with a `failed` list and exits 0 or 1. A nonzero exit is a stop: write the failed check ids into `workflow.json` as the blocker, fix them with a revision only if the revision budget allows, otherwise stop as `needs_human_resolution`. Do not notify, export, or mutate Medium until the gate exits 0.
 - When the article is ready for review, notify Max from max-mini with `hermes send --to matrix:hermes`. Include title, source URL, rating, loop count, public preview URL, and next action: `Review article`.
 - If `matrix:hermes` or `matrix:max` cannot be resolved, run `hermes send --list matrix --json` and send to the exact Matrix target id. Preserve literal `$THREAD_ID`; use Python/Node argv if needed to avoid shell expansion.

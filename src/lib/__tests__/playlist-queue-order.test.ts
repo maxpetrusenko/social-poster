@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { describeReason, loadPriority, orderQueue } from "../../../scripts/lib/playlist-queue.mjs";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { describeReason, findPendingVideos, loadPriority, orderQueue } from "../../../scripts/lib/playlist-queue.mjs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -74,6 +74,24 @@ describe("loadPriority", () => {
       expect((await loadPriority(join(dir, "missing.json"))).size).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("pending set agreement (picker and sync share findPendingVideos)", () => {
+  it("matches package dir names case-insensitively and both scripts use the shared function", async () => {
+    const root = mkdtempSync(join(tmpdir(), "pending-"));
+    try {
+      mkdirSync(join(root, "articles", "youtube-use-hermes-right-now-qqegio4juxg"), { recursive: true });
+      mkdirSync(join(root, "articles", "youtube-other-ABCDEFGHIJK"), { recursive: true });
+      const items = [video("QQEgIo4Juxg", 1), video("abcdefghijk", 2), video("freshvideo11", 3)];
+      const { pending } = await findPendingVideos(items, { workspaceRoot: root, packageSearchRoots: [] });
+      expect(pending.map((v: { videoId: string }) => v.videoId)).toEqual(["freshvideo11"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    for (const script of ["pick-next-playlist-video.mjs", "sync-youtube-medium-playlist-queue.mjs"]) {
+      expect(readFileSync(join(process.cwd(), "scripts", script), "utf8")).toContain("findPendingVideos(playlist.items");
     }
   });
 });

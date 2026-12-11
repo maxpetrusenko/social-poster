@@ -16,6 +16,7 @@ import {
   checkTimestampLinks,
   checkTitleThreshold,
   checkVersionCount,
+  checkWriterModelRecorded,
   countLabelDefinitionFragments,
   loadPackage,
   runChecks,
@@ -246,5 +247,19 @@ describe("reviewer differs from writer", () => {
   it("passes when families differ", () => {
     const pkg = { workflow: { writer: { model: "gpt-5.6-terra" } }, ratingEval: { reviewer: "claude" } };
     expect(checkReviewerDiffersFromWriter(pkg).ok).toBe(true);
+  });
+});
+
+describe("writer model recorded", () => {
+  it("exempts pre-schema-2 packages (the existing 60)", () => {
+    expect(checkWriterModelRecorded({ workflow: {}, version: {} }).ok).toBe(true);
+    expect(checkWriterModelRecorded({ workflow: { schemaVersion: 1 } }).ok).toBe(true);
+  });
+
+  it("fails schemaVersion 2 without writer.model and passes with it", () => {
+    const res = checkWriterModelRecorded({ workflow: { schemaVersion: 2 } });
+    expect(res.ok).toBe(false);
+    expect(res.id).toBe("writer_model_missing");
+    expect(checkWriterModelRecorded({ workflow: { schemaVersion: 2, writer: { model: "gpt-5.6-terra" } } }).ok).toBe(true);
   });
 });

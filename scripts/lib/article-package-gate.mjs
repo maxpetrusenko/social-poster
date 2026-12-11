@@ -229,6 +229,18 @@ export function modelFamily(model) {
   return value;
 }
 
+export const WRITER_MODEL_SCHEMA_VERSION = 2;
+
+/** Packages written at schemaVersion >= 2 must record writer.model; older packages are exempt. */
+export function checkWriterModelRecorded(pkg) {
+  const workflow = pkg.workflow || {};
+  const version = pkg.version || {};
+  const schema = Number(workflow.schemaVersion ?? version.schemaVersion ?? 0);
+  if (!(schema >= WRITER_MODEL_SCHEMA_VERSION)) return result("writer_model_missing", true, "pre-schema-2 package, exempt");
+  const writer = workflow.writer?.model ?? workflow.writerModel ?? version.writer?.model ?? version.writerModel ?? version.models?.writer;
+  return result("writer_model_missing", Boolean(writer), writer ? `writer ${writer}` : "schemaVersion >= 2 but writer.model not recorded in workflow.json");
+}
+
 export function checkReviewerDiffersFromWriter(pkg) {
   const workflow = pkg.workflow || {};
   const version = pkg.version || {};
@@ -252,6 +264,7 @@ export const CHECKS = [
   checkLabelDefinitionFragments,
   checkApprovalBeforeMutation,
   checkReviewerDiffersFromWriter,
+  checkWriterModelRecorded,
 ];
 
 export function runChecks(pkg) {

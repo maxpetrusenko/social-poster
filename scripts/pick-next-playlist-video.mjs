@@ -7,11 +7,9 @@ import {
   defaultPackageSearchRoots,
   describeReason,
   fetchPlaylist,
-  findArticleRecords,
-  hasPackage,
+  findPendingVideos,
   loadPriority,
   orderQueue,
-  videoIdsWithPackageDir,
 } from "./lib/playlist-queue.mjs";
 
 const args = process.argv.slice(2);
@@ -21,12 +19,10 @@ const priorityPath = process.env.PLAYLIST_PRIORITY_FILE || path.join(workspaceRo
 const playlistUrl = process.env.YOUTUBE_MEDIUM_PLAYLIST_URL || DEFAULT_PLAYLIST_URL;
 
 const playlist = await fetchPlaylist(playlistUrl);
-const records = await findArticleRecords(playlist.items.map((item) => item.videoId), {
+const { pending } = await findPendingVideos(playlist.items, {
   workspaceRoot,
   packageSearchRoots: defaultPackageSearchRoots(workspaceRoot),
 });
-const dirIds = videoIdsWithPackageDir(workspaceRoot, playlist.items.map((item) => item.videoId));
-const pending = playlist.items.filter((item) => !hasPackage(item.videoId, records, dirIds));
 const priority = await loadPriority(priorityPath);
 const { queue, untagged } = orderQueue(pending, priority);
 const present = (entry) => ({

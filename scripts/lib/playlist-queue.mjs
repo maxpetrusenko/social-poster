@@ -347,3 +347,18 @@ export function videoIdsWithPackageDir(workspaceRoot, videoIds) {
 export function hasPackage(videoId, records, dirIds) {
   return records.has(videoId) || dirIds.has(videoId);
 }
+
+/**
+ * Single source of truth for "which playlist items still need a package".
+ * Used by the picker and the sync script so both report the same set.
+ */
+export async function findPendingVideos(items, { workspaceRoot, packageSearchRoots }) {
+  const ids = items.map((item) => item.videoId);
+  const records = await findArticleRecords(ids, { workspaceRoot, packageSearchRoots });
+  const dirIds = videoIdsWithPackageDir(workspaceRoot, ids);
+  return {
+    records,
+    dirIds,
+    pending: items.filter((item) => !hasPackage(item.videoId, records, dirIds)),
+  };
+}

@@ -9,7 +9,7 @@ import {
   describeReason,
   extractMediumPostId,
   fetchPlaylist,
-  findArticleRecords,
+  findPendingVideos,
   loadPriority,
   orderQueue,
 } from "./lib/playlist-queue.mjs";
@@ -27,7 +27,7 @@ const packageSearchRoots = defaultPackageSearchRoots(WORKSPACE_ROOT);
 const generatedAt = new Date().toISOString();
 const playlist = await fetchPlaylist(playlistUrl);
 const mediumPosts = await fetchMediumPosts(mediumRssUrl);
-const articleRecords = await findArticleRecords(playlist.items.map((item) => item.videoId), {
+const { records: articleRecords, dirIds } = await findPendingVideos(playlist.items, {
   workspaceRoot: WORKSPACE_ROOT,
   packageSearchRoots,
 });
@@ -37,7 +37,7 @@ const ordered = orderQueue(playlist.items, priority);
 const items = ordered.queue.map((entry) => {
   const record = articleRecords.get(entry.videoId);
   const matchingMediumPost = findMatchingMediumPost(record, mediumPosts);
-  const queueItem = buildQueueItem(entry, record, matchingMediumPost);
+  const queueItem = !record && dirIds.has(entry.videoId) ? buildDirOnlyItem(entry) : buildQueueItem(entry, record, matchingMediumPost);
   return {
     ...queueItem,
     tier: entry.tier,
@@ -99,6 +99,27 @@ async function fetchMediumPosts(url) {
 }
 
 
+
+function buildDirOnlyItem(video) {
+  return {
+    ...video,
+    status: "needs_review",
+    statusLabel: "Needs approval",
+    needsApproval: true,
+    articleTitle: null,
+    articleSlug: null,
+    articlePackagePath: null,
+    articleFilePath: null,
+    dashboardUrl: null,
+    publicPreviewUrl: null,
+    mediumUrl: null,
+    mediumPublishedAt: null,
+    rating: null,
+    ratingTarget: RATING_TARGET,
+    nextAction: "Package directory found by video id; review it before Medium mutation.",
+    proof: ["Package directory name contains this video ID.", "No readable package metadata."],
+  };
+}
 
 function buildQueueItem(video, record, mediumPost) {
   if (!record) {
