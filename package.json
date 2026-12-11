@@ -18,7 +18,7 @@
     "test:e2e": "vitest run src/app/api/__tests__/auth-callback.e2e.test.ts src/lib/__tests__/tenancy.test.ts && npm run build && node scripts/e2e-smoke.mjs",
     "test:browser": "node scripts/browser-auth-smoke.mjs",
     "test:watch": "vitest",
-    "test:judge-harness": "python3 -m unittest scripts/test_judge_harness.py",
+    "test:judge-harness": "python3 -m unittest scripts/test_judge_harness.py scripts/test_defects_harness.py",
     "test:api": "npx tsx scripts/test-api.ts",
     "x-post-gate": "tsx scripts/x-post-gate.ts",
     "test:deploy-workflow": "node scripts/ci/verify-deploy-config.mjs",

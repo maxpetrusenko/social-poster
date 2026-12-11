@@ -56,3 +56,22 @@ Route specs: `claude:<model>` runs `claude -p` with tools, skills and settings o
 - Link gate: 401/403/429 are reported as `blocked`, not failures; medium.com and reuters.com block scripted requests, so those sources are not verified for existence.
 - Number-attribution and banned-pattern gates are regex heuristics and over- and under-report; the V6 format checker is the authority for structure.
 - Tests: `npm run test:judge-harness` (also run by `npm run test:unit` through `src/lib/__tests__/judge-harness.test.ts`). No model calls.
+
+## Protocol defects.v1 (`defects_harness.py`)
+
+Rubric scoring (v1, v2 above) hit a ceiling in pilots 1 and 2: unrevised drafts scored 8.4 to 9.7 where two outside reviewers gave 5 to 6, because a judge asked to credit strengths rewards any fluent draft. `defects_harness.py` asks the judge for faults only and moves the arithmetic into code. The rubric code paths and files stay for the record.
+
+1. Taxonomy as data: `defects.v1.json` holds 8 categories (unsupported or misattributed claim, thesis outruns evidence, borrowed reporting without credit, structure drift or repetition, aphorism or recap ending, other V6 prose bans, weak title or subtitle, padding), each with a definition and example, a severity scale (major 1.0, minor 0.4), `k` (0.6) and a written rationale. The file's sha256 is pinned in the code (`DEFECTS_V1_SHA256`) and stored on every row; a changed file is refused.
+2. Judge call: one text, blind. The judge lists every defect (category, severity, verbatim quote of at least 40 characters, one-sentence reason), at most 40, none required. Code checks each quote against the text (whitespace-normalized), drops and counts unverified items, rejects a quote that overlaps one already used in the same call, and retries a call with more than 30% unverified items once, then marks it `error`.
+3. Stable set: 3 runs per text per judge. Defects from different runs join when the category matches and the spans overlap by at least 50% of the shorter span. A defect counts when 2 of 3 runs report it; single-run-only clusters are counted as noise.
+4. Score by code: `10 - sum(weights of stable defects) * k`, floored at 0. Per-category stable counts and the deterministic prose-ban sub-score (from the gates) are reported beside it.
+5. Gain per arm, by code: a stable v0 defect whose quote is gone or changed in v1 and is not re-flagged as stable in v1 is `fixed`; a stable v1 defect that overlaps no stable v0 defect is `new` (and marked when its text already stood in v0). Gain = fixed weights minus new weights; the score delta is reported too. Blind order-swapped pairwise and the removed-source-link hard failure stay as cross-checks.
+6. Calibration: `--outside file.json` (draft -> `scores`, `weakness_quotes`) gives the share of outside weakness quotes that overlap a stable defect per judge.
+7. Transient errors: "Gateway draining", "not_ready", "Gateway shutting down", "Gateway inaccessible" and connection refused are retried after 30, 60 and 120 s without counting against `--max-calls`. One cheap probe per route runs before each batch; a route that stays down past the backoff is `route_down`, its cells are `route_down`, never model errors.
+
+```
+python3 scripts/judge/defects_harness.py smoke --out DIR --draft israel=PATH --judge gem=hermes:google-ai-ultra:gemini-4-hydrogen --judge ds=hermes:deepseek:deepseek-flash,fallback
+python3 scripts/judge/defects_harness.py run --out DIR --draft israel=PATH --draft panera=PATH --judge ... --feedback opus=claude:opus,degraded \
+  --feedback sonnetF=claude:sonnet,degraded --feedback gemini=hermes:google-ai-ultra:gemini-4-hydrogen --feedback self=SELF --outside outside.json
+python3 scripts/judge/defects_harness.py report DIR
+```
