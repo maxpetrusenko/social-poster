@@ -34,6 +34,9 @@ export type SiteJsonLdGraph = {
 const LOGO_PATH = "/logo-256.png";
 const LOGO_SIZE = 256;
 
+/** Profiles already linked from the public site (`src/app/docs/page.tsx` nav). */
+const SAME_AS = ["https://github.com/maxpetrusenko/social-poster"];
+
 /**
  * Google's supported `applicationCategory` value closest to what the site says
  * it is: a social media management and publishing surface for agencies and lean
@@ -84,6 +87,7 @@ export function buildSiteJsonLd(host?: string | null): SiteJsonLdGraph | null {
           width: LOGO_SIZE,
           height: LOGO_SIZE,
         },
+        sameAs: SAME_AS,
       },
       {
         "@type": "WebSite",
