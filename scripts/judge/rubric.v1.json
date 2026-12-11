@@ -1,0 +1,280 @@
+{
+  "name": "medium-draft-rubric",
+  "version": "v1",
+  "scale": "each criterion 0/1/2; total scaled to 10 = sum / (2 * criteria) * 10; category subscores scaled the same way",
+  "rules": [
+    "Judge only the text shown. Do not assume any fact is true because the text states it.",
+    "Score 2 only when the anchor for 2 is fully met. Score 1 when the anchor for 1 fits. Score 0 otherwise.",
+    "Any score below 2 needs a verbatim quote from the text as evidence. Copy the quote exactly, 3 to 40 words. If the defect is an absence, quote the passage where the element should be.",
+    "A score of 2 may include a short verbatim quote as evidence but does not need one."
+  ],
+  "categories": [
+    {
+      "id": "A",
+      "name": "Thesis and hook",
+      "criteria": [
+        {
+          "id": "A1",
+          "text": "The opening states a specific, checkable claim or question about a consequential subject within the first 120 words.",
+          "anchors": {
+            "0": "No identifiable claim in the opening, or only a generic framing of the topic.",
+            "1": "A claim is present but vague, hedged, or reached only after setup longer than 120 words.",
+            "2": "A specific, checkable claim naming the subject and its consequence appears in the first 120 words."
+          }
+        },
+        {
+          "id": "A2",
+          "text": "The hook rests on a concrete detail (a number, date, event, document, or named person), not a mood or abstraction.",
+          "anchors": {
+            "0": "The hook is a mood, a rhetorical flourish, or a scene with no verifiable detail.",
+            "1": "A concrete detail exists but is buried or secondary to atmosphere.",
+            "2": "The hook is led by a concrete, named, verifiable detail."
+          }
+        },
+        {
+          "id": "A3",
+          "text": "The thesis stays consistent: the body supports the opening claim without drifting, overclaiming scope, or leaving a central contradiction unresolved.",
+          "anchors": {
+            "0": "The body contradicts or abandons the thesis, or the claim is much broader than the evidence presented.",
+            "1": "The body mostly supports the thesis but one scope overreach or unresolved tension is visible.",
+            "2": "Scope of the claim matches the evidence presented and no central contradiction is left open."
+          }
+        },
+        {
+          "id": "A4",
+          "text": "A reader who knows nothing of the topic can tell in the opening why they should care and what they will learn.",
+          "anchors": {
+            "0": "Reader value is not stated or implied in the opening.",
+            "1": "Reader value is implied but needs inference or background knowledge.",
+            "2": "The opening makes the reader benefit or stake clear without outside knowledge."
+          }
+        }
+      ]
+    },
+    {
+      "id": "B",
+      "name": "Structure",
+      "criteria": [
+        {
+          "id": "B1",
+          "text": "Each section advances the argument with new evidence or explanation; none merely restates an earlier section.",
+          "anchors": {
+            "0": "Two or more sections restate earlier content with little that is new.",
+            "1": "One section is mostly restatement or filler.",
+            "2": "Every section adds evidence, mechanism, or a distinct application."
+          }
+        },
+        {
+          "id": "B2",
+          "text": "Section order follows a visible logic (chronology, cause to effect, claim to evidence) and headings describe what the section contains.",
+          "anchors": {
+            "0": "Order is arbitrary or headings are decorative and do not describe content.",
+            "1": "Order is mostly logical but one section is misplaced or one heading is uninformative.",
+            "2": "Order and headings let a skimmer follow the argument."
+          }
+        },
+        {
+          "id": "B3",
+          "text": "Paragraphs are developed and connected; the text is not a run of fragments or one-sentence paragraphs used for effect.",
+          "anchors": {
+            "0": "Frequent fragment stacks or one-line dramatic paragraphs.",
+            "1": "Occasional fragment stacks or one-line paragraphs for effect.",
+            "2": "Paragraphs are developed and transitions carry logic."
+          }
+        }
+      ]
+    },
+    {
+      "id": "C",
+      "name": "Evidence and attribution",
+      "criteria": [
+        {
+          "id": "C1",
+          "text": "Every number, date, and statistic is attributed to a named source or linked inline near the claim.",
+          "anchors": {
+            "0": "Several figures appear with no source or link nearby.",
+            "1": "Most figures are sourced but at least one important figure is not.",
+            "2": "All figures carry a nearby source or link."
+          }
+        },
+        {
+          "id": "C2",
+          "text": "Direct quotes are attributed to a named speaker or document and are not used to smuggle in rhetorical devices.",
+          "anchors": {
+            "0": "Quotes are unattributed, or quoted material supplies the article's dramatic lines.",
+            "1": "Quotes are attributed but one is padding or carries a rhetorical device.",
+            "2": "Every quote is attributed and earns its place."
+          }
+        },
+        {
+          "id": "C3",
+          "text": "Claims distinguish what a source reported from what the writer infers; inference is marked as inference.",
+          "anchors": {
+            "0": "Inference is presented as established fact throughout.",
+            "1": "Mostly separated but at least one inference reads as fact.",
+            "2": "Reported facts and the writer's inferences are clearly separated."
+          }
+        },
+        {
+          "id": "C4",
+          "text": "No invented scenes, quotes, experiences, test results, or hypotheticals dressed as real events.",
+          "anchors": {
+            "0": "A scene, quote, or test appears invented or unsupported by anything shown.",
+            "1": "A passage could be read as an invented scene or as an unlabelled hypothetical.",
+            "2": "No passage reads as invented; hypotheticals are labelled."
+          }
+        }
+      ]
+    },
+    {
+      "id": "D",
+      "name": "Specificity and original reporting",
+      "criteria": [
+        {
+          "id": "D1",
+          "text": "Claims name specific actors, places, amounts, and dates instead of 'many', 'some', 'experts', 'critics'.",
+          "anchors": {
+            "0": "Generic plurals and vague agents dominate.",
+            "1": "Mixed: some specifics, some vague agents on important points.",
+            "2": "Specifics dominate and vague agents are rare."
+          }
+        },
+        {
+          "id": "D2",
+          "text": "The article adds something a reader could not get from the first search result: a document, a cross-check, a computed comparison, or a non-obvious connection.",
+          "anchors": {
+            "0": "Content is a summary of widely available coverage.",
+            "1": "One addition beyond summary, thinly developed.",
+            "2": "At least one developed addition that changes how the reader understands the topic."
+          }
+        },
+        {
+          "id": "D3",
+          "text": "Examples are developed enough to teach: starting condition, action, result, limitation.",
+          "anchors": {
+            "0": "Examples are name-drops with no development.",
+            "1": "Examples have a result but omit conditions or limits.",
+            "2": "Key examples show condition, action, result, and limit."
+          }
+        }
+      ]
+    },
+    {
+      "id": "E",
+      "name": "V6 prose bans and AI tells",
+      "criteria": [
+        {
+          "id": "E1",
+          "text": "No corrective contrast ('not X, but Y', 'less about X, more about Y', 'X was never the issue; Y was', 'forget X').",
+          "anchors": {
+            "0": "Three or more corrective-contrast constructions.",
+            "1": "One or two corrective-contrast constructions.",
+            "2": "None."
+          }
+        },
+        {
+          "id": "E2",
+          "text": "No rhetorical question followed by the writer's own answer, and no announcing phrases ('the key fact is', 'here's the twist', 'the lesson is').",
+          "anchors": {
+            "0": "Three or more such devices.",
+            "1": "One or two such devices.",
+            "2": "None."
+          }
+        },
+        {
+          "id": "E3",
+          "text": "No aphorisms, quotable tag lines, or motivational closers; no fake paradoxes or coined labels for ordinary things.",
+          "anchors": {
+            "0": "Three or more aphorisms, tag lines, fake paradoxes, or coined labels.",
+            "1": "One or two.",
+            "2": "None."
+          }
+        },
+        {
+          "id": "E4",
+          "text": "No forced groups of three, repeated thesis statements, or recap paragraphs.",
+          "anchors": {
+            "0": "The thesis is restated in three or more places or the article recaps itself.",
+            "1": "One restatement or one forced triad.",
+            "2": "None."
+          }
+        },
+        {
+          "id": "E5",
+          "text": "Plain, specific word choice; no stock AI phrasing (e.g. 'landscape', 'tapestry', 'navigate', 'it is worth noting', 'in a world where').",
+          "anchors": {
+            "0": "Stock phrases appear repeatedly.",
+            "1": "One or two stock phrases.",
+            "2": "None."
+          }
+        }
+      ]
+    },
+    {
+      "id": "F",
+      "name": "Title and subtitle",
+      "criteria": [
+        {
+          "id": "F1",
+          "text": "The title names the subject and the payoff and is accurate to the body.",
+          "anchors": {
+            "0": "The title is vague, misleading, or promises something the body does not deliver.",
+            "1": "The title names the subject or the payoff but not both, or overstates slightly.",
+            "2": "Subject and payoff are explicit and the body delivers them."
+          }
+        },
+        {
+          "id": "F2",
+          "text": "The title is not a corrective contrast, a withheld answer, a manufactured threat, or an unsupported novelty claim.",
+          "anchors": {
+            "0": "The title uses one of these devices as its main mechanism.",
+            "1": "The title leans partly on one of these devices.",
+            "2": "None of these devices."
+          }
+        },
+        {
+          "id": "F3",
+          "text": "The subtitle adds scope, explanation, or stakes the title lacks and does not repeat the title.",
+          "anchors": {
+            "0": "Subtitle is absent, or repeats the title, or is a taglined slogan.",
+            "1": "Subtitle adds some information but is long, padded, or partly repeats the title.",
+            "2": "Subtitle adds scope or stakes concisely."
+          }
+        }
+      ]
+    },
+    {
+      "id": "G",
+      "name": "Ending and reader value",
+      "criteria": [
+        {
+          "id": "G1",
+          "text": "The ending adds a distinct implication, limit, or next step; it does not recap the article.",
+          "anchors": {
+            "0": "The ending is a recap or a slogan.",
+            "1": "The ending mixes recap with one new element.",
+            "2": "The ending adds a distinct implication, limit, or next step with no recap."
+          }
+        },
+        {
+          "id": "G2",
+          "text": "A reader finishes able to act, decide, or explain the topic to someone else; the takeaway is concrete.",
+          "anchors": {
+            "0": "No concrete takeaway.",
+            "1": "A takeaway exists but is general.",
+            "2": "A concrete takeaway the reader could use or repeat accurately."
+          }
+        },
+        {
+          "id": "G3",
+          "text": "The article states its own limits: what the evidence does not show or what remains unresolved.",
+          "anchors": {
+            "0": "No limits stated; conclusions read as settled throughout.",
+            "1": "A limit is stated in passing.",
+            "2": "At least one real limit or open question is stated precisely."
+          }
+        }
+      ]
+    }
+  ]
+}
