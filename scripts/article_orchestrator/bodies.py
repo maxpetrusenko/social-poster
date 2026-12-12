@@ -459,6 +459,21 @@ def check_cited_sources(ctx, text, stage, before=None):
     return added
 
 
+def v6_messages(ctx, name):
+    """What the V6 format verifier says about the article, one line per error (code, line, message). The package gate reports only
+    the codes; the writer cannot fix `subtitle_standalone_style` from a code alone. Deterministic, same script as the gate."""
+    verifier = os.path.expanduser(os.environ.get("MEDIUM_V6_VERIFIER") or preflight_mod.V6_DEFAULT)
+    if not os.path.isfile(verifier):
+        return []
+    try:
+        rc, out, _ = ctx.run(["python3", verifier, ctx.path(name)], cwd=REPO)
+        errs = json.loads(out).get("errors") or []
+    except Exception:
+        return []
+    return ["  - %s%s: %s" % (e.get("code"), " (line %s)" % e["line"] if e.get("line") else "", e.get("message")) for e in errs[:8]
+            if isinstance(e, dict)]
+
+
 def gate_fix(ctx):
     name, _ = current_article(ctx.pkg)
     if not name:
@@ -466,6 +481,8 @@ def gate_fix(ctx):
     try:
         report = json.loads(read(ctx, "evals/pre-review-gate.json"))
         failures = "\n".join("- %s: %s" % (c.get("id"), c.get("detail")) for c in report.get("checks", []) if not c.get("ok"))
+        if any(c.get("id") == "v6_format" and not c.get("ok") for c in report.get("checks", [])):
+            failures += "\nv6_format details (the verifier's own messages):\n" + "\n".join(v6_messages(ctx, name))
     except Exception:
         failures = "(gate report unreadable)"
     article = read(ctx, name)

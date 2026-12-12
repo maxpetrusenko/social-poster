@@ -834,6 +834,29 @@ class FreshnessLoop(VerifyHelpers, RoundCase):
         self.assertEqual(len(calls), runner.FRESH_PASSES)
 
 
+class V6Hints(TmpCase):
+    def test_gate_fix_gets_the_verifiers_messages_not_only_the_codes(self):
+        v6 = os.path.join(self.root, "v6.py")
+        put_file(v6, "import json,sys\nprint(json.dumps({'errors':[{'code':'subtitle_standalone_style','line':3,"
+                     "'message':'A subtitle cannot be a standalone bold or italic paragraph; use an H3.'}]}))\nsys.exit(1)\n")
+        put_file(os.path.join(self.pkg, "article-v1.md"), "# T\n\n*sub*\n\nbody\n")
+        ctx = mock.Mock()
+        ctx.path = lambda rel: os.path.join(self.pkg, rel)
+        ctx.run = lambda argv, cwd=None: procutil.run_group(argv, 20, cwd=cwd)
+        with mock.patch.dict(os.environ, {"MEDIUM_V6_VERIFIER": v6}):
+            lines = bodies.v6_messages(ctx, "article-v1.md")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("subtitle_standalone_style (line 3): A subtitle cannot be a standalone bold or italic paragraph; use an H3.", lines[0])
+        with mock.patch.dict(os.environ, {"MEDIUM_V6_VERIFIER": os.path.join(self.root, "missing.py")}):
+            self.assertEqual(bodies.v6_messages(ctx, "article-v1.md"), [])
+
+    def test_the_writer_prompt_states_the_subtitle_format(self):
+        with open(os.path.join(HERE, "prompts", "write_v1.txt")) as fh:
+            txt = fh.read()
+        self.assertIn("`### Subtitle text`", txt)
+        self.assertIn("never a bold or italic paragraph", txt)
+
+
 class TokenCost(unittest.TestCase):
     def test_hermes_providers_run_with_no_toolset(self):
         roles = model_call.load_roles()
