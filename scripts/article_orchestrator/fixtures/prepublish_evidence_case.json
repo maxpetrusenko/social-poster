@@ -1,0 +1,46 @@
+{
+ "note": "Trimmed copy of one real prepublish case (youtube-apple-ai-race-KSRsR7eSu7A, shadow run, review overall 5.0 with veto). Line numbers are the line numbers of the full stored files.",
+ "sources": {
+  "m5": {
+   "url": "https://www.apple.com/ae/newsroom/2026/03/apple-debuts-m5-pro-and-m5-max-to-supercharge-the-most-demanding-pro-workflows/",
+   "title": "Apple debuts M5 Pro and M5 Max",
+   "orig": "S28",
+   "lines": {
+    "19": "Scaling up from the M5 chip, M5 Pro pairs the up-to-18-core CPU with a next-generation up-to-20-core GPU featuring a Neural Accelerator in each core. With four additional CPU cores compared to M4 Pro, the new CPU architecture in M5 Pro significantly boosts multithreaded performance by up to 30 percent for pro workloads.2 M5 Pro supports up to 64GB of unified memory with higher unified memory bandwidth up to 307GB/s. With all these features, M5 Pro delivers over 4x the peak GPU compute compared to M4 Pro, and over 6x the peak GPU compute than M1 Pro for AI performance.2",
+    "25": "Featuring the same breakthrough GPU architecture with double the cores as M5 Pro, M5 Max pairs the 18-core CPU with an up-to-40-core GPU. The new CPU architecture offers up to 15 percent higher multithreaded performance when compared to M4 Max.2 M5 Max supports up to 128GB of unified memory with higher unified memory bandwidth up to 614GB/s. This bandwidth increase means users achieve incredible results when working with complex scenes, massive datasets, and higher token generation for LLMs. M5 Max offers over 4x the peak GPU compute compared to the previous generation, and over 6x the peak GPU compute than M1 Max for AI performance.2"
+   }
+  },
+  "futurum": {
+   "url": "https://futurumgroup.com/insights/has-apple-missed-the-on-device-ai-market-opportunity-in-mobile-and-pc/",
+   "title": "Has Apple Missed the On-Device AI Market Opportunity",
+   "orig": "S48",
+   "lines": {
+    "21": "What this suggests is that Apple, at least for the time being, may be losing the AI arms race in the consumer electronics segment: In Mobile, Android chipmakers like Qualcomm and MediaTek are several generations in with on-device AI SOCs – Qualcomm’s Snapdragon 8 Gen 3 leading the market. In PC, Microsoft and every major PC OEM (Acer, Asus, Dell, HP, Lenovo, Microsoft and Samsung) are out with Snapdragon X-powered “Copilot+ PCs,” which sport 40+ TOPS (trillions of operations per second) on the NPU (neural processing unit), with Intel and AMD coming in hot behind Qualcomm in the segment. Apple doesn’t appear to have an answer to this on-device AI capability in either segment just yet."
+   }
+  },
+  "release": {
+   "url": "https://www.apple.com/newsroom/2026/04/tim-cook-to-become-apple-executive-chairman-john-ternus-to-become-apple-ceo/",
+   "title": "Tim Cook to become Apple Executive Chairman",
+   "orig": "S23",
+   "lines": {
+    "9": "CUPERTINO, CALIFORNIA Apple announced that Tim Cook will become executive chairman of Apple’s board of directors and John Ternus, senior vice president of Hardware Engineering, will become Apple’s next chief executive officer effective on September 1, 2026. The transition, which was approved unanimously by the Board of Directors, follows a thoughtful, long-term succession planning process."
+   }
+  }
+ },
+ "transcript": {
+  "48": "",
+  "49": "[00:01:35.740] believe is Apple's five phase plan to win the AI race. But for this to make sense, I need to show",
+  "50": "",
+  "244": "",
+  "245": "[00:09:55.400] single biggest risk in Apple's AI strategy. But sitting underneath that risk is a hidden bet that",
+  "246": ""
+ },
+ "ledger_line": "    claim: \"Microsoft, Amazon, Google, and Meta will spend over $725 billion in 2026 building AI data centers.\"",
+ "article_paragraphs": {
+  "five_phase": "Sorting out which reading holds up requires stripping away inflated numbers. [One widely circulated five-phase thesis](https://www.youtube.com/watch?v=KSRsR7eSu7A) casts Apple's pivot as a secret masterstroke, asserting that Microsoft, Amazon, Google, and Meta will spend over $725 billion on AI data centers in 2026 while Apple pays Google roughly $1 billion a year for a model eight times smarter than anything built in Cupertino. Industry analysts do note that Apple's peers are spending far more annually on capital expenditure than Apple ([Spyglass](https://spyglass.org/the-captains-of-capex/)). Even so, neither the $725 billion four-company tally nor the $1 billion price tag and eightfold benchmark claim appears in the joint statement or verified public filings. What remains once those unverified figures are set aside is a real strategic puzzle. The open question is whether Apple can rent its foundation-model layer from Google while keeping structural leverage over OpenAI and Meta.",
+  "risk": "There is a sharper strategic vulnerability embedded in the Google deal, and [one bullish YouTube video, the same five-phase thesis cited above,](https://www.youtube.com/watch?v=KSRsR7eSu7A) flags it as Apple's single biggest risk. Treating Gemini as interchangeable plumbing only works if frontier models become a commodity. If frontier reasoning keeps compounding into a winner-take-most advantage, Apple has anchored its primary assistant to a direct competitor in mobile ecosystems. Worse, the collaboration arrives under intense antitrust scrutiny after a federal judge [barred Google from making exclusive deals](https://www.npr.org/2025/09/02/nx-s1-5478625/google-chrome-doj-antitrust-ruling) to keep its search engine as the default on phones and other devices. Regulatory pressure or shifting model economics could quickly test how temporary the Google bridge really is.",
+  "m5": "Over the past year, Apple has steadily upgraded that hardware base for local inference. The M5 chip introduced a 10-core GPU with a dedicated [Neural Accelerator in each core](https://www.apple.com/newsroom/2025/10/apple-unleashes-m5-the-next-big-leap-in-ai-performance-for-apple-silicon/), delivering more than four times the peak GPU AI compute of its predecessor, while [M5 Pro and M5 Max systems](https://www.apple.com/ae/newsroom/2026/03/apple-debuts-m5-pro-and-m5-max-to-supercharge-the-most-demanding-pro-workflows/) scale up to 128GB of unified memory. Paired with Apple's open-source [MLX array framework](https://github.com/ml-explore/mlx) ([Apple Open Source](https://opensource.apple.com/projects/mlx/), [WWDC25](https://developer.apple.com/videos/play/wwdc2025/315/)) and high-bandwidth desktops like the Mac Studio, Apple silicon in Mac Studio tests posts competitive local token-generation speeds on large open models such as Qwen3 235B, though those desktop results leave open how iPhones and the $599 MacBook Neo perform across the 2.5 billion device base ([Tom's Hardware](https://www.tomshardware.com/desktops/exploring-apple-silicons-local-ai-performance-with-the-mac-studio-and-m4-max-m4-max-beats-gb10-and-strix-halo-in-decode-throughput-but-memory-bandwidth-isnt-everything), [MacStories](https://www.macstories.net/notes/notes-on-early-mac-studio-ai-benchmarks-with-qwen3-235b-a22b-and-qwen2-5-vl-72b/), [9to5Mac](https://9to5mac.com/2025/11/20/apple-shows-how-much-faster-the-m5-runs-local-llms-compared-to-the-m4/?extended-comments=1)). Commentators at [adlrocha](https://adlrocha.substack.com/p/adlrocha-how-the-ai-loser-may-end) and [Spyglass](https://spyglass.org/the-captains-of-capex/) argue that Apple's long focus on chips tuned for battery life and thermal efficiency spares it from matching hyperscaler data-center CapEx dollar for dollar.",
+  "futurum": "Still, Apple does not hold an unchallenged monopoly on local AI hardware. Futurum Group argues that Android silicon vendors such as [Qualcomm and MediaTek](https://futurumgroup.com/insights/has-apple-missed-the-on-device-ai-market-opportunity-in-mobile-and-pc/) are several generations ahead in mobile on-device AI SoCs. State of AI similarly notes that the push toward local execution has been driven across the whole industry by [open-weight small models and NPU-equipped chips](https://www.stateof.ai/predictions/why-we-were-wrong-about-apple), rather than by Apple alone. Apple's possible advantage lies in shipping unified-memory Macs, iPhones, and services together at global scale, though the sources reviewed here offer no evidence yet that this integration outweighs the silicon gap. Rival hardware concepts remain mostly unverified rumor, including claims of a companion device from OpenAI and Jony Ive.",
+  "date": "In that context, John Ternus's promotion makes operational sense without needing a grand six-year conspiracy theory. [Apple's announcement](https://www.apple.com/newsroom/2026/04/tim-cook-to-become-apple-executive-chairman-john-ternus-to-become-apple-ceo/) elevates a longtime hardware engineering executive whom insiders had [widely expected to succeed Cook](https://fortune.com/article/who-is-john-ternus-new-apple-ceo-tim-cook-retirement/), though Apple's archived notice leaves the exact transition day truncated in public excerpts."
+ }
+}

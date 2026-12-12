@@ -23,10 +23,11 @@ import uuid
 import re
 
 try:
-    from . import bodies, hero, intake, model_call, procutil, research, rounds, tools
+    from . import bodies, evidence, hero, intake, model_call, procutil, research, rounds, tools
     from .redact import redact, redact_obj
 except ImportError:  # pragma: no cover
     import bodies
+    import evidence
     import hero
     import intake
     import model_call
@@ -659,6 +660,7 @@ class Runner(object):
             # the review belongs to the exact final text and to the sources and snapshots it was checked against
             parts["article"] = self.article_hash()
             parts["sources"] = research.gate_binding(self.pkg)
+            parts["evidence_inputs"] = evidence.input_hashes(self.pkg)  # the transcript, metadata and ledger the evidence table searches
         if s.get("body", sid) in rounds.JUDGE_STAGE_BASES:
             # a judge result belongs to the exact pre-revision and revised texts: another article must not resume it
             parts["judge_texts"] = rounds.judge_text_hashes(self.pkg, sid, s)

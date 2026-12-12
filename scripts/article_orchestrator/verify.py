@@ -25,9 +25,10 @@ import re
 import time
 
 try:
-    from . import bodies, model_call, research, rounds
+    from . import bodies, evidence, model_call, research, rounds
 except ImportError:  # pragma: no cover
     import bodies
+    import evidence
     import model_call
     import research
     import rounds
@@ -448,7 +449,7 @@ PREPUBLISH_DIMENSIONS = (
 PREPUBLISH_VERDICTS = ("supported", "partly_supported", "unsupported", "not_checkable")
 PREPUBLISH_MIN_FINDINGS = 3
 PREPUBLISH_PROMPT_CHARS = 110000  # most of the sources block of one review prompt (about 27,000 tokens)
-PREPUBLISH_SNAPSHOT_CHARS = 9000  # most of one cited source's stored snapshot shown to the reviewer
+PREPUBLISH_SNAPSHOT_CHARS = 900  # most of the lead of one cited source's stored snapshot in the sources block; the evidence table searches the whole text
 PREPUBLISH_ARTICLE_LINE = 4000
 PREPUBLISH_MIN_QUOTE = 80  # characters ...
 PREPUBLISH_MIN_QUOTE_WORDS = 12  # ... or words, after the fold: the research gate's meaningful-quote rule (research_providers.json gate)
@@ -468,12 +469,20 @@ class PrepublishInvalid(model_call.ModelError):
     stage_row = True
 
 
+class PrepublishContradictsEvidence(PrepublishInvalid):
+    """The reviewer said a claim is absent from the sources while the evidence table has a gated_source match for that sentence,
+    and still said so after one repair call that showed it the lines. The veto stays the reviewer's: no record is written."""
+    reason = "prepublish_reply_contradicts_evidence"
+
+
 class PrepublishInconsistent(PrepublishInvalid):
     """The reviewer's replies contradicted themselves (an unsupported finding with a passing score or no veto) after one repair."""
     reason = "prepublish_reply_inconsistent"
 
 
 INCONSISTENT = "inconsistent"  # the marker key of an inconsistency entry in QuoteError.bad
+EVIDENCE_CONFLICT = "evidence_conflict"  # the marker key of an entry that contradicts the evidence table
+EVIDENCE_REL = "evals/prepublish-evidence-v%d.json"
 
 
 def gated_sources(pkg):
@@ -533,10 +542,13 @@ def inconsistencies(veto, dims, findings):
     return out
 
 
-def prepublish_validator(jh, md, sources, pkg, min_findings=PREPUBLISH_MIN_FINDINGS):
+def prepublish_validator(jh, md, sources, pkg, min_findings=PREPUBLISH_MIN_FINDINGS, evidence_entries=None):
     """validator(obj, raw) -> the checked review. ValueError for a reply that breaks the schema; jh.QuoteError (repairable once)
     when a quote is not verbatim: an article_quote in the article, a source_quote in the stored snapshot of the cited source."""
     by_id = {s["id"]: s for s in sources}
+    transcript, _ = evidence.transcript_text(pkg)
+    if transcript:  # the video transcript is the article's own primary source: a finding may cite it as TRANSCRIPT
+        by_id[evidence.TRANSCRIPT_ID] = {"id": evidence.TRANSCRIPT_ID, "url": None, "title": "video transcript"}
     names = [d for d, _ in PREPUBLISH_DIMENSIONS]
     snaps = {}
 
@@ -545,7 +557,7 @@ def prepublish_validator(jh, md, sources, pkg, min_findings=PREPUBLISH_MIN_FINDI
 
     def snapshot(sid):
         if sid not in snaps:
-            text, bad = research.snapshot_text(by_id[sid], pkg)
+            text, bad = (transcript, None) if sid == evidence.TRANSCRIPT_ID else research.snapshot_text(by_id[sid], pkg)
             snaps[sid] = (research.norm_ws(text), _fold(jh, text)) if not bad else (None, None)
         return snaps[sid]
 
@@ -614,8 +626,14 @@ def prepublish_validator(jh, md, sources, pkg, min_findings=PREPUBLISH_MIN_FINDI
         if unverified:
             raise jh.QuoteError("invalid review: %d quote(s) not verbatim: %s" % (len(unverified), ", ".join(k for k, _ in unverified[:6])), unverified)
         clash = inconsistencies(obj["veto"], {n: dims[n] for n in names}, clean)
-        if clash:
-            raise jh.QuoteError("invalid review: inconsistent: " + "; ".join(clash[:6]), [(INCONSISTENT, c) for c in clash])
+        clash_ev = [evidence.conflict_text(c) for c in evidence.conflicts(clean, evidence_entries)] if evidence_entries else []
+        if clash or clash_ev:
+            what = []
+            if clash:
+                what.append("inconsistent: " + "; ".join(clash[:6]))
+            if clash_ev:
+                what.append("contradicts evidence: " + "; ".join(clash_ev[:3]))
+            raise jh.QuoteError("invalid review: " + " | ".join(what), [(INCONSISTENT, c) for c in clash] + [(EVIDENCE_CONFLICT, c) for c in clash_ev])
         return {"veto": obj["veto"], "overallScore": obj["overallScore"], "dimensions": {n: dims[n] for n in names},
                 "ignoredDimensions": sorted(k for k in dims if k not in names), "findings": clean,
                 "summary": str(obj.get("summary") or "")[:800]}
@@ -624,7 +642,8 @@ def prepublish_validator(jh, md, sources, pkg, min_findings=PREPUBLISH_MIN_FINDI
 
 def prepublish_repair_prompt(prompt, reply, bad):
     clash = [str(q)[:300] for k, q in bad if k == INCONSISTENT]
-    quotes = [(k, q) for k, q in bad if k != INCONSISTENT]
+    conflict = [str(q)[:700] for k, q in bad if k == EVIDENCE_CONFLICT]
+    quotes = [(k, q) for k, q in bad if k not in (INCONSISTENT, EVIDENCE_CONFLICT)]
     lines = "\n".join('- %s: "%s"' % (k, str(q)[:240].replace("\n", " ")) for k, q in quotes[:12])
     head = "\n\nYOUR PREVIOUS REPLY WAS REJECTED."
     if quotes:
@@ -633,6 +652,12 @@ def prepublish_repair_prompt(prompt, reply, bad):
         head += ("\nYour reply contradicts itself. Scores and veto must agree with your findings: a dimension with an unsupported "
                  "finding scores below %s and the veto is true.\n" % PREPUBLISH_PASS_MARK) + "\n".join("- " + c for c in clash)
         head += "\nCorrect it by re-checking the findings and the scores honestly; do not simply change one to match the other."
+    if conflict:
+        head += ("\nYour reply says a claim is absent from the sources, but the evidence table (searched over the full stored source texts) "
+                 "has gated_source lines for the same sentence:\n") + "\n".join("- " + c for c in conflict)
+        head += ("\nRe-read those lines. If a line supports the claim, correct the finding (verdict, source_id, source_quote copied from "
+                 "that line) and the scores and veto that follow from it. If you still hold that the line does not support the claim, "
+                 "say exactly why in note. Do not change a score just to match.")
     return (prompt + head
             + "\n\nPrevious reply:\n" + (reply or "")[:rounds.REPLY_KEEP_CHARS] + "\n\nReturn the complete JSON object again. Every "
             "article_quote must be copied exactly, character for character, from the article text between its fence markers (the words "
@@ -651,11 +676,13 @@ def _sources_block(jh, pkg, md, sources):
     full up to a per-source cap. Every field is one sanitised line inside one fence."""
     cited = {x["key"] for x in jh.visible_links(md)}
     cited_src = [s for s in sources if jh.norm_link_url(s["url"]) in cited]
-    per = max(1500, min(PREPUBLISH_SNAPSHOT_CHARS, (PREPUBLISH_PROMPT_CHARS * 2 // 3) // max(1, len(cited_src))))
+    per = max(500, min(PREPUBLISH_SNAPSHOT_CHARS, (PREPUBLISH_PROMPT_CHARS * 2 // 3) // max(1, len(cited_src))))
     lines, used = [], 0
     for s in cited_src:
         text, bad = research.snapshot_text(s, pkg)
         body = research.prompt_safe(text, per) if not bad else "(snapshot unreadable)"
+        if not bad and len(text) > per:
+            body += " [...lead only]"
         ln = "[%s] %s | %s | EXCERPT: %s" % (research.prompt_safe(s["id"], 12), research.prompt_safe(s["url"], 300),
                                             research.prompt_safe(s.get("title"), 160), body)
         lines.append(ln)
@@ -687,6 +714,21 @@ def fake_prepublish_reply(jh, md):
                                      "source_id": None, "source_quote": None, "note": "dry run"} for i, q in enumerate(qs)]})
 
 
+def evidence_record(pkg, name, h, ver, sources, entries):
+    """evals/prepublish-evidence-vN.json: the table the reviewer was given, bound to the article hash and to the files it was
+    searched in, so a human can audit a veto line by line. Read by nothing in the gate."""
+    bind = research.gate_binding(pkg) or {}
+    return {"schemaVersion": evidence.SCHEMA, "writtenBy": WRITER_BY, "kind": "prepublish_evidence", "articleFile": name, "articleHash": h,
+            "version": ver, "sourcesSha256": bind.get("sources_sha256"), "snapshotsSha256": bind.get("snapshots_sha256"),
+            "inputs": evidence.input_hashes(pkg), "gatedSources": len(sources),
+            "limits": {"linesPerSentence": evidence.MAX_LINES_PER_SENTENCE, "lineChars": evidence.CHUNK_CHARS,
+                       "tableChars": evidence.TABLE_CHARS, "maxEntries": evidence.MAX_ENTRIES},
+            "classes": {evidence.GATED: "gated research source (snapshot or recorded quote)",
+                        evidence.VIDEO: "the article's own primary source: counts only if the article attributes the claim to the video",
+                        evidence.LEDGER: "the writer's claim ledger: notes, never evidence"},
+            "entries": evidence.public(entries), "createdAt": model_call.now_iso()}
+
+
 def prepublish_record(ctx):
     """evals/prepublish-vN.json for the final article: the reliability review the exporter's prepublish check reads, written in the
     schema of the older flow (articleFile, articleHash, status, veto, overallScore, dimensions). A verifier route that never wrote,
@@ -712,9 +754,18 @@ def prepublish_record(ctx):
     skipped = []
     call = _verifier_call(ctx, excluded, cands, skipped)
     sblock, n_cited = _sources_block(jh, ctx.pkg, md, sources)
+    ev_rel = EVIDENCE_REL % ver
+    rounds._remove(ctx, ev_rel)
+    entries = evidence.lookup(md, ctx.pkg, sources)
+    ev_doc = evidence_record(ctx.pkg, name, h, ver, sources, entries)
+    rounds._jwrite(ctx, ev_rel, ev_doc)  # written before the model call: a human can audit a refused review too
+    with open(ctx.path(ev_rel), "rb") as fh:
+        ev_sha = bodies.sha256_bytes(fh.read())
+    eblock = research.fence_untrusted(evidence.render(entries).split("\n"), label="UNTRUSTED EVIDENCE TABLE")
     prompt = bodies.fill(bodies.prompt_for(ctx), dimensions="\n".join("- %s: %s" % d for d in PREPUBLISH_DIMENSIONS),
-                         min_findings=str(PREPUBLISH_MIN_FINDINGS), article_file=name, article=_article_block(md), sources=sblock)
-    validator = prepublish_validator(jh, md, sources, ctx.pkg)
+                         min_findings=str(PREPUBLISH_MIN_FINDINGS), article_file=name, article=_article_block(md), sources=sblock,
+                         evidence=eblock)
+    validator = prepublish_validator(jh, md, sources, ctx.pkg, evidence_entries=entries)
     fake = ctx.runner.fake_text(ctx.sid, fake_prepublish_reply(jh, md))
     got, res, down = None, None, False
     for attempt in range(1, rounds.SCORE_ATTEMPTS + 1):
@@ -729,6 +780,9 @@ def prepublish_record(ctx):
         if down and not any("invalid_output" in x.get("reason", "") for x in skipped):
             raise VerifierOutage("no verifier route gave a valid prepublish review: " + why)
         last = [x.get("reason", "") for x in skipped if "invalid_output" in x.get("reason", "")][-1:]
+        if last and "contradicts evidence" in last[0]:
+            raise PrepublishContradictsEvidence("the reviewer said claims are absent from the sources that the evidence table finds in a gated "
+                                                "source, also after one repair call that showed it the lines: " + why)
         if last and "invalid review: inconsistent" in last[0]:
             raise PrepublishInconsistent("the reviewer's replies contradicted themselves, also after one repair call: " + why)
         raise PrepublishInvalid("no reply passed the prepublish checks: " + why)
@@ -752,6 +806,9 @@ def prepublish_record(ctx):
         {"id": "bound_to_article_hash", "ok": True, "enforced": True, "detail": h},
         {"id": "verdicts_agree_with_scores_and_veto", "ok": True, "enforced": True,
          "detail": "no unsupported finding sits on a dimension scored at or above %s, and every unsupported finding comes with the veto" % PREPUBLISH_PASS_MARK},
+        {"id": "findings_agree_with_evidence_table", "ok": True, "enforced": True,
+         "detail": "no finding says a claim is absent from the sources while the evidence table has a gated_source match for its sentence"},
+        {"id": "evidence_table_bound_to_article_hash", "ok": ev_doc["articleHash"] == h, "enforced": True, "detail": "%s sha256 %s" % (ev_rel, ev_sha)},
         {"id": "overall_is_lowest_dimension", "ok": got["overallScore"] <= lowest, "enforced": False,
          "detail": "reviewer gave overall %s, lowest dimension %s; recorded as given, not changed" % (got["overallScore"], lowest)},
     ]
@@ -764,6 +821,9 @@ def prepublish_record(ctx):
         "scoreNote": "scores are the reviewer's own, recorded as given; the exporter's 9.5 rule decides publishability, not this record",
         "findings": got["findings"], "summary": got["summary"], "ignoredDimensions": got["ignoredDimensions"],
         "dimensionDefinitions": dict(PREPUBLISH_DIMENSIONS), "checks": checks,
+        "evidence": {"file": ev_rel, "sha256": ev_sha, "articleHash": h, "entries": len(entries),
+                     "entriesWithGatedMatch": len([e for e in entries if any(l["class"] == evidence.GATED for l in e["lines"])]),
+                     "entriesNoMatch": len([e for e in entries if not e["lines"] and not e.get("common_only")])},
         "gatedSources": {"count": len(sources), "linkedInArticle": n_cited, "sourcesSha256": sbind.get("sources_sha256"),
                          "snapshotsSha256": sbind.get("snapshots_sha256")},
         "reviewer": route["provider"], "reviewerModel": route["model"], "reviewerFamily": route["family"], "reviewerRoute": route,
