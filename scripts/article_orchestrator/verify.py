@@ -174,11 +174,15 @@ def _verifier_call(ctx, excluded, cands, skipped):
 
     def call(prompt, fake_text):
         for p in cands:
+            if model_call.skip_for_gateway(ctx, p):
+                skipped.append({"provider": p["name"], "reason": "skipped: hermes gateway unreachable on route %s" % ctx.gateway_down_by})
+                continue
             try:
                 res = ctx.call_model("verifier", prompt, fake_text=fake_text, only=[p["name"]], skip_families=())
             except (model_call.ForbiddenCredential, model_call.IndependenceError):
                 raise
             except model_call.ModelError as ex:
+                model_call.note_gateway_down(ctx, ex, p)
                 skipped.append({"provider": p["name"], "reason": "%s: %s" % (ex.reason, str(ex)[:160])})
                 continue
             if not ctx.runner.dry_run and res.family in excluded:
