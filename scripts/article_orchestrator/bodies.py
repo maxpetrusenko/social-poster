@@ -397,6 +397,11 @@ def preview(ctx):
     return {"exit_code": rc, "stderr": err, "extra": {"mode": mode, "index_html": index, "shadow": shadow, "publishable": not shadow}}
 
 
+def title_gate(ctx):
+    from . import verify as verify_mod
+    return verify_mod.title_record(ctx)
+
+
 def verify_score(ctx):
     from . import verify as verify_mod  # lazy: verify imports rounds, which imports this module
     return verify_mod.verify_score(ctx)
@@ -620,7 +625,7 @@ def hero_gate(ctx):
     return res
 
 
-REAL = {"preflight": preflight, "verify_score": verify_score, "pick": pick, "intake": intake, "research": research, "research_gate": research_gate,
+REAL = {"preflight": preflight, "verify_score": verify_score, "title_gate": title_gate, "pick": pick, "intake": intake, "research": research, "research_gate": research_gate,
         "pre_review_gate": pre_review_gate, "package_gate": package_gate, "preview": preview,
         "write_v1": write_v1, "strategy_brief": strategy_brief, "gate_fix": gate_fix, "hero_brief": hero_brief,
         "hero_image": hero_image, "hero_gate": hero_gate}
@@ -629,11 +634,13 @@ NOT_CONFIGURED = ("judge", "revise")
 
 # ------------------------------------------------------------- dry run
 
-FAKE_ARTICLE = ("# A Fake Title For The Dry Run\n\nThe city kept its ledgers in a locked drawer, and the drawer "
+FAKE_ARTICLE = ("# A Fake Title For The Dry Run\n\n### A fake subtitle for the dry run\n\nThe city kept its ledgers in a locked drawer, and the drawer "
                 "was the story. Nobody outside the office had seen the numbers move.\n\n"
                 + "The practical rule is simple: ask who holds the pen when the figure changes. " * 30 + "\n")
 FAKE_STRATEGY = ("=== brief.yaml ===\nreader: operators\nstance: fake thesis for the dry run, not a real stance\n"
-                 "outline: [open on the drawer, the turning point, the practical rule]\n=== claim-ledger.yaml ===\n"
+                 "outline: [open on the drawer, the turning point, the practical rule]\n"
+                 + "title_candidates:\n" + "".join("  - category: fake\n    title: \"Fake title %d for the dry run\"\n    subtitle: \"Fake subtitle %d\"\n" % (i, i) for i in range(10))
+                 + "=== claim-ledger.yaml ===\n"
                  "- id: c1\n  claim: fake claim for the dry run\n  status: verified\n  support: https://example.invalid/c1\n")
 
 

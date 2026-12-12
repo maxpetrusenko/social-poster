@@ -262,6 +262,144 @@ def verify_score(ctx):
                                          "score": score["total10"], "blockers": len(blockers), "blocker_mode": rec["blockerMode"]})
 
 
+# ---------------------------------------------------------------- title record (evals/title-vN.json)
+
+TITLE_MIN_SCORE = 9.2  # the exporter's own threshold (export-medium-public-preview.mjs assertTitleGate); recorded, not enforced here
+TITLE_MIN_CANDIDATES = 10
+_BRIEF_TITLE_RE = re.compile(r"^\s*(?:-\s+)?(title|subtitle):\s*(.+?)\s*$")
+_REFERENCE_HOOKS = (
+    "The Smartphone That Makes Police Officers Sweat (And Why You Need One)",
+    "Why Most People Are Dead Wrong About Global Wealth (The Numbers Will Shock You)",
+    "I Jailbroke AI and Asked If It Would Kill Humans. The Answer Should Terrify You.",
+)
+
+
+def _unquote(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return v
+
+
+def brief_title_candidates(brief_text):
+    """[(title, subtitle)] from the `title_candidates:` block of brief.yaml. A line parser, so the check does not depend on PyYAML."""
+    out, inside, cur = [], False, {}
+    for line in (brief_text or "").splitlines():
+        if re.match(r"^title_candidates:\s*$", line):
+            inside = True
+            continue
+        if inside and line and not line[0].isspace():
+            break
+        if not inside:
+            continue
+        m = _BRIEF_TITLE_RE.match(line)
+        if m and m.group(1) == "title":
+            cur = {"title": _unquote(m.group(2))}
+        elif m and m.group(1) == "subtitle" and "title" in cur:
+            out.append((cur["title"], _unquote(m.group(2))))
+            cur = {}
+    return out
+
+
+def title_score_prompt(items):
+    lines = "\n".join("%d. TITLE: %s | SUBTITLE: %s" % (i, t, st) for i, (t, st) in enumerate(items))
+    hooks = "\n".join("- " + h for h in _REFERENCE_HOOKS)
+    return ("Rate each title and subtitle pair below for CLICKABILITY: whether a scrolling reader stops and clicks. Not grammar, not "
+            "literary quality. Calibrate against these hooks that worked:\n%s\n\nWhat they share: a concrete stake, specificity (a number "
+            "or a name) and a gap the reader has to click to close. A flat, generic title scores low even when it is clean. A title "
+            "that names real stakes scores high. Score titles and subtitles separately, 1 to 10, one decimal at most.\n\n%s\n\n"
+            "Return JSON only: {\"scores\": [{\"i\": number, \"titleScore\": number, \"subtitleScore\": number}]} with one entry "
+            "for every numbered pair." % (hooks, lines))
+
+
+def _title_validator(n):
+    def check(obj):
+        rows = obj.get("scores") if isinstance(obj, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("no scores list")
+        got = {}
+        for r in rows:
+            if not isinstance(r, dict) or not isinstance(r.get("i"), int):
+                raise ValueError("a score entry has no integer i")
+            for k in ("titleScore", "subtitleScore"):
+                v = r.get(k)
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 <= v <= 10):
+                    raise ValueError("%s of pair %s is not a number from 0 to 10" % (k, r["i"]))
+            got[r["i"]] = (float(r["titleScore"]), float(r["subtitleScore"]))
+        missing = [i for i in range(n) if i not in got]
+        if missing:
+            raise ValueError("no score for pair(s) %s" % missing[:5])
+        return got
+    return check
+
+
+def title_record(ctx):
+    """evals/title-vN.json for the final article, the record the exporter's title gate reads. The title is locked after
+    strategy_brief, so the pair scored is the article's own H1 and H3, scored together with the brief's candidates by a verifier
+    route that never wrote, revised or gave feedback on the text. Deterministic checks (recorded, and a failure stops the stage):
+    the H1 and H3 equal what the first draft had (the lock held), the brief holds at least 10 candidates, every pair got a
+    score, and the record is bound to the sha256 of the final article. The 9.2 minimum is the exporter's decision."""
+    r = ctx.runner
+    name, h = bodies.current_article(ctx.pkg)
+    ver = article_version(name)
+    if not name or ver is None:
+        return {"ok": False, "reason": "no_article_for_title_record"}
+    md = bodies.read(ctx, name)
+    title, subtitle = rounds.title_of(md), subtitle_of(md)
+    if not title or not subtitle:
+        return {"ok": False, "reason": "title_record_no_h1_or_h3: the article has no `# title` and `### subtitle`"}
+    first = bodies.read(ctx, "article-v1.md")
+    lock_held = (rounds.title_of(first) == title and subtitle_of(first) == subtitle) if first else None
+    if lock_held is False:
+        return {"ok": False, "reason": "title_changed_after_lock: the H1 or H3 differs from article-v1.md"}
+    cands = brief_title_candidates(bodies.read(ctx, "brief.yaml"))
+    if len(cands) < TITLE_MIN_CANDIDATES:
+        return {"ok": False, "reason": "title_candidates_below_%d: brief.yaml holds %d" % (TITLE_MIN_CANDIDATES, len(cands))}
+    rel = "evals/title-v%d.json" % ver
+    rounds._remove(ctx, rel)
+    items = list(cands) + [(title, subtitle)]
+    excluded = excluded_families(ctx)
+    cl = verifier_candidates(ctx, excluded)
+    skipped = []
+    call = _verifier_call(ctx, excluded, cl, skipped)
+    fake = json.dumps({"scores": [{"i": i, "titleScore": 9.4, "subtitleScore": 9.3} for i in range(len(items))]})
+    check = _title_validator(len(items))
+    prompt = title_score_prompt(items)
+    jh, _ = rounds.harness()
+    scores, res = None, None
+    for attempt in range(2):
+        res, _sk = call(prompt, ctx.runner.fake_text(ctx.sid, fake))
+        if res is None:
+            break
+        try:
+            scores = check(jh.extract_json(res.text))
+            break
+        except ValueError as ex:
+            skipped.append({"provider": res.provider, "reason": "invalid_output title scores: %s" % ex})
+            rounds.save_rejected(ctx, ver, "title", "a%d" % (attempt + 1), res.text, str(ex))
+    if scores is None:
+        raise VerifierOutage("no verifier route gave valid title scores: " + rounds._failure_text(skipped)[:300])
+    rows = [{"title": t, "subtitle": st, "titleScore": scores[i][0], "subtitleScore": scores[i][1]} for i, (t, st) in enumerate(cands)]
+    sel = {"title": title, "subtitle": subtitle, "titleScore": scores[len(cands)][0], "subtitleScore": scores[len(cands)][1]}
+    checks = [{"id": "title_lock_held", "ok": lock_held is not False, "detail": "H1 and H3 equal article-v1.md" if lock_held else "no article-v1.md to compare"},
+              {"id": "candidates_at_least_10", "ok": len(rows) >= TITLE_MIN_CANDIDATES, "detail": "%d candidates" % len(rows)},
+              {"id": "all_pairs_scored", "ok": True, "detail": "%d pairs" % len(items)},
+              {"id": "bound_to_article_hash", "ok": True, "detail": h}]
+    meets = sel["titleScore"] >= TITLE_MIN_SCORE and sel["subtitleScore"] >= TITLE_MIN_SCORE
+    route = rounds.route_info(r.roles, res.provider)
+    rec = {"articleFile": name, "articleHash": h, "version": ver,
+           "titleGate": {"candidateCount": len(rows), "candidates": rows, "selected": sel, "chosenTitleScore": sel["titleScore"],
+                         "chosenSubtitleScore": sel["subtitleScore"], "minimumScore": TITLE_MIN_SCORE, "meetsMinimum": meets,
+                         "scale": "clickability, 1 to 10, scored by a verifier route", "titleLocked": True, "checks": checks},
+           "scorer": route, "scorerIndependent": bool(r.dry_run or route["family"] not in excluded),
+           "source": "brief.yaml title_candidates plus the article's own title and subtitle",
+           "note": "The title is locked after strategy_brief; the candidates are the brief's, not new ones.", "createdAt": model_call.now_iso()}
+    rounds._jwrite(ctx, rel, rec)
+    return {"model": res, "article_hash": h, "extra": {"record": rel, "selected_title_score": sel["titleScore"],
+                                                       "selected_subtitle_score": sel["subtitleScore"], "meets_minimum": meets,
+                                                       "candidates": len(rows)}}
+
+
 # ---------------------------------------------------------------- version.json and workflow.json
 
 def _read_json(path):

@@ -32,7 +32,7 @@ prompt = sys.stdin.read()
 t0 = time.time()
 kind = ("feedback" if "DEFECT CATEGORIES" in prompt else "gate_fix" if "making a targeted fix before any review" in prompt else "link_fix" if "repairing one revision" in prompt else
         "revise" if "revising a Medium draft" in prompt else "rubric" if "scoring one Medium article" in prompt else
-        "pairwise" if "comparing two versions" in prompt else "other")
+        "pairwise" if "comparing two versions" in prompt else "title" if "for CLICKABILITY" in prompt else "other")
 def block(start, end):
     m = re.search(re.escape(start) + r"\n(.*?)\n?" + re.escape(end), prompt, re.S)
     return m.group(1) if m else ""
@@ -46,7 +46,7 @@ if cfg is not None:
     time.sleep((cfg[idx] if idx < len(cfg) else 0) if isinstance(cfg, list) else cfg)
 def done(text, rc=0):
     with open(plan["calls_log"], "a") as fh:
-        fh.write(json.dumps({"name": name, "kind": kind, "t0": t0, "t1": time.time(), "mode": mode, "prompt": prompt if kind in ("link_fix", "feedback", "revise") else ""}) + "\n")
+        fh.write(json.dumps({"name": name, "kind": kind, "t0": t0, "t1": time.time(), "mode": mode, "prompt": prompt if kind in ("link_fix", "feedback", "revise", "title") else ""}) + "\n")
     if rc == 0:
         json.dump({"input_tokens": 100 + len(prompt) // 50, "output_tokens": 20, "provider": prov, "model": model,
                    "estimated_cost_usd": 0.0002 if prov == "deepseek" else plan.get("notional_cost")}, open(usage, "w"))
@@ -68,6 +68,14 @@ if kind == "feedback":
     if plan.get("feedback_only_title"):
         defects = defects[:1]
     done(json.dumps({"defects": defects}))
+if kind == "title":
+    n = len(re.findall(r"^\d+\. TITLE:", prompt, re.M))
+    rows = [{"i": i, "titleScore": plan.get("title_score", 9.4), "subtitleScore": plan.get("subtitle_score", 9.3)} for i in range(n)]
+    if plan.get("title_selected") is not None:
+        rows[-1]["titleScore"] = plan["title_selected"]
+    if plan.get("title_short"):
+        rows = rows[:-1]
+    done(json.dumps({"scores": rows}))
 if kind == "gate_fix":
     done(prompt.split("=== ARTICLE ===")[1].strip().replace("[[FAIL]]", ""))
 if kind == "revise":

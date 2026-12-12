@@ -834,6 +834,95 @@ class FreshnessLoop(VerifyHelpers, RoundCase):
         self.assertEqual(len(calls), runner.FRESH_PASSES)
 
 
+class TitleRecord(VerifyHelpers, RoundCase):
+    BRIEF = "reader: x\ntitle_candidates:\n" + "".join(
+        "  - category: c\n    title: \"Candidate title number %d about rail fares\"\n    subtitle: \"Candidate subtitle %d\"\n" % (i, i)
+        for i in range(10)) + "hero_direction: x\n"
+
+    def graph(self):
+        g = VerifyHelpers.graph(self)
+        g["stages"]["title_gate"] = dict(runner.load_graph()["stages"]["title_gate"], needs=["verify_score"])
+        return g
+
+    def setUp(self):
+        RoundCase.setUp(self)
+        put_file(os.path.join(self.pkg, "brief.yaml"), self.BRIEF)
+        self.seed_writer("gemini")
+
+    def record(self):
+        return self.jload("evals/title-v2.json")
+
+    def test_the_record_is_bound_to_the_final_text_and_the_exporter_title_gate_reads_it(self):
+        self.assertEqual(self.make_v().run()["status"], "ok")
+        rec = self.record()
+        _, h = bodies.current_article(self.pkg)
+        self.assertEqual((rec["articleFile"], rec["articleHash"]), ("article-v2.md", h))
+        g = rec["titleGate"]
+        self.assertEqual((g["candidateCount"], len(g["candidates"])), (10, 10))
+        self.assertEqual(g["selected"]["title"], "A Specific Title About Rail Fares")
+        self.assertEqual(g["selected"]["subtitle"], "Fares rose in the north")
+        self.assertTrue(g["meetsMinimum"] and all(c["ok"] for c in g["checks"]))
+        self.assertEqual(rec["scorer"]["family"], "deepseek")
+        self.assertTrue(rec["scorerIndependent"])
+        # the exporter's own title gate accepts it: run it with the rating and prepublish gates left to the real flow
+        js = ("import fs from 'node:fs'; const src = fs.readFileSync(%s, 'utf8'); const m = src.match(/function assertTitleGate[\\s\\S]*?\\n}\\n/);"
+              "const readArticleEval = (d, p, f) => { const fp = d + '/evals/' + p + 'v2.json'; return { filePath: fp, data: JSON.parse(fs.readFileSync(fp, 'utf8')) }; };"
+              "const path = await import('node:path'); const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));"
+              "const normalizeArticleFile = (v) => typeof v === 'string' ? v.split('/').pop() : ''; "
+              "const assertSameArticleFile = () => {}; const numberOrNull = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };"
+              "eval(m[0].replace('function assertTitleGate', 'globalThis.gate = function')); "
+              "gate({ packageDir: %s, articleFile: 'article-v2.md', articleHash: %s }); console.log('ok');"
+              % (json.dumps(os.path.join(SCRIPTS, "export-medium-public-preview.mjs")), json.dumps(self.pkg), json.dumps(h)))
+        out = subprocess.run(["node", "--input-type=module", "-e", js.replace("path.relative", "(a,b)=>b")], capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "ok", out.stderr[-500:])
+
+    def test_a_low_selected_score_is_recorded_not_hidden_and_not_turned_into_a_pass(self):
+        self.plan["title_selected"] = 6.0
+        self.write_plan()
+        self.assertEqual(self.make_v().run()["status"], "ok")
+        g = self.record()["titleGate"]
+        self.assertEqual((g["chosenTitleScore"], g["meetsMinimum"]), (6.0, False))
+
+    def test_the_title_lock_is_checked_against_the_first_draft(self):
+        self.assertEqual(self.make_v().run()["status"], "ok")
+        with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
+            fh.write(ARTICLE.replace("A Specific Title About Rail Fares", "A Different First Title"))
+        r = self.make_v(only="title_gate")
+        self.assertEqual(r.run()["status"], "failed")
+        self.assertIn("title_changed_after_lock", self.rows("title_gate")[-1]["reason"])
+
+    def test_fewer_than_ten_candidates_or_a_missing_score_fails_typed(self):
+        put_file(os.path.join(self.pkg, "brief.yaml"), "title_candidates:\n  - title: \"A\"\n    subtitle: \"B\"\n")
+        self.assertEqual(self.make_v().run()["status"], "failed")
+        self.assertIn("title_candidates_below_10", self.rows("title_gate")[-1]["reason"])
+        put_file(os.path.join(self.pkg, "brief.yaml"), self.BRIEF)
+        self.plan["title_short"] = True
+        self.write_plan()
+        r = self.make_v(only="title_gate")
+        self.assertEqual(r.run()["status"], "failed")
+        self.assertIn("verifier_unavailable", self.rows("title_gate")[-1]["reason"])
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "evals", "title-v2.json")))
+
+    def test_brief_candidate_parser(self):
+        self.assertEqual(len(verify.brief_title_candidates(self.BRIEF)), 10)
+        self.assertEqual(verify.brief_title_candidates("title_candidates:\n  - category: x\n    title: 'A: b'\n    subtitle: \"C\"\nnext: 1\n"),
+                         [("A: b", "C")])
+
+    def test_package_gate_waits_for_the_title_record_and_preflight_covers_the_verifier_role(self):
+        g = runner.load_graph()["stages"]
+        self.assertIn("title_gate", g["package_gate"]["needs"])
+        self.assertEqual(g["title_gate"]["role"], "verifier")
+        self.assertEqual(g["title_gate"]["needs"], ["verify_score"])
+        r = runner.Runner(self.pkg, dry_run=True, shadow=True)
+        roles = copy.deepcopy(r.roles)
+        for n in roles["roles"]["verifier"]:
+            roles["providers"][n]["enabled"] = False
+        rep = REAL_PREFLIGHT_CHECK(mock.Mock(stages=r.stages, roles=roles, video_id=None, intake_config=None, research_config=None, dry_run=False,
+                                                only=None, shadow=False, with_preview=True))
+        verifier = [p for p in rep["problems"] if p["id"] == "role:verifier"]
+        self.assertTrue(verifier and "title_gate" in verifier[0]["stages"], rep["problems"])
+
+
 class V6Hints(TmpCase):
     def test_gate_fix_gets_the_verifiers_messages_not_only_the_codes(self):
         v6 = os.path.join(self.root, "v6.py")
