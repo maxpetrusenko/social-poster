@@ -1,0 +1,4 @@
+{
+  "_doc": "Site roots a shadow preview must never write into, as real paths (symlinks, case and inode are resolved by the check). Added to the built-in floor (this checkout, the live article workspace, the social-poster checkout, the live site root, SITE_ROOT); an entry here can add to that floor, never remove from it. The ARTICLE_FORBIDDEN_SITE_ROOTS environment variable (os.pathsep list) adds more.",
+  "forbidden_site_roots": []
+}

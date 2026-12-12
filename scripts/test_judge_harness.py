@@ -43,6 +43,18 @@ def scores_json(score=2, quotes=None, n=6):
     return json.dumps({"criteria": {i: {"score": score, "quotes": list(q)} for i in IDS}})
 
 
+class QuoteLinkUrlTests(unittest.TestCase):
+    T = "See the [report](https://a.com/real-path?x=1) for details. Latency fell from 400ms to 120ms after the change."
+
+    def test_a_quoted_link_must_keep_its_full_url(self):
+        self.assertTrue(jh.quote_in_text("See the [report](https://a.com/real-path?x=1) for details.", self.T))
+        self.assertFalse(jh.quote_in_text("See the [report](https://a.com/FAKE?x=999) for details.", self.T))
+        self.assertFalse(jh.quote_in_text("See the [report](https://b.com/real-path?x=1) for details.", self.T))
+        self.assertFalse(jh.verify_quote("See the [report](https://a.com/FAKE?x=999) for details.", self.T))
+        # the format-stripped article carries only the host: the host form still matches there
+        self.assertTrue(jh.quote_in_text("See the report [source: a.com] for details.", jh.strip_format(self.T)))
+
+
 class RubricTests(unittest.TestCase):
     def test_rubric_v2_shape_and_hash(self):
         cats = RUBRIC["categories"]
@@ -251,6 +263,44 @@ class EvidenceTests(unittest.TestCase):
     def test_json_extraction(self):
         self.assertEqual(jh.extract_json('Sure!\n```json\n{"a": {"b": "}"}}\n```\nbye'), {"a": {"b": "}"}})
         self.assertIsNone(jh.extract_json("no braces"))
+
+
+class QuoteNormalisationTests(unittest.TestCase):
+    """Only typographic and markup differences are folded; an invented clause still fails."""
+    TEXT = ("The regulator said \u201cfares rose 12 percent\u201d in 2025, per the [filing](https://example.com/a) \u2014 and operators "
+            "blamed costs. Season tickets cost 4,200 dollars in March.")
+
+    def test_curly_quotes_dashes_markup_and_links_fold(self):
+        for q in ('The regulator said "fares rose 12 percent" in 2025',
+                  "The regulator said \u201cfares rose 12 percent\u201d in 2025, per the filing",
+                  "per the [filing](https://example.com/a) - and operators blamed costs",
+                  "**Season tickets** cost 4,200 dollars in March",
+                  "The regulator\u00a0said \"fares rose 12 percent\" in\u200b 2025"):
+            self.assertTrue(jh.quote_in_text(q, self.TEXT), q)
+
+    def test_an_invented_or_altered_quote_still_fails(self):
+        for q in ("Season tickets cost 4,500 dollars in March",  # another number
+                  "Reader learns: why season tickets cost 4,200 dollars in March",  # a clause the article does not contain
+                  "Operators blamed fuel costs and the regulator agreed"):
+            self.assertFalse(jh.quote_in_text(q, self.TEXT), q)
+
+    def test_the_labels_of_the_stripped_text_are_folded(self):
+        stripped = jh.strip_format(ARTICLE)
+        self.assertTrue(jh.quote_in_text("Fares rose 12 percent in 2025 according to the regulator", stripped))
+
+    def test_quote_error_carries_the_failing_quotes(self):
+        validate = jh.make_score_validator(RUBRIC, STRIPPED)
+        bad = json.loads(scores_json(2))
+        bad["criteria"]["A1"]["quotes"] = PASSAGES[:3] + ["Reader learns: an invented clause that is nowhere in the article"]
+        with self.assertRaises(jh.QuoteError) as cm:
+            validate(bad, json.dumps(bad))
+        self.assertEqual(cm.exception.bad, [("A1", "Reader learns: an invented clause that is nowhere in the article")])
+        self.assertIn("unverified_quote", str(cm.exception))
+        self.assertIsInstance(cm.exception, ValueError)
+
+    def test_the_score_prompt_keeps_clauses_out_of_the_quotes(self):
+        p = jh.score_prompt(RUBRIC, IDS, STRIPPED)
+        self.assertIn('"note" string next to "quotes", never inside "quotes"', p)
 
 
 class SummaryTests(unittest.TestCase):

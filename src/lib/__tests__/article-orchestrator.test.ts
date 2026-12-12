@@ -10,12 +10,14 @@ import { describe, expect, it } from "vitest";
 // is about 6x the slowest file, headroom for a loaded CI runner.
 const ROOT = path.resolve(__dirname, "../../..");
 const run = promisify(execFile);
-const FILES = ["test_orchestrator", "test_hero", "test_rounds", "test_intake", "test_research", "test_research_web", "test_research_fix2"];
+const FILES = ["test_orchestrator", "test_hero", "test_rounds", "test_intake", "test_research", "test_research_web", "test_research_fix2", "test_e2e_fix"];
 const LIMIT_MS = 120_000;
 
+// One Python suite at a time (plain `it`, run in order): nine concurrent suites with subprocesses starved the other vitest files on a
+// small CI runner and pushed media-limits.test.ts past its 10 s limit. Sum of the suites run one by one: about 44 s (Python 3.9, mini).
 describe("article_orchestrator", () => {
   for (const f of FILES) {
-    it.concurrent(`${f}.py passes`, async () => {
+    it(`${f}.py passes`, async () => {
       let out = "";
       try {
         const r = await run("python3", ["-m", "unittest", `scripts/article_orchestrator/${f}.py`], { cwd: ROOT, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });

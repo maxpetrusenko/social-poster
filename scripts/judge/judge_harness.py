@@ -64,6 +64,15 @@ class BudgetExceeded(Exception):
     pass
 
 
+class QuoteError(ValueError):
+    """A score reply with quotes that are not in the text. `bad` = [(criterion id, quote)]; the message is the same
+    "invalid criteria: ..." text a plain ValueError carried, so callers that catch ValueError behave as before."""
+
+    def __init__(self, message: str, bad: List[Tuple[str, str]]):
+        ValueError.__init__(self, message)
+        self.bad = bad
+
+
 # --------------------------------------------------------------------------- rubric
 
 
@@ -181,15 +190,44 @@ def strip_format(md: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() + "\n"
 
 
+_QUOTE_LINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)[^)]*\)")
+_QUOTE_LABEL = re.compile(r"\b(?:TITLE|SUBTITLE|SECTION): ")
+_QUOTE_DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"), "-")
+_QUOTE_SPACES = dict.fromkeys(map(ord, "\u00a0\u2009\u202f\u2007"), " ")
+_QUOTE_ZERO = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad"), None)
+
+
+def _quote_link(m: "re.Match[str]") -> str:
+    host = re.sub(r"^https?://(www\.)?", "", m.group(2)).split("/")[0]
+    return f"{m.group(1)} [source: {host}]"
+
+
 def norm_for_quote(s: str) -> str:
+    """Comparison form of a quote or of the text it is looked up in. Only typographic variants and markup are folded, the
+    same way on both sides: curly quotes, dashes, no-break and zero-width spaces, markdown emphasis, heading and quote
+    markers, a markdown link written out ([text](url) reads as the stripped form `text [source: host]`) and the
+    TITLE:/SUBTITLE:/SECTION: labels of the stripped text. A quote with other words, other numbers or a clause the article
+    does not contain stays different and fails."""
     s = s.replace("‘", "'").replace("’", "'").replace("“", '"').replace("”", '"')
+    s = s.translate(_QUOTE_DASHES).translate(_QUOTE_SPACES).translate(_QUOTE_ZERO)
+    s = _QUOTE_LINK.sub(_quote_link, s)
+    s = _QUOTE_LABEL.sub("", s)
     s = re.sub(r"[*_`>#]", "", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _quote_urls_in_text(quote: str, text: str) -> bool:
+    """A markdown link written out in a quote must name a URL the text links to, path and query included (the stripped form only
+    keeps the host). Text without any markdown link (the format-stripped article) carries no URL to compare, so only the host is checked."""
+    have = {m.group(2) for m in _QUOTE_LINK.finditer(text)}
+    if not have:
+        return True
+    return all(m.group(2) in have for m in _QUOTE_LINK.finditer(quote))
+
+
 def quote_in_text(quote: str, text: str) -> bool:
     q = norm_for_quote(quote).strip(" .…")
-    return bool(q) and q in norm_for_quote(text)
+    return bool(q) and q in norm_for_quote(text) and _quote_urls_in_text(quote, text)
 
 
 def verify_quote(quote: Any, text: str) -> bool:
@@ -197,7 +235,7 @@ def verify_quote(quote: Any, text: str) -> bool:
     if not isinstance(quote, str):
         return False
     q = norm_for_quote(quote).strip(" .…")
-    return len(q) >= MIN_QUOTE_CHARS and q in norm_for_quote(text)
+    return len(q) >= MIN_QUOTE_CHARS and q in norm_for_quote(text) and _quote_urls_in_text(quote, text)
 
 
 def extract_json(text: str) -> Optional[Any]:
@@ -1016,6 +1054,9 @@ def score_prompt(rubric: Dict[str, Any], order: Sequence[str], stripped_text: st
         "Return one JSON object and nothing else, shaped exactly like:\n"
         '{"criteria": {' + ex + "}}\n"
         'Use every criterion id once. "quotes" is a list of verbatim passages from the article, each at least 20 characters, with no ellipses.\n'
+        'Every string in "quotes" is checked by code against the article text and a reply with one that is not there is rejected. '
+        'A criterion that asks for a clause stating what the reader learns (or any comment of your own) takes it in an optional '
+        '"note" string next to "quotes", never inside "quotes".\n'
     )
 
 
@@ -1028,6 +1069,7 @@ def make_score_validator(rubric: Dict[str, Any], stripped_text: str) -> Callable
             raise ValueError("no criteria object")
         crit = obj["criteria"]
         invalid: List[str] = []
+        unverified: List[Tuple[str, str]] = []
         scores: Dict[str, int] = {}
         detail: Dict[str, Any] = {}
         capped = 0
@@ -1050,6 +1092,7 @@ def make_score_validator(rubric: Dict[str, Any], stripped_text: str) -> Callable
             bad = [q for q in qs if not verify_quote(q, stripped_text)]
             if bad:
                 invalid.append(f"{cid}:unverified_quote")
+                unverified.extend((cid, q if isinstance(q, str) else repr(q)) for q in bad)
                 continue
             n2, n1 = criterion_counts(c)
             distinct = len({norm_for_quote(q).strip(" .…") for q in qs})
@@ -1060,7 +1103,10 @@ def make_score_validator(rubric: Dict[str, Any], stripped_text: str) -> Callable
             scores[cid] = eff
             detail[cid] = {"model_score": s, "score": eff, "quotes": len(qs), "distinct": distinct}
         if invalid:
-            raise ValueError("invalid criteria: " + ", ".join(invalid))
+            msg = "invalid criteria: " + ", ".join(invalid)
+            if unverified:
+                raise QuoteError(msg, unverified)
+            raise ValueError(msg)
         scaled = scale_scores(scores, rubric)
         return {"scores": scores, "detail": detail, "total10": scaled["total10"], "categories": scaled["categories"], "capped_by_quote_count": capped}
 

@@ -30,9 +30,10 @@ import urllib.parse
 import uuid
 
 try:
-    from . import procutil, urlpolicy, web_fetch
+    from . import procutil, tools, urlpolicy, web_fetch
 except ImportError:  # pragma: no cover
     import procutil
+    import tools
     import urlpolicy
     import web_fetch
 
@@ -185,7 +186,7 @@ def base_env(extra=None):
 def find_tool(name, which=None):
     if which is not None:  # an injected lookup (tests, or a host with its own layout) is the only authority
         return which(name)
-    found = shutil.which(name)
+    found = shutil.which(name) or tools.which(name)  # PATH first, then the configured tool dirs and the fallback dirs
     if found:
         return found
     cand = os.path.join(os.path.expanduser("~"), ".local", "bin", name)
@@ -942,19 +943,55 @@ def fence_untrusted(lines, label="UNTRUSTED SOURCE MATERIAL"):
     return "%s\n<<<%s BEGIN %s>>>\n%s\n<<<%s END %s>>>" % (PROMPT_DATA_NOTE, label, token, body, label, token)
 
 
-def sources_prompt_text(pkg, limit_quote=240):
+def sources_prompt_text(pkg, limit_quote=240, max_chars=None, prefer_text=""):
     """The gated sources for a model prompt, as a fenced untrusted-data block: [id] url | title | quote, every field on one
-    line and cut. Empty when the gate does not vouch for the sources file on disk."""
+    line and cut. Empty when the gate does not vouch for the sources file on disk.
+
+    max_chars caps the block (the research corpus is the largest part of a strategy prompt: 139 sources were 24,000 tokens):
+    sources whose URL appears in prefer_text (the claim ledger) come first, then the rest round-robin over their domains so
+    one site cannot fill the budget; what does not fit is named in a last line. The gate and every link check still use the
+    full allowed set. Without max_chars the block is as before."""
     ok = {s for s in allowed_source_urls(pkg)}
     try:
         with open(os.path.join(pkg, SOURCES_REL)) as fh:
             srcs = json.load(fh).get("sources", [])
     except (OSError, ValueError):
         return ""
-    lines = ["[%s] %s | %s | %s" % (prompt_safe(s.get("id"), 12), prompt_safe(s.get("url"), 300), prompt_safe(s.get("title"), 160),
-                                    prompt_safe(s.get("quote"), limit_quote))
-             for s in srcs if isinstance(s, dict) and s.get("url") in ok]
+    srcs = [s for s in srcs if isinstance(s, dict) and s.get("url") in ok]
+
+    def line(s):
+        return "[%s] %s | %s | %s" % (prompt_safe(s.get("id"), 12), prompt_safe(s.get("url"), 300), prompt_safe(s.get("title"), 160),
+                                      prompt_safe(s.get("quote"), limit_quote))
+    omitted = 0
+    if max_chars is not None:
+        preferred = [s for s in srcs if s.get("url") and s["url"] in (prefer_text or "")]
+        seen_ids = {id(s) for s in preferred}
+        per_domain, ranked = {}, []
+        for i, s in enumerate([s for s in srcs if id(s) not in seen_ids]):
+            d = s.get("domain") or urlparse_host(s.get("url"))
+            per_domain[d] = per_domain.get(d, 0) + 1
+            ranked.append((per_domain[d], i, s))
+        ordered = preferred + [s for _, _, s in sorted(ranked, key=lambda t: (t[0], t[1]))]
+        kept, used = [], 0
+        for s in ordered:
+            ln = line(s)
+            if used + len(ln) + 1 > max_chars and kept:
+                break
+            kept.append(s)
+            used += len(ln) + 1
+        omitted = len(srcs) - len(kept)
+        srcs = [s for s in srcs if any(s is k for k in kept)]  # back to file order
+    lines = [line(s) for s in srcs]
+    if omitted:
+        lines.append("(%d further gated sources are not shown in this prompt)" % omitted)
     return fence_untrusted(lines) if lines else ""
+
+
+def urlparse_host(url):
+    try:
+        return (urllib.parse.urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return ""
 
 
 # ---------------------------------------------------------------- adapter: fleet research

@@ -14,6 +14,7 @@ Rules (from the Hermes cron prompt and the source-of-truth article writer skill)
 - No faux-insight setups, colon reveals, puffery, weasel attribution, dramatic fragments, recap endings or fake-profound kickers. End when the purpose is fulfilled.
 - Images: no image shows the source presenter's face, and the same hero image appears once at most. No timestamp captions; alt text only.
 - Link only URLs from the VERIFIED SOURCES list below or the video's own page. Never invent, guess, shorten or complete a URL; a claim with no listed source gets no link. A draft that links anything else is rejected by code.
+- Format: the first line is `# Title`. The subtitle is the next non-blank line and is an H3 (`### Subtitle text`), never a bold or italic paragraph. The hero image line, when there is one, comes after the subtitle.
 - Do not self-review, approve, preview, schedule or publish.
 
 === BRIEF (brief.yaml) ===

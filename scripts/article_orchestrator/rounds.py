@@ -18,10 +18,12 @@ from datetime import datetime
 
 try:
     from . import bodies, hero, model_call
+    from .redact import redact
 except ImportError:  # pragma: no cover
     import bodies
     import hero
     import model_call
+    from redact import redact
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -32,7 +34,9 @@ ROUND_TEMPLATE_KEY = "{r}"
 # stage ids that make up one round (base ids, round 1 names)
 ROUND_BASES = ("rubric_before", "feedback", "revise", "link_fix", "links_retained", "judge", "pairwise_ab", "pairwise_ba",
                "judge_round")
-SCORE_ATTEMPTS = 3  # the harness retries once; DeepSeek failed quote verification twice in a row on a 35-link draft (mini, 2026-12-11)
+SCORE_ATTEMPTS = 2  # fresh calls per rubric run; each one that fails quote verification also gets one repair call (REPAIR_RETRIES)
+REPAIR_RETRIES = 1  # one repair call per rejected reply: it names the quotes that were not found and asks for exact ones
+REPLY_KEEP_CHARS = 12000  # most of a rejected judge reply that goes back into its repair prompt and into evals/judge-rejected/
 ROUND_EXIT = "judge_round"
 ROUND_ENTRY = ("rubric_before", "feedback")
 JUDGE_STAGE_BASES = ("rubric_before", "judge", "pairwise_ab", "pairwise_ba", "judge_round")
@@ -199,6 +203,8 @@ def _jload(ctx, rel, default=None):
 
 
 def _jwrite(ctx, rel, obj):
+    if getattr(ctx.runner, "dry_run", False) is True and isinstance(obj, dict):
+        obj = dict(obj, dryRun=True)  # marked, so a real run never reuses a fake result
     bodies.write(ctx, rel, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
 
 
@@ -418,6 +424,60 @@ def fake_rubric_reply(rubric, stripped, score=2):
     return json.dumps({"criteria": out})
 
 
+# ---------------------------------------------------------------- title lock
+#
+# The article title (the H1) is fixed after strategy_brief: the hero title card is rendered from it, and revise() refuses a
+# result whose H1 changed. Feedback must therefore not ask for a title change. The prompt says so, and code drops any
+# feedback item that targets the title or the H1 before it can reach the reviser (the guard in validate_article_output
+# stays as the second line). Dropped items are logged as dropped_title_items. A repo choice the owner can change.
+
+TITLE_LOCK_FEEDBACK = ("SCOPE: the article title (the H1 line) is fixed and out of scope. Do not list a defect about the title or "
+                       "the H1, do not quote it, and do not suggest changing it. The subtitle and every other line are in scope.\n\n")
+TITLE_LOCK_REVISE = ("SCOPE: keep the H1 title line exactly as it is, character for character. Any defect that would change it "
+                     "has already been removed. Keep the hero image line (`![...](assets/hero...)`) exactly as it is too: the alt "
+                     "text is the caption the hero gate checks.\n\n")
+_HERO_LINE_RE = re.compile(r"^!\[[^\]]*\]\(assets/hero\.[^)]*\)[ \t]*$", re.M)
+
+
+def restore_hero_line(before, after):
+    """(text, restored). The hero image line of the draft (its alt text is the caption the hero gate reads) is put back when the
+    reviser rewrote it: a mechanical copy of the line the gated draft had, not a text change."""
+    old, new = _HERO_LINE_RE.search(before or ""), _HERO_LINE_RE.search(after or "")
+    if not old or not new or old.group(0) == new.group(0):
+        return after, False
+    return after[:new.start()] + old.group(0) + after[new.end():], True
+
+
+def title_of(md):
+    m = _H1_RE.search(md or "")
+    return m.group(1) if m else None
+
+
+def targets_title(defect, md):
+    """True when the defect's quote is the H1 title (or part of it, or contains it): the quote sits on the H1 line and
+    nowhere else in the text. A quote that also appears in the body, or in the subtitle, is not a title item."""
+    jh, _ = harness()
+    title = title_of(md)
+    q = jh.norm_for_quote(str(defect.get("quote") or "")).strip(" .…")
+    if not title or not q:
+        return False
+    t = jh.norm_for_quote(title)
+    if q not in t and t not in q:
+        return False
+    body = "\n".join(l for l in md.splitlines() if not (_H1_RE.match(l) and jh.norm_for_quote(l) == t))
+    return q not in jh.norm_for_quote(body)
+
+
+def drop_title_items(defects, md):
+    """(kept defects renumbered from 1, dropped items). Deterministic, on the structured feedback."""
+    kept, dropped = [], []
+    for d in defects or []:
+        (dropped if targets_title(d, md) else kept).append(d)
+    kept = [dict(d, rank=i) for i, d in enumerate(kept, start=1)]
+    return kept, [{"rank": d.get("rank"), "criterion": d.get("criterion"), "quote": d.get("quote"), "reason": "targets_title_h1"}
+                  for d in dropped]
+
+
 # ---------------------------------------------------------------- feedback
 
 def feedback(ctx):
@@ -429,7 +489,7 @@ def feedback(ctx):
         return {"ok": False, "reason": "no_article_for_feedback"}
     md = bodies.read(ctx, name)
     data, _ = dh.load_defects()
-    prompt = dh.feedback_prompt_defects(data, md, pre_review_text(ctx))
+    prompt = TITLE_LOCK_FEEDBACK + dh.feedback_prompt_defects(data, md, pre_review_text(ctx))
     validator = dh.make_feedback_validator_defects(md)
     wf = r.writer_family()
     rfam = reviser_family(r)
@@ -469,16 +529,23 @@ def feedback(ctx):
     if chosen is None:
         reasons = "; ".join("%s=%s" % (s["provider"], s["reason"]) for s in skipped)
         return {"ok": False, "reason": "feedback_unavailable: " + reasons[:300]}
+    kept, dropped_title = drop_title_items(parsed["defects"], md)
+    if not kept:
+        return {"ok": False, "reason": "feedback_only_title_items: every defect targeted the locked title",
+                "extra": {"round": n, "dropped_title_items": dropped_title}}
+    parsed = dict(parsed, defects=kept, quotes_found=sum(1 for d in kept if d.get("quote_found")), n=len(kept))
     independent = wf is not None and res.family != wf
     rec = {"round": n, "article_file": name, "article_hash": h0, "provider": res.provider, "model": res.model,
            "family": res.family, "writer_family": wf or "unknown", "reviser_family": rfam, "independent": independent,
            "independence_reason": None if independent else (
                "writer_family_unknown" if wf is None else "no feedback provider of another family answered"),
            "feedback_reviser_same_family": res.family == rfam, "skipped": skipped, "defects": parsed["defects"],
-           "quotes_found": parsed["quotes_found"], "taxonomy": "defects.v1"}
+           "quotes_found": parsed["quotes_found"], "taxonomy": "defects.v1", "dropped_title_items": dropped_title}
     _jwrite(ctx, "evals/feedback-r%d.json" % n, rec)
-    return {"extra": {k: rec[k] for k in ("round", "provider", "family", "writer_family", "independent", "independence_reason",
-                                           "feedback_reviser_same_family", "skipped")}}
+    extra = {k: rec[k] for k in ("round", "provider", "family", "writer_family", "independent", "independence_reason",
+                                 "feedback_reviser_same_family", "skipped")}
+    extra["dropped_title_items"] = dropped_title
+    return {"extra": extra}
 
 
 # ---------------------------------------------------------------- revise and the links gate
@@ -546,7 +613,8 @@ def revise(ctx):
     name, h0 = bodies.current_article(ctx.pkg)
     if not name:
         return {"ok": False, "reason": "no_article_to_revise"}
-    declared = (_jload(ctx, "version.json") or {}).get("articleFile")
+    ver = _jload(ctx, "version.json") or {}
+    declared = ver.get("articleFile") if not bodies.owns_version_json(ctx.pkg) else None  # not the one this run wrote
     if declared:
         return {"ok": False, "reason": "revise_article_pinned_by_version_json: %s" % declared}
     fb = _jload(ctx, "evals/feedback-r%d.json" % n)
@@ -555,9 +623,13 @@ def revise(ctx):
     if fb.get("article_hash") != h0:
         return {"ok": False, "reason": "feedback_is_for_another_text: feedback hash %s, article %s" % (str(fb.get("article_hash"))[:12], h0[:12])}
     md0 = bodies.read(ctx, name)
+    defects, dropped_title = drop_title_items(fb["defects"], md0)  # idempotent: also covers a feedback record written elsewhere
+    if not defects:
+        return {"ok": False, "reason": "revise_only_title_items: every defect targeted the locked title",
+                "extra": {"round": n, "dropped_title_items": dropped_title}}
     bodies.write(ctx, snapshot_rel(n), md0)
     # the reviser is a writer-type role: it may share the original writer's family (the judge never may)
-    res = ctx.call_model("reviser", jh.revise_prompt(md0, fb["defects"], pre_review_text(ctx)),
+    res = ctx.call_model("reviser", TITLE_LOCK_REVISE + jh.revise_prompt(md0, defects, pre_review_text(ctx)),
                          fake_text=ctx.runner.fake_text(ctx.sid, fake_revised(md0)), skip_families=())
     md1 = jh.clean_revision(res.text)
     bad = validate_article_output(md0, md1, MIN_REVISE_RATIO)
@@ -568,14 +640,17 @@ def revise(ctx):
         return {"ok": False, "reason": "revise_unchanged: the reviser returned the article as it was"}
     if "assets/hero." in md0 and "assets/hero." not in md1:
         return {"ok": False, "reason": "revise_dropped_hero: the image line is gone from the revised text"}
+    md1, hero_restored = restore_hero_line(md0, md1)
     # links the reviser added are judged by the links_retained gate that follows (strict against the gated sources), whose
     # link_fix repair removes them; nothing here writes them anywhere a gated stage reads before that gate ran
     new_name = next_article_name(ctx.pkg)
     bodies.write(ctx, new_name, md1)
     _jwrite(ctx, "evals/revise-r%d.json" % n, {
         "round": n, "before_file": name, "before_sha256": h0, "after_file": new_name, "after_sha256": sha(md1),
-        "provider": res.provider, "family": res.family, "snapshot": snapshot_rel(n)})
-    return {"article_hash": sha(md1), "extra": {"round": n, "before_file": name, "after_file": new_name}}
+        "provider": res.provider, "family": res.family, "snapshot": snapshot_rel(n), "dropped_title_items": dropped_title,
+        "hero_line_restored": hero_restored})
+    return {"article_hash": sha(md1), "extra": {"round": n, "before_file": name, "after_file": new_name,
+                                                "dropped_title_items": dropped_title, "hero_line_restored": hero_restored}}
 
 
 def links_retained(ctx):
@@ -770,7 +845,56 @@ def _rubric_for(ctx):
     return rubric, rsha, rel, cat
 
 
-def _score(ctx, n, which, text, candidates, plan):
+def repair_prompt(prompt, reply, bad):
+    """The original scoring prompt plus the rejected reply and the quotes that were not found in the article."""
+    lines = "\n".join('- %s: "%s"' % (cid, str(q)[:240].replace("\n", " ")) for cid, q in bad[:12])
+    return (prompt + "\n\nYOUR PREVIOUS REPLY WAS REJECTED. These quotes were not found verbatim in the article text above:\n"
+            + lines + "\n\nPrevious reply:\n" + (reply or "")[:REPLY_KEEP_CHARS] + "\n\n"
+            "Return the complete JSON object again. Every quote must be copied exactly, character for character, from the article "
+            "text between <<<ARTICLE and ARTICLE>>>: no ellipsis, no added or changed words, no comment or explanation inside a "
+            "quote. If a criterion has no passage that qualifies, quote the passage closest to where the element should be and "
+            "score it 0. Put anything else you want to say outside the quotes lists.\n")
+
+
+def save_rejected(ctx, n, which, tag, reply, why):
+    """Keep a rejected judge reply (redacted) so the cause of a rejection can be read afterwards."""
+    rel = "evals/judge-rejected/r%d-%s-%s.txt" % (n, which, tag)
+    bodies.write(ctx, rel, "rejected: %s\n\n%s\n" % (why, redact((reply or "")[:REPLY_KEEP_CHARS * 2])))
+    return rel
+
+
+def scored_reply(ctx, n, which, tag, prompt, validator, fake_text, call, skipped):
+    """One reply that the validator accepts, or None. A reply with quotes that are not in the text gets REPAIR_RETRIES repair
+    calls (repair_prompt: the quotes that failed, the exact-copy rule); an invalid reply of another kind, or a quote that is
+    still not found after the repair, is recorded in `skipped` and no score is taken from it. call(prompt, fake_text) ->
+    (ModelResult or None, skipped list). Returns (validated result, ModelResult, route_down): (None, None, False) for a reply
+    that stayed invalid, (None, None, True) when no route answered."""
+    jh, _ = harness()
+    res, sk = call(prompt, fake_text)
+    skipped += sk
+    if res is None:
+        return None, None, True
+    for repair in range(REPAIR_RETRIES + 1):
+        try:
+            return validator(jh.extract_json(res.text), res.text), res, False
+        except jh.QuoteError as ex:
+            saved = save_rejected(ctx, n, which, "%s-%d" % (tag, repair), res.text, str(ex))
+            skipped.append({"provider": res.provider, "reason": "invalid_output %s: %s [%s]" % (
+                tag if not repair else tag + " repair", ex, saved)})
+            if repair >= REPAIR_RETRIES:
+                return None, None, False
+            res, sk = call(repair_prompt(prompt, res.text, ex.bad), fake_text)
+            skipped += sk
+            if res is None:
+                return None, None, True
+        except ValueError as ex:
+            saved = save_rejected(ctx, n, which, "%s-%d" % (tag, repair), res.text, str(ex))
+            skipped.append({"provider": res.provider, "reason": "invalid_output %s: %s [%s]" % (tag, ex, saved)})
+            return None, None, False
+    return None, None, False
+
+
+def _score(ctx, n, which, text, candidates, plan, call=None, tag_prefix=""):
     jh, _ = harness()
     rubric, rsha, rel, cat = _rubric_for(ctx)
     cfg = ctx.runner.judge_cfg
@@ -783,19 +907,19 @@ def _score(ctx, n, which, text, candidates, plan):
     for run in range(1, cfg["rubric_runs"] + 1):
         order = jh.seeded_order(ids, jh.score_order_seed(cfg["seed"], draft, run))
         prompt = jh.score_prompt(rubric, order, stripped)
+        fake = ctx.runner.fake_text(ctx.sid, fake_rubric_reply(rubric, stripped))
         got = None
         for attempt in range(1, SCORE_ATTEMPTS + 1):
-            res, sk = _judge_call(ctx, n, which, prompt, ctx.runner.fake_text(ctx.sid, fake_rubric_reply(rubric, stripped)), cands, plan)
-            skipped += sk
-            if res is None:
-                break
-            try:
-                got = validator(jh.extract_json(res.text), res.text)
+            def default_call(pr, ft, _c=None):
+                return _judge_call(ctx, n, which, pr, ft, cands, plan)
+            got, res, down = scored_reply(ctx, n, which, "%sa%d" % (tag_prefix, attempt), prompt, validator, fake,
+                                          call or default_call, skipped)
+            if got is not None:
                 res_used = res
                 cands = [p for p in cands if p["name"] == res.provider]  # stay on the judge that answered
                 break
-            except ValueError as ex:
-                skipped.append({"provider": res.provider, "reason": "invalid_output attempt %d: %s" % (attempt, ex)})
+            if down:
+                break
         if got is None:
             errors += 1
         else:

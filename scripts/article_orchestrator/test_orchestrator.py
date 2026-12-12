@@ -22,14 +22,45 @@ SCRIPTS = os.path.dirname(HERE)
 REPO = os.path.dirname(SCRIPTS)
 sys.path.insert(0, SCRIPTS)
 
-from article_orchestrator import bodies, hero, model_call, runner  # noqa: E402
+from article_orchestrator import bodies, hero, model_call, preflight, runner  # noqa: E402
+
+REAL_PREFLIGHT_CHECK = preflight.check  # tests of the preflight stage itself put this back
 
 PARSE = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").timestamp()  # noqa: E731
 FORBIDDEN = model_call.FORBIDDEN_ENV + model_call.DEEPSEEK_ENV
 
 
+def _host_ok_check(runner, cfg=None, locate=None):
+    return {"ok": True, "dryRun": False, "tools": {}, "problems": [], "warnings": [], "stages": sorted(runner.stages)}
+
+
+class _CleanEnv(object):
+    """The environment without credentials, and a preflight that passes: a unit test must not depend on which tools the host
+    has (hermes, yt-dlp, post-media). The preflight tests restore the real check."""
+
+    def __init__(self):
+        self.env = mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in FORBIDDEN}, clear=True)
+        self.pf = mock.patch.object(preflight, "check", _host_ok_check)
+
+    def start(self):
+        self.env.start()
+        self.pf.start()
+
+    def stop(self):
+        self.pf.stop()
+        self.env.stop()
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+        return False
+
+
 def clean_env():
-    return mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in FORBIDDEN}, clear=True)
+    return _CleanEnv()
 
 
 def default_graph():
@@ -45,7 +76,7 @@ def stage(needs=(), timeout=5, cmd=None, **kw):
     return s
 
 
-LONG = "A sentence about a ledger in a locked drawer. " * 50  # long enough for min_chars checks
+LONG = "# A Fake Title For The Dry Run\n\n### A fake subtitle for the dry run\n\n" + "A sentence about a ledger in a locked drawer. " * 50  # long enough for min_chars checks
 
 
 def put(path, text):
@@ -53,9 +84,11 @@ def put(path, text):
         fh.write(text)
 
 
-def log_rows(pkg):
+def log_rows(pkg, preflight=False):
+    """Rows of the stage log. A real (non-dry) run starts with a preflight row that tests of other stages do not look at."""
     with open(os.path.join(pkg, "evals", "stage-log.jsonl")) as fh:
-        return [json.loads(l) for l in fh if l.strip()]
+        rows = [json.loads(l) for l in fh if l.strip()]
+    return rows if preflight else [r for r in rows if r.get("stage") != "preflight"]
 
 
 def seed_inputs(pkg, graph=None, **kw):
@@ -86,11 +119,13 @@ class GraphValidation(unittest.TestCase):
     def test_default_graph_is_valid_and_has_the_declared_shape(self):
         g = default_graph()
         runner.validate_graph(g, model_call.load_roles())
-        self.assertEqual(list(g["stages"]), ["pick", "intake", "research", "research_gate", "strategy_brief", "hero_brief", "write_v1",
+        self.assertEqual(list(g["stages"]), ["preflight", "pick", "intake", "research", "research_gate", "strategy_brief", "hero_brief", "write_v1",
                                              "pre_review_gate", "gate_fix", "hero_image", "hero_gate", "rubric_before",
                                              "feedback", "revise", "links_retained", "link_fix", "judge", "pairwise_ab",
-                                             "pairwise_ba", "judge_round", "verify_score", "package_gate", "preview"])
+                                             "pairwise_ba", "judge_round", "verify_score", "title_gate", "package_gate", "preview"])
         st = g["stages"]
+        self.assertEqual(st["pick"]["needs"], ["preflight"])  # every tool and route is checked before anything else
+        self.assertTrue(st["preflight"]["always_run"])
         self.assertEqual(st["intake"]["needs"], ["pick"])
         self.assertEqual(st["research"]["needs"], ["intake"])  # the question is the title and the claims of the transcript
         self.assertEqual(st["research_gate"]["needs"], ["research"])
@@ -286,10 +321,21 @@ class GateRule(TmpCase):
         self.assertEqual(self.dry(only="hero_gate").run()["status"], "ok")
         r3 = self.dry(only="feedback")
         self.assertEqual(r3.run()["status"], "ok")
+        # text edited after the gates: their rows are stale, so the runner re-runs them (in order) before the model review
         with open(os.path.join(self.pkg, "article-v1.md"), "a") as fh:
             fh.write("edited after the gate\n")
+        _, new_hash = bodies.current_article(self.pkg)
         r4 = self.dry(only="feedback")
-        self.assertEqual(r4.run()["status"], "failed")
+        self.assertEqual(r4.run()["status"], "ok")
+        rows = log_rows(self.pkg)
+        regated = [x["stage"] for x in rows if x.get("article_hash") == new_hash and x["stage"] in ("pre_review_gate", "hero_gate")]
+        self.assertEqual(regated, ["pre_review_gate", "hero_gate"])
+        # an edit the gate rejects is still refused: the automatic re-run does not pass a failing text
+        with open(os.path.join(self.pkg, "article-v1.md"), "a") as fh:
+            fh.write("[[FAIL]]\n")
+        r5 = self.dry(only="feedback")
+        self.assertEqual(r5.run()["status"], "failed")
+        self.assertIn("review_blocked_by_gate", log_rows(self.pkg)[-1]["reason"])
 
     def test_cap_survives_a_new_runner_instance(self):
         fail = LONG + "[[FAIL]]\n"
@@ -491,7 +537,7 @@ class LogAndDryRun(TmpCase):
         summary = r.run()
         self.assertEqual(summary["status"], "ok", summary)
         self.assertEqual(summary["disabled"], ["preview"])
-        rows = log_rows(self.pkg)
+        rows = log_rows(self.pkg, preflight=True)
         required = {"stage", "attempt", "start", "end", "seconds", "status", "provider", "model", "family", "usage",
                     "usage_reason", "exit_code", "stderr_tail_path"}
         for x in rows:
@@ -504,9 +550,9 @@ class LogAndDryRun(TmpCase):
             else:
                 self.assertEqual(set(x["usage"]), {"input", "output", "cache_read", "cache_creation"})
         ran = {x["stage"] for x in rows}
-        self.assertEqual(ran, {"pick", "intake", "research", "research_gate", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
+        self.assertEqual(ran, {"preflight", "pick", "intake", "research", "research_gate", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
                                "rubric_before", "feedback", "revise", "links_retained", "judge", "pairwise_ab", "pairwise_ba",
-                               "judge_round", "hero_image", "hero_gate", "verify_score", "package_gate"})
+                               "judge_round", "hero_image", "hero_gate", "verify_score", "title_gate", "package_gate"})
         model_rows = [x for x in rows if x["stage"] in ("write_v1", "judge", "verify_score")]
         self.assertTrue(all(x["provider"].startswith("fake/") and x["family"] for x in model_rows))
         fam = {x["stage"]: x["family"] for x in model_rows}
@@ -532,12 +578,12 @@ class LogAndDryRun(TmpCase):
         self.assertGreaterEqual(PARSE(rows["judge"]["start"]), PARSE(rows["hero_gate"]["end"]) - 0.001)
 
     def test_real_mode_unfilled_stage_fails_not_configured(self):
-        g = {"stages": {"verify_score": stage(), "package_gate": stage(["verify_score"])}}
+        g = {"stages": {"unfilled": stage(), "package_gate": stage(["unfilled"])}}
         r = runner.Runner(self.pkg, graph=g)
         summary = r.run()
         self.assertEqual(summary["status"], "failed")
         row = log_rows(self.pkg)[0]
-        self.assertEqual((row["stage"], row["status"], row["reason"]), ("verify_score", "failed", "not_configured"))
+        self.assertEqual((row["stage"], row["status"], row["reason"]), ("unfilled", "failed", "not_configured"))
         self.assertNotIn("package_gate", [x["stage"] for x in log_rows(self.pkg)])
 
     def test_cli_dry_run_and_shadow_root_guard(self):

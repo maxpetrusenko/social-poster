@@ -347,5 +347,49 @@ class RoundsFromStageLog(unittest.TestCase):
             self.assertNotIn("Feedback rounds", sr.render_markdown(sr.build_report(t, None, None)))
 
 
+class ResumeAndActiveTime(unittest.TestCase):
+    """The stage-log report: skipped_resume rows are not attempts, active and elapsed time are separate, research tokens come
+    from the summary row's extra.usage."""
+
+    def rows(self):
+        def row(stage, start, end, status="ok", **kw):
+            d = {"stage": stage, "status": status, "start": "2026-12-11T10:%s.000Z" % start, "end": "2026-12-11T10:%s.000Z" % end}
+            d.update(kw)
+            return d
+        use = {"input": 100, "output": 10}
+        return [row("write_v1", "00:00", "01:00", provider="p", usage=use),
+                row("research", "01:00", "03:00", extra={"usage": [{"input": 500, "output": 50},
+                                                                   {"input": 250, "output": 25}]}),
+                # a pause of an hour, then a resume that only re-reads outputs and re-runs one stage
+                row("write_v1", "59:00", "59:00", status="skipped_resume"),
+                row("research", "59:01", "59:01", status="skipped_resume"),
+                row("feedback", "59:02", "59:32", provider="p", usage=use)]
+
+    def test_skipped_resume_is_not_an_attempt_and_adds_no_time(self):
+        rep = sr.report_from_stage_log("/tmp/x", self.rows())
+        by = {r["id"]: r for r in rep["stages"]}
+        self.assertEqual((by["write_v1"]["attempts"], by["write_v1"]["resumed"]), (1, 1))
+        self.assertEqual(by["write_v1"]["wall_s"], 60.0)
+        self.assertEqual(by["research"]["attempts"], 1)
+
+    def test_active_and_elapsed_time_are_reported_separately(self):
+        t = sr.report_from_stage_log("/tmp/x", self.rows())["totals"]
+        self.assertEqual(t["active_s"], 60.0 + 120.0 + 30.0)  # the hour between the runs is not work
+        self.assertGreater(t["elapsed_s"], 3500)
+        self.assertEqual(t["wall_s"], t["active_s"])
+
+    def test_research_tokens_come_from_the_summary_rows_extra_usage(self):
+        by = {r["id"]: r for r in sr.report_from_stage_log("/tmp/x", self.rows())["stages"]}
+        self.assertEqual((by["research"]["input_tokens"], by["research"]["output_tokens"]), (750, 75))
+        self.assertEqual(by["research"]["token_source"], "stage_log_extra")
+        self.assertEqual(by["write_v1"]["token_source"], "stage_log")
+        self.assertEqual(sr.report_from_stage_log("/tmp/x", self.rows())["totals"]["input_tokens"], 950)
+
+    def test_markdown_names_active_and_elapsed(self):
+        md = sr.render_markdown(sr.report_from_stage_log("/tmp/x", self.rows()))
+        self.assertIn("Active ", md)
+        self.assertIn("elapsed ", md)
+
+
 if __name__ == "__main__":
     unittest.main()
