@@ -29,6 +29,9 @@ PP_STUB_KIND = ('kind = ("prepublish" if "reliability reviewer for one Medium" i
 PP_HANDLER = r'''
 if kind == "prepublish":
     pp = plan.get("pp", {})
+    idx = sum(1 for l in open(plan["calls_log"]) if '"kind": "prepublish"' in l) + 1 if os.path.exists(plan["calls_log"]) else 1
+    if idx in pp.get("fail_calls", []):
+        sys.stderr.write("boom\n"); done("", 3)
     if pp.get("raw") is not None:
         done(pp["raw"])
     art = re.search(r"<<<UNTRUSTED ARTICLE TEXT BEGIN \w+>>>\n(.*?)\n<<<UNTRUSTED ARTICLE TEXT END", prompt, re.S).group(1)
@@ -336,6 +339,18 @@ class PrepublishRecord(PrepublishCase):
         self.assertEqual(len(self.pp_calls()), 2)
         self.assertEqual([f["articleQuoteVerbatim"] for f in self.rec()["findings"]], [True] * 3)
 
+    def test_a_route_that_fails_on_the_repair_call_is_tried_again_with_a_fresh_call(self):
+        self.pp(bad_article_quote=True, fix_on_repair=True, fail_calls=[2])  # call 1 has bad quotes, its repair call (2) fails, call 3 and 4 succeed
+        self.run_full()
+        self.assertEqual(len(self.pp_calls()), 4)
+        self.assertEqual([f["articleQuoteVerbatim"] for f in self.rec()["findings"]], [True] * 3)
+
+    def test_a_route_that_answers_invalid_and_then_goes_down_fails_typed_without_a_record(self):
+        self.pp(bad_article_quote=True, fail_calls=[2, 3, 4, 5, 6])
+        self.assertEqual(self.make_v().run()["status"], "failed")
+        self.assertIn("prepublish_reply_invalid", self.rows("prepublish")[-1]["reason"])
+        self.assertFalse(os.path.exists(self.rec_path()))
+
     def test_no_gated_sources_fails_typed(self):
         self.run_full()
         os.remove(os.path.join(self.pkg, research.GATE_REL))  # the gate no longer vouches for the sources file
@@ -515,6 +530,19 @@ class PrepublishValidator(unittest.TestCase):
         with self.assertRaises(self.jh.QuoteError) as cm:
             verify.prepublish_validator(self.jh, self.md, self.srcs, self.pkg)(rep, "")
         self.assertTrue(cm.exception.bad[0][0].startswith("finding 1 source S1"))
+
+    def test_an_article_quote_that_leaves_out_the_link_address_is_verbatim_in_the_words_a_reader_sees(self):
+        md = "# T\n\n### S\n\nThe [regulator](https://example.com/regulator?a=1) reported a rise on the northern lines in March.\n"
+        for q in ("The regulator reported a rise on the northern lines", "The [regulator](https://example.com/regulator?a=1) reported a rise",
+                  "The regulator [source: example.com] reported a rise"):
+            rep = copy.deepcopy(self.reply)
+            rep["findings"] = [dict(f, article_quote=q) for f in rep["findings"]]
+            out = verify.prepublish_validator(self.jh, md, self.srcs, self.pkg)(rep, "")
+            self.assertTrue(out["findings"][0]["articleQuoteVerbatim"], q)
+        for bad in ("The regulator reported a fall on the northern lines", "The regulator"):  # other words; shorter than 20 characters
+            rep["findings"] = [dict(f, article_quote=bad) for f in rep["findings"]]
+            with self.assertRaises(self.jh.QuoteError):
+                verify.prepublish_validator(self.jh, md, self.srcs, self.pkg)(rep, "")
 
     def test_curly_quotes_and_line_breaks_in_a_quote_still_match(self):
         rep = copy.deepcopy(self.reply)

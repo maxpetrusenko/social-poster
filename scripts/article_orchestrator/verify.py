@@ -474,6 +474,25 @@ def _fold(jh, s):
     return jh.norm_for_quote(s).strip(" .…")
 
 
+def _visible(jh, s):
+    """Comparison form of the words a reader sees: images dropped, a markdown link reduced to its text, then the judge's typographic
+    fold. A reviewer that quotes the prose without the link syntax still quotes the article verbatim."""
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    return _fold(jh, s)
+
+
+def article_quote_ok(jh, quote, md):
+    """A quote is verbatim in the article by the judge's rule (jh.verify_quote, link markers written out) or in the reader-visible
+    words (link targets left out), and has at least 20 characters."""
+    if not isinstance(quote, str):
+        return False
+    if jh.verify_quote(quote, md):
+        return True
+    q = _visible(jh, quote)
+    return len(q) >= PREPUBLISH_MIN_QUOTE and q in _visible(jh, md)
+
+
 def prepublish_validator(jh, md, sources, pkg, min_findings=PREPUBLISH_MIN_FINDINGS):
     """validator(obj, raw) -> the checked review. ValueError for a reply that breaks the schema; jh.QuoteError (repairable once)
     when a quote is not verbatim: an article_quote in the article, a source_quote in the stored snapshot of the cited source."""
@@ -523,7 +542,7 @@ def prepublish_validator(jh, md, sources, pkg, min_findings=PREPUBLISH_MIN_FINDI
             if f.get("verdict") not in PREPUBLISH_VERDICTS:
                 invalid.append("finding %d verdict is not one of %s" % (i, "/".join(PREPUBLISH_VERDICTS)))
             aq = f.get("article_quote")
-            a_ok = isinstance(aq, str) and jh.verify_quote(aq, md)
+            a_ok = article_quote_ok(jh, aq, md)
             if not a_ok:
                 unverified.append(("finding %d article_quote" % i, aq if isinstance(aq, str) else repr(aq)))
             sid, sq = f.get("source_id"), f.get("source_quote")
@@ -563,7 +582,8 @@ def prepublish_repair_prompt(prompt, reply, bad):
     lines = "\n".join('- %s: "%s"' % (k, str(q)[:240].replace("\n", " ")) for k, q in bad[:12])
     return (prompt + "\n\nYOUR PREVIOUS REPLY WAS REJECTED. These quotes were not found verbatim where they must be:\n" + lines
             + "\n\nPrevious reply:\n" + (reply or "")[:rounds.REPLY_KEEP_CHARS] + "\n\nReturn the complete JSON object again. Every "
-            "article_quote must be copied exactly, character for character, from the article text between its fence markers. Every "
+            "article_quote must be copied exactly, character for character, from the article text between its fence markers (the words "
+            "a reader sees: leave out the link addresses in parentheses). Every "
             "source_quote must be copied exactly from the excerpt of the source you name. No ellipsis, no added or changed words. A "
             "claim you cannot quote exactly gets no source_id and the verdict not_checkable; put your remarks in note.\n")
 
@@ -647,11 +667,13 @@ def prepublish_record(ctx):
     for attempt in range(1, rounds.SCORE_ATTEMPTS + 1):
         got, res, down = rounds.scored_reply(ctx, ver, "prepublish", "a%d" % attempt, prompt, validator, fake, call, skipped,
                                              repair=prepublish_repair_prompt)
-        if got is not None or down:
+        if got is not None:
+            break
+        if down and not any("invalid_output" in x.get("reason", "") for x in skipped):  # no route has answered yet: nothing to retry
             break
     if got is None:
         why = rounds._failure_text(skipped)[:300]
-        if down:
+        if down and not any("invalid_output" in x.get("reason", "") for x in skipped):
             raise VerifierOutage("no verifier route gave a valid prepublish review: " + why)
         raise PrepublishInvalid("no reply passed the prepublish checks: " + why)
     route = rounds.route_info(r.roles, res.provider)
