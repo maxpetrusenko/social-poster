@@ -834,6 +834,33 @@ class FreshnessLoop(VerifyHelpers, RoundCase):
         self.assertEqual(len(calls), runner.FRESH_PASSES)
 
 
+class HeroLine(RoundCase):
+    HERO = "![Half the Playbook Is Leverage](assets/hero.png)"
+
+    def test_unit_restore(self):
+        before = "# T\n\n### S\n\n" + self.HERO + "\n\nbody\n"
+        after = before.replace("Half the Playbook Is Leverage", "Title card for this article")
+        fixed, restored = rounds.restore_hero_line(before, after)
+        self.assertEqual((fixed, restored), (before, True))
+        self.assertEqual(rounds.restore_hero_line(before, before), (before, False))
+        self.assertEqual(rounds.restore_hero_line("no image\n", "no image either\n"), ("no image either\n", False))
+
+    def test_a_revision_that_rewrote_the_hero_alt_text_gets_the_gated_line_back(self):
+        v1 = ARTICLE.replace("### Fares rose in the north\n\n", "### Fares rose in the north\n\n" + self.HERO + "\n\n", 1)
+        with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
+            fh.write(v1)
+        self.plan["revise_text"] = v1.replace("Half the Playbook Is Leverage", "Title card for this article") + "\nRevised.\n"
+        self.write_plan()
+        self.seed_writer("gemini")
+        self.assertEqual(self.make().run()["status"], "ok")
+        with open(os.path.join(self.pkg, "article-v2.md")) as fh:
+            v2 = fh.read()
+        self.assertIn(self.HERO, v2)
+        self.assertNotIn("Title card for this article", v2)
+        self.assertTrue(self.jload("evals/revise-r1.json")["hero_line_restored"])
+        self.assertIn("alt text is the caption", [c for c in self.calls() if c["kind"] == "revise"][0]["prompt"])
+
+
 class TitleRecord(VerifyHelpers, RoundCase):
     BRIEF = "reader: x\ntitle_candidates:\n" + "".join(
         "  - category: c\n    title: \"Candidate title number %d about rail fares\"\n    subtitle: \"Candidate subtitle %d\"\n" % (i, i)

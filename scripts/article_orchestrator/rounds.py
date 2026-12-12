@@ -432,7 +432,18 @@ def fake_rubric_reply(rubric, stripped, score=2):
 TITLE_LOCK_FEEDBACK = ("SCOPE: the article title (the H1 line) is fixed and out of scope. Do not list a defect about the title or "
                        "the H1, do not quote it, and do not suggest changing it. The subtitle and every other line are in scope.\n\n")
 TITLE_LOCK_REVISE = ("SCOPE: keep the H1 title line exactly as it is, character for character. Any defect that would change it "
-                     "has already been removed.\n\n")
+                     "has already been removed. Keep the hero image line (`![...](assets/hero...)`) exactly as it is too: the alt "
+                     "text is the caption the hero gate checks.\n\n")
+_HERO_LINE_RE = re.compile(r"^!\[[^\]]*\]\(assets/hero\.[^)]*\)[ \t]*$", re.M)
+
+
+def restore_hero_line(before, after):
+    """(text, restored). The hero image line of the draft (its alt text is the caption the hero gate reads) is put back when the
+    reviser rewrote it: a mechanical copy of the line the gated draft had, not a text change."""
+    old, new = _HERO_LINE_RE.search(before or ""), _HERO_LINE_RE.search(after or "")
+    if not old or not new or old.group(0) == new.group(0):
+        return after, False
+    return after[:new.start()] + old.group(0) + after[new.end():], True
 
 
 def title_of(md):
@@ -627,15 +638,17 @@ def revise(ctx):
         return {"ok": False, "reason": "revise_unchanged: the reviser returned the article as it was"}
     if "assets/hero." in md0 and "assets/hero." not in md1:
         return {"ok": False, "reason": "revise_dropped_hero: the image line is gone from the revised text"}
+    md1, hero_restored = restore_hero_line(md0, md1)
     # links the reviser added are judged by the links_retained gate that follows (strict against the gated sources), whose
     # link_fix repair removes them; nothing here writes them anywhere a gated stage reads before that gate ran
     new_name = next_article_name(ctx.pkg)
     bodies.write(ctx, new_name, md1)
     _jwrite(ctx, "evals/revise-r%d.json" % n, {
         "round": n, "before_file": name, "before_sha256": h0, "after_file": new_name, "after_sha256": sha(md1),
-        "provider": res.provider, "family": res.family, "snapshot": snapshot_rel(n), "dropped_title_items": dropped_title})
+        "provider": res.provider, "family": res.family, "snapshot": snapshot_rel(n), "dropped_title_items": dropped_title,
+        "hero_line_restored": hero_restored})
     return {"article_hash": sha(md1), "extra": {"round": n, "before_file": name, "after_file": new_name,
-                                                "dropped_title_items": dropped_title}}
+                                                "dropped_title_items": dropped_title, "hero_line_restored": hero_restored}}
 
 
 def links_retained(ctx):
