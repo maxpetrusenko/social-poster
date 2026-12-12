@@ -12,8 +12,23 @@ import {
   loadRunState,
   loadPriority,
   orderQueue,
-  recordPick,
+  PlaylistStateError,
+  recordPick as recordPickUnchecked,
 } from "./lib/playlist-queue.mjs";
+
+// On the targeted path a malformed or unreadable run-state file stops the pick with exit 3 and a typed message; the file is left untouched.
+// Only the targeted --video-id path is strict; the default pick keeps the old tolerance (the stricter default is an owner decision).
+function recordPick(workspaceRoot, videoId, today, opts) {
+  try {
+    return recordPickUnchecked(workspaceRoot, videoId, today, opts);
+  } catch (err) {
+    if (err instanceof PlaylistStateError) {
+      console.error(`pick-next-playlist-video: ${err.message}`);
+      process.exit(3);
+    }
+    throw err;
+  }
+}
 
 const args = process.argv.slice(2);
 const listMode = args.includes("--list");
@@ -24,7 +39,9 @@ const priorityPath = process.env.PLAYLIST_PRIORITY_FILE || path.join(workspaceRo
 const playlistUrl = process.env.YOUTUBE_MEDIUM_PLAYLIST_URL || DEFAULT_PLAYLIST_URL;
 
 // --video-id ID: run this video instead of the playlist's next one. The id is checked against the strict YouTube id pattern
-// before anything else happens; no playlist fetch, no run-state change. Exit 2 on a bad id.
+// before anything else happens; no playlist fetch. Exit 2 on a bad id. The pick is recorded in the same run state the default
+// pick uses (recordPick: attempts count and today's marker), so the weekly job cannot pick this video again for the same
+// attempt budget; with --no-record (the orchestrator's --shadow mode) nothing is written and the output says so.
 const videoIdFlag = args.indexOf("--video-id");
 if (videoIdFlag >= 0) {
   const wanted = args[videoIdFlag + 1] ?? "";
@@ -32,7 +49,18 @@ if (videoIdFlag >= 0) {
     console.error(`pick-next-playlist-video: --video-id must be 11 characters of [A-Za-z0-9_-], got ${JSON.stringify(wanted.slice(0, 20))}`);
     process.exit(2);
   }
-  console.log(JSON.stringify({ videoId: wanted, title: "", reason: "requested with --video-id", requested: true, alreadyPicked: false }));
+  const attempt = noRecord ? undefined : recordPick(workspaceRoot, wanted, today, { strict: true });
+  console.log(
+    JSON.stringify({
+      videoId: wanted,
+      title: "",
+      reason: "requested with --video-id",
+      requested: true,
+      alreadyPicked: false,
+      recorded: !noRecord,
+      attempt,
+    }),
+  );
   process.exit(0);
 }
 

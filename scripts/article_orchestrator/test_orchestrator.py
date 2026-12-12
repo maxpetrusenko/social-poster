@@ -122,7 +122,7 @@ class GraphValidation(unittest.TestCase):
         self.assertEqual(list(g["stages"]), ["preflight", "pick", "intake", "research", "research_gate", "strategy_brief", "hero_brief", "write_v1",
                                              "pre_review_gate", "gate_fix", "hero_image", "hero_gate", "rubric_before",
                                              "feedback", "revise", "links_retained", "link_fix", "judge", "pairwise_ab",
-                                             "pairwise_ba", "judge_round", "verify_score", "title_gate", "package_gate", "preview"])
+                                             "pairwise_ba", "judge_round", "verify_score", "title_gate", "prepublish", "package_gate", "preview"])
         st = g["stages"]
         self.assertEqual(st["pick"]["needs"], ["preflight"])  # every tool and route is checked before anything else
         self.assertTrue(st["preflight"]["always_run"])
@@ -552,7 +552,7 @@ class LogAndDryRun(TmpCase):
         ran = {x["stage"] for x in rows}
         self.assertEqual(ran, {"preflight", "pick", "intake", "research", "research_gate", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
                                "rubric_before", "feedback", "revise", "links_retained", "judge", "pairwise_ab", "pairwise_ba",
-                               "judge_round", "hero_image", "hero_gate", "verify_score", "title_gate", "package_gate"})
+                               "judge_round", "hero_image", "hero_gate", "verify_score", "title_gate", "prepublish", "package_gate"})
         model_rows = [x for x in rows if x["stage"] in ("write_v1", "judge", "verify_score")]
         self.assertTrue(all(x["provider"].startswith("fake/") and x["family"] for x in model_rows))
         fam = {x["stage"]: x["family"] for x in model_rows}

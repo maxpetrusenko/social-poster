@@ -25,10 +25,11 @@ import re
 import time
 
 try:
-    from . import bodies, model_call, rounds
+    from . import bodies, model_call, research, rounds
 except ImportError:  # pragma: no cover
     import bodies
     import model_call
+    import research
     import rounds
 
 FRAMEWORK_DEFAULT = "~/Desktop/Projects/medium-automation/FRAMEWORK.md"
@@ -433,6 +434,348 @@ def title_record(ctx):
     return {"model": res, "article_hash": h, "extra": {"record": rel, "selected_title_score": sel["titleScore"],
                                                        "selected_subtitle_score": sel["subtitleScore"], "meets_minimum": meets,
                                                        "candidates": len(rows)}}
+
+
+# ---------------------------------------------------------------- prepublish record (evals/prepublish-vN.json)
+
+PREPUBLISH_DIMENSIONS = (
+    ("claims_supported_by_sources", "every factual claim is backed by a gated source"),
+    ("numbers_dates_match_sources", "every number and date equals what the cited source text says"),
+    ("names_attributions_match_sources", "names, titles, places and who-said-what equal the cited source text"),
+    ("no_unsupported_claims", "nothing is stated that no gated source supports"),
+    ("source_faithful_storyline", "the storyline stays faithful to what the sources say"),
+)
+PREPUBLISH_VERDICTS = ("supported", "partly_supported", "unsupported", "not_checkable")
+PREPUBLISH_MIN_FINDINGS = 3
+PREPUBLISH_PROMPT_CHARS = 110000  # most of the sources block of one review prompt (about 27,000 tokens)
+PREPUBLISH_SNAPSHOT_CHARS = 9000  # most of one cited source's stored snapshot shown to the reviewer
+PREPUBLISH_ARTICLE_LINE = 4000
+PREPUBLISH_MIN_QUOTE = 80  # characters ...
+PREPUBLISH_MIN_QUOTE_WORDS = 12  # ... or words, after the fold: the research gate's meaningful-quote rule (research_providers.json gate)
+PREPUBLISH_PASS_MARK = 9.5  # the exporter's default requiredTarget / minimumCategoryTarget (assertPrepublishGate); read, never changed here
+CONTRADICTING_VERDICTS = ("unsupported",)  # the verdicts that say a claim has no (or contrary) support in the sources
+
+
+def meaningful_quote(folded):
+    """The length rule of the research gate, applied to the folded form that is actually compared: at least 80 characters or 12 words.
+    (The exporter reads no finding, so no schema needs shorter quotes; a short fragment such as a bare number proves nothing.)"""
+    return len(folded) >= PREPUBLISH_MIN_QUOTE or len(folded.split()) >= PREPUBLISH_MIN_QUOTE_WORDS
+
+
+class PrepublishInvalid(model_call.ModelError):
+    """A verifier route answered, but no reply passed the deterministic checks (schema, verbatim quotes). Fatal and typed: no record."""
+    reason = "prepublish_reply_invalid"
+    stage_row = True
+
+
+class PrepublishInconsistent(PrepublishInvalid):
+    """The reviewer's replies contradicted themselves (an unsupported finding with a passing score or no veto) after one repair."""
+    reason = "prepublish_reply_inconsistent"
+
+
+INCONSISTENT = "inconsistent"  # the marker key of an inconsistency entry in QuoteError.bad
+
+
+def gated_sources(pkg):
+    """The accepted entries of the gated sources file (bound to the research_sources gate), in file order."""
+    ok = set(research.allowed_source_urls(pkg))
+    try:
+        with open(os.path.join(pkg, research.SOURCES_REL)) as fh:
+            srcs = json.load(fh).get("sources", [])
+    except (OSError, ValueError):
+        return []
+    return [s for s in srcs if isinstance(s, dict) and s.get("url") in ok and isinstance(s.get("id"), str)]
+
+
+def _fold(jh, s):
+    return jh.norm_for_quote(s).strip(" .…")
+
+
+def _visible(jh, s):
+    """Comparison form of the words a reader sees: images dropped, a markdown link reduced to its text, then the judge's typographic
+    fold. A reviewer that quotes the prose without the link syntax still quotes the article verbatim."""
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    return _fold(jh, s)
+
+
+def article_quote_ok(jh, quote, md):
+    """A quote is verbatim in the article by the judge's rule (jh.verify_quote, link markers written out) or in the reader-visible
+    words (link targets left out); either way the folded quote is a meaningful length (meaningful_quote), so a quote of 2 words and
+    markup that folds to almost nothing does not verify."""
+    if not isinstance(quote, str):
+        return False
+    if not meaningful_quote(_visible(jh, quote)) or not meaningful_quote(_fold(jh, quote)):
+        return False
+    if jh.verify_quote(quote, md):
+        return True
+    return _visible(jh, quote) in _visible(jh, md)
+
+
+def inconsistencies(veto, dims, findings):
+    """Deterministic cross-check of a reply against itself; the scores are never fixed. -> list of plain sentences.
+    - A finding with the verdict `unsupported` means its dimension cannot sit at or above the pass mark, and the review must carry the veto.
+    - A finding of any other kind that is not `supported` (partly_supported, not_checkable) on a dimension at or above the pass mark
+      needs the veto too: a reviewer that found a claim it could not confirm and still clears the dimension without a veto contradicts itself."""
+    out = []
+    bad = [f for f in findings if f.get("verdict") in CONTRADICTING_VERDICTS]
+    for d in sorted({f["dimension"] for f in bad}):
+        if dims.get(d) is not None and dims[d] >= PREPUBLISH_PASS_MARK:
+            out.append("dimension %s is scored %s (pass mark %s) but a finding for it says unsupported" % (d, dims[d], PREPUBLISH_PASS_MARK))
+    if bad and veto is not True:
+        out.append("%d finding(s) say unsupported but veto is false" % len(bad))
+    if veto is not True:
+        weak = [f for f in findings if f.get("verdict") in PREPUBLISH_VERDICTS and f["verdict"] != "supported" and f not in bad]
+        for d in sorted({f["dimension"] for f in weak}):
+            if dims.get(d) is not None and dims[d] >= PREPUBLISH_PASS_MARK:
+                kinds = "/".join(sorted({f["verdict"] for f in weak if f["dimension"] == d}))
+                out.append("dimension %s is scored %s (pass mark %s) with no veto, but a finding for it is %s, not supported" % (d, dims[d], PREPUBLISH_PASS_MARK, kinds))
+    return out
+
+
+def prepublish_validator(jh, md, sources, pkg, min_findings=PREPUBLISH_MIN_FINDINGS):
+    """validator(obj, raw) -> the checked review. ValueError for a reply that breaks the schema; jh.QuoteError (repairable once)
+    when a quote is not verbatim: an article_quote in the article, a source_quote in the stored snapshot of the cited source."""
+    by_id = {s["id"]: s for s in sources}
+    names = [d for d, _ in PREPUBLISH_DIMENSIONS]
+    snaps = {}
+
+    def number(v):
+        return not isinstance(v, bool) and isinstance(v, (int, float)) and 0 <= v <= 10
+
+    def snapshot(sid):
+        if sid not in snaps:
+            text, bad = research.snapshot_text(by_id[sid], pkg)
+            snaps[sid] = (research.norm_ws(text), _fold(jh, text)) if not bad else (None, None)
+        return snaps[sid]
+
+    def validate(obj, raw):
+        if not isinstance(obj, dict):
+            raise ValueError("no JSON object")
+        invalid, unverified = [], []
+        if not isinstance(obj.get("veto"), bool):
+            invalid.append("veto is not true or false")
+        if not number(obj.get("overallScore")):
+            invalid.append("overallScore is not a number from 0 to 10")
+        dims = obj.get("dimensions")
+        if not isinstance(dims, dict):
+            invalid.append("no dimensions object")
+        else:
+            for n in names:
+                if n not in dims:
+                    invalid.append("dimension %s missing" % n)
+                elif not number(dims[n]):
+                    invalid.append("dimension %s is not a number from 0 to 10" % n)
+        fs = obj.get("findings")
+        if not isinstance(fs, list):
+            invalid.append("no findings list")
+            fs = []
+        elif len(fs) < min_findings:
+            invalid.append("%d findings, at least %d needed" % (len(fs), min_findings))
+        clean = []
+        for i, f in enumerate(fs, 1):
+            if not isinstance(f, dict):
+                invalid.append("finding %d is not an object" % i)
+                continue
+            if f.get("dimension") not in names:
+                invalid.append("finding %d names no known dimension" % i)
+            if f.get("verdict") not in PREPUBLISH_VERDICTS:
+                invalid.append("finding %d verdict is not one of %s" % (i, "/".join(PREPUBLISH_VERDICTS)))
+            aq = f.get("article_quote")
+            a_ok = article_quote_ok(jh, aq, md)
+            if not a_ok:
+                unverified.append(("finding %d article_quote" % i, aq if isinstance(aq, str) else repr(aq)))
+            sid, sq = f.get("source_id"), f.get("source_quote")
+            s_ok = None
+            if sid in (None, ""):
+                sid = None
+                if f.get("verdict") in ("supported", "partly_supported"):
+                    invalid.append("finding %d is %s but cites no source" % (i, f.get("verdict")))
+            elif sid not in by_id:
+                invalid.append("finding %d cites %r, which is not a gated source" % (i, str(sid)[:20]))
+            else:
+                norm, folded = snapshot(sid)
+                if norm is None:
+                    invalid.append("the stored snapshot of %s is unreadable" % sid)
+                elif not isinstance(sq, str) or not meaningful_quote(_fold(jh, sq)):
+                    invalid.append("finding %d cites %s without a source_quote of %d characters or %d words or more (markup and punctuation "
+                                   "do not count)" % (i, sid, PREPUBLISH_MIN_QUOTE, PREPUBLISH_MIN_QUOTE_WORDS))
+                else:
+                    s_ok = research.norm_ws(sq) in norm or _fold(jh, sq) in folded
+                    if not s_ok:
+                        unverified.append(("finding %d source %s source_quote" % (i, sid), sq))
+            clean.append({"dimension": f.get("dimension"), "verdict": f.get("verdict"), "article_quote": aq, "source_id": sid,
+                          "source_url": by_id[sid].get("url") if sid in by_id else None,
+                          "source_title": by_id[sid].get("title") if sid in by_id else None,
+                          "source_quote": sq if sid else None, "note": str(f.get("note") or "")[:600],
+                          "articleQuoteVerbatim": bool(a_ok), "sourceQuoteVerbatimInSnapshot": s_ok})
+        if invalid:
+            raise ValueError("invalid review: " + "; ".join(invalid[:8]))
+        if unverified:
+            raise jh.QuoteError("invalid review: %d quote(s) not verbatim: %s" % (len(unverified), ", ".join(k for k, _ in unverified[:6])), unverified)
+        clash = inconsistencies(obj["veto"], {n: dims[n] for n in names}, clean)
+        if clash:
+            raise jh.QuoteError("invalid review: inconsistent: " + "; ".join(clash[:6]), [(INCONSISTENT, c) for c in clash])
+        return {"veto": obj["veto"], "overallScore": obj["overallScore"], "dimensions": {n: dims[n] for n in names},
+                "ignoredDimensions": sorted(k for k in dims if k not in names), "findings": clean,
+                "summary": str(obj.get("summary") or "")[:800]}
+    return validate
+
+
+def prepublish_repair_prompt(prompt, reply, bad):
+    clash = [str(q)[:300] for k, q in bad if k == INCONSISTENT]
+    quotes = [(k, q) for k, q in bad if k != INCONSISTENT]
+    lines = "\n".join('- %s: "%s"' % (k, str(q)[:240].replace("\n", " ")) for k, q in quotes[:12])
+    head = "\n\nYOUR PREVIOUS REPLY WAS REJECTED."
+    if quotes:
+        head += " These quotes were not found verbatim where they must be:\n" + lines
+    if clash:
+        head += ("\nYour reply contradicts itself. Scores and veto must agree with your findings: a dimension with an unsupported "
+                 "finding scores below %s and the veto is true.\n" % PREPUBLISH_PASS_MARK) + "\n".join("- " + c for c in clash)
+        head += "\nCorrect it by re-checking the findings and the scores honestly; do not simply change one to match the other."
+    return (prompt + head
+            + "\n\nPrevious reply:\n" + (reply or "")[:rounds.REPLY_KEEP_CHARS] + "\n\nReturn the complete JSON object again. Every "
+            "article_quote must be copied exactly, character for character, from the article text between its fence markers (the words "
+            "a reader sees: leave out the link addresses in parentheses). Every "
+            "source_quote must be copied exactly from the excerpt of the source you name. No ellipsis, no added or changed words. A "
+            "claim you cannot quote exactly gets no source_id and the verdict not_checkable; put your remarks in note.\n")
+
+
+def _article_block(md):
+    lines = [research.prompt_safe(l, PREPUBLISH_ARTICLE_LINE) for l in md.replace("\r\n", "\n").split("\n")]
+    return research.fence_untrusted(lines, label="UNTRUSTED ARTICLE TEXT")
+
+
+def _sources_block(jh, pkg, md, sources):
+    """All gated sources as one-line entries; the stored snapshot excerpt of every source the article links goes first and in
+    full up to a per-source cap. Every field is one sanitised line inside one fence."""
+    cited = {x["key"] for x in jh.visible_links(md)}
+    cited_src = [s for s in sources if jh.norm_link_url(s["url"]) in cited]
+    per = max(1500, min(PREPUBLISH_SNAPSHOT_CHARS, (PREPUBLISH_PROMPT_CHARS * 2 // 3) // max(1, len(cited_src))))
+    lines, used = [], 0
+    for s in cited_src:
+        text, bad = research.snapshot_text(s, pkg)
+        body = research.prompt_safe(text, per) if not bad else "(snapshot unreadable)"
+        ln = "[%s] %s | %s | EXCERPT: %s" % (research.prompt_safe(s["id"], 12), research.prompt_safe(s["url"], 300),
+                                            research.prompt_safe(s.get("title"), 160), body)
+        lines.append(ln)
+        used += len(ln) + 1
+    omitted = 0
+    for s in sources:
+        if s in cited_src:
+            continue
+        ln = "[%s] %s | %s | %s" % (research.prompt_safe(s["id"], 12), research.prompt_safe(s["url"], 300),
+                                    research.prompt_safe(s.get("title"), 160), research.prompt_safe(s.get("quote"), 240))
+        if used + len(ln) + 1 > PREPUBLISH_PROMPT_CHARS:
+            omitted += 1
+            continue
+        lines.append(ln)
+        used += len(ln) + 1
+    if omitted:
+        lines.append("(%d further gated sources are not shown in this prompt)" % omitted)
+    return research.fence_untrusted(lines), len(cited_src)
+
+
+def fake_prepublish_reply(jh, md):
+    """A dry run's reply: quotes cut from the article's own text, no source claimed (a dry record is never a review)."""
+    pool = " ".join(l for l in jh.strip_format(md).splitlines() if l.strip() and not re.match(r"^(TITLE|SUBTITLE|SECTION): ", l))
+    words, n = pool.split(), PREPUBLISH_MIN_QUOTE_WORDS
+    qs = [" ".join(words[i * n:(i + 1) * n]) for i in range(PREPUBLISH_MIN_FINDINGS)]
+    names = [d for d, _ in PREPUBLISH_DIMENSIONS]
+    return json.dumps({"veto": True, "overallScore": 9.6, "dimensions": {d: 9.6 for d in names}, "summary": "dry run, fake review",
+                       "findings": [{"dimension": names[i % len(names)], "verdict": "not_checkable", "article_quote": q,
+                                     "source_id": None, "source_quote": None, "note": "dry run"} for i, q in enumerate(qs)]})
+
+
+def prepublish_record(ctx):
+    """evals/prepublish-vN.json for the final article: the reliability review the exporter's prepublish check reads, written in the
+    schema of the older flow (articleFile, articleHash, status, veto, overallScore, dimensions). A verifier route that never wrote,
+    revised or gave feedback on the text reviews it against the gated sources (fenced as untrusted data). Deterministic checks (a
+    failure stops the stage and writes no record): every dimension is present and numeric, every finding quotes the article
+    verbatim and, where it cites a source, quotes that source's stored snapshot verbatim, the record is bound to the sha256 of
+    the final article. The scores are the reviewer's own, written as given: never raised, rounded or averaged, and the stage never
+    decides publishability (the exporter's 9.5 rule does). The reviewer's veto is recorded as the status."""
+    r = ctx.runner
+    name, h = bodies.current_article(ctx.pkg)
+    ver = article_version(name)
+    if not name or ver is None:
+        return {"ok": False, "reason": "no_article_for_prepublish"}
+    rel = "evals/prepublish-v%d.json" % ver
+    rounds._remove(ctx, rel)  # a record of an earlier run never stands for this one
+    md = bodies.read(ctx, name)
+    sources = gated_sources(ctx.pkg)
+    if not sources:
+        return {"ok": False, "reason": "prepublish_no_gated_sources: the research_sources gate does not vouch for a sources file on disk"}
+    jh, _ = rounds.harness()
+    excluded = excluded_families(ctx)
+    cands = verifier_candidates(ctx, excluded)
+    skipped = []
+    call = _verifier_call(ctx, excluded, cands, skipped)
+    sblock, n_cited = _sources_block(jh, ctx.pkg, md, sources)
+    prompt = bodies.fill(bodies.prompt_for(ctx), dimensions="\n".join("- %s: %s" % d for d in PREPUBLISH_DIMENSIONS),
+                         min_findings=str(PREPUBLISH_MIN_FINDINGS), article_file=name, article=_article_block(md), sources=sblock)
+    validator = prepublish_validator(jh, md, sources, ctx.pkg)
+    fake = ctx.runner.fake_text(ctx.sid, fake_prepublish_reply(jh, md))
+    got, res, down = None, None, False
+    for attempt in range(1, rounds.SCORE_ATTEMPTS + 1):
+        got, res, down = rounds.scored_reply(ctx, ver, "prepublish", "a%d" % attempt, prompt, validator, fake, call, skipped,
+                                             repair_fn=prepublish_repair_prompt)
+        if got is not None:
+            break
+        if down and not any("invalid_output" in x.get("reason", "") for x in skipped):  # no route has answered yet: nothing to retry
+            break
+    if got is None:
+        why = rounds._failure_text(skipped)[:300]
+        if down and not any("invalid_output" in x.get("reason", "") for x in skipped):
+            raise VerifierOutage("no verifier route gave a valid prepublish review: " + why)
+        last = [x.get("reason", "") for x in skipped if "invalid_output" in x.get("reason", "")][-1:]
+        if last and "invalid review: inconsistent" in last[0]:
+            raise PrepublishInconsistent("the reviewer's replies contradicted themselves, also after one repair call: " + why)
+        raise PrepublishInvalid("no reply passed the prepublish checks: " + why)
+    route = rounds.route_info(r.roles, res.provider)
+    unknown = r.original_writer_family()[1] == "unknown"
+    independent = _independent(r, route, excluded)
+    dry = bool(r.dry_run)
+    # a dry run's fake reply is not a review, and a review whose reviewer may have read its own family's text is not an independent one:
+    # the exporter must refuse both. It reads veto, qualityReviewerVetoCleared and status only (not reviewerIndependent), so the veto is
+    # set here; the reviewer's own verdict is kept in reviewerVeto and the status says why.
+    veto = True if (dry or not independent) else got["veto"]
+    dims = got["dimensions"]
+    lowest = min(dims.values())
+    sbind = research.gate_binding(ctx.pkg) or {}
+    nf = len(got["findings"])
+    checks = [
+        {"id": "dimensions_present_and_numeric", "ok": True, "enforced": True, "detail": "%d dimensions, each a number from 0 to 10" % len(dims)},
+        {"id": "article_quotes_verbatim", "ok": True, "enforced": True, "detail": "%d of %d findings quote the article verbatim" % (nf, nf)},
+        {"id": "source_quotes_verbatim_in_snapshots", "ok": True, "enforced": True,
+         "detail": "%d findings cite a gated source, each source quote is verbatim in its stored snapshot" % len([f for f in got["findings"] if f["source_id"]])},
+        {"id": "bound_to_article_hash", "ok": True, "enforced": True, "detail": h},
+        {"id": "verdicts_agree_with_scores_and_veto", "ok": True, "enforced": True,
+         "detail": "no unsupported finding sits on a dimension scored at or above %s, and every unsupported finding comes with the veto" % PREPUBLISH_PASS_MARK},
+        {"id": "overall_is_lowest_dimension", "ok": got["overallScore"] <= lowest, "enforced": False,
+         "detail": "reviewer gave overall %s, lowest dimension %s; recorded as given, not changed" % (got["overallScore"], lowest)},
+    ]
+    rec = {
+        "schemaVersion": 1, "writtenBy": WRITER_BY,
+        "status": "dry_run_not_a_review" if dry else ("not_independent" if not independent else ("vetoed" if veto else "passed")),
+        "veto": veto, "qualityReviewerVetoCleared": not veto, "reviewerVeto": got["veto"],
+        "articleFile": name, "articleHash": h, "version": ver,
+        "overallScore": got["overallScore"], "dimensions": dims,
+        "scoreNote": "scores are the reviewer's own, recorded as given; the exporter's 9.5 rule decides publishability, not this record",
+        "findings": got["findings"], "summary": got["summary"], "ignoredDimensions": got["ignoredDimensions"],
+        "dimensionDefinitions": dict(PREPUBLISH_DIMENSIONS), "checks": checks,
+        "gatedSources": {"count": len(sources), "linkedInArticle": n_cited, "sourcesSha256": sbind.get("sources_sha256"),
+                         "snapshotsSha256": sbind.get("snapshots_sha256")},
+        "reviewer": route["provider"], "reviewerModel": route["model"], "reviewerFamily": route["family"], "reviewerRoute": route,
+        "independence": {"writerFamily": r.original_writer_family()[0], "authorFamilies": sorted(r.author_families()),
+                         "feedbackFamilies": sorted(feedback_families(ctx)), "reviewerFamily": route["family"], "reviewerIndependent": independent,
+                         "independenceReason": "writer_family_unknown" if unknown else None},
+        "reviewerIndependent": independent, "independenceReason": "writer_family_unknown" if unknown else None,
+        "skipped": skipped, "createdAt": model_call.now_iso(),
+    }
+    rounds._jwrite(ctx, rel, rec)
+    return {"model": res, "article_hash": h, "extra": {"record": rel, "overall_score": got["overallScore"], "lowest_dimension": lowest,
+                                                       "veto": veto, "findings": nf, "reviewer_independent": independent}}
 
 
 # ---------------------------------------------------------------- version.json and workflow.json

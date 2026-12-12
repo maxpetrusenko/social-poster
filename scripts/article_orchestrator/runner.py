@@ -580,7 +580,7 @@ class Runner(object):
 
     def _author_rows(self):
         return [r for r in self.read_log() if str(r.get("stage", "")).split("_r")[0] in self.AUTHOR_STAGES
-                and r.get("status") in ("ok", "fallback_used") and r.get("family")]
+                and r.get("status") in ("ok", "fallback_used") and r.get("family") and (not r.get("dry_run") or self.dry_run)]
 
     ORIGINAL_AUTHOR_STAGES = ("write_v1", "gate_fix")
 
@@ -655,10 +655,27 @@ class Runner(object):
                     parts["brief"] = hashlib.sha256(fh.read()).hexdigest()  # the candidates the record scored
             except OSError:
                 parts["brief"] = None
+        if s.get("body", sid) == "prepublish":
+            # the review belongs to the exact final text and to the sources and snapshots it was checked against
+            parts["article"] = self.article_hash()
+            parts["sources"] = research.gate_binding(self.pkg)
         if s.get("body", sid) in rounds.JUDGE_STAGE_BASES:
             # a judge result belongs to the exact pre-revision and revised texts: another article must not resume it
             parts["judge_texts"] = rounds.judge_text_hashes(self.pkg, sid, s)
         return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+    def _outputs_marked_dry(self, sid):
+        for pat in self.stages[sid].get("outputs", []):
+            for p in glob.glob(os.path.join(self.pkg, pat)):
+                if not p.endswith(".json"):
+                    continue
+                try:
+                    with open(p) as fh:
+                        if (json.load(fh) or {}).get("dryRun") is True:
+                            return True
+                except (OSError, ValueError, AttributeError):
+                    continue
+        return False
 
     def outputs_exist(self, sid):
         outs = self.stages[sid].get("outputs", [])
@@ -670,6 +687,8 @@ class Runner(object):
             return None
         rows = [r for r in self.read_log() if r.get("stage") == sid and r.get("status") in ("ok", "fallback_used", "skipped_resume")
                 and (not r.get("dry_run") or self.dry_run)]
+        if not self.dry_run and self._outputs_marked_dry(sid):  # a dry run overwrote this stage's record: a real run never takes it
+            return None
         if rows and rows[-1].get("input_hash") == ihash and self.stages[sid].get("outputs") and self.outputs_exist(sid):
             return rows[-1]
         return None
@@ -940,6 +959,27 @@ class Runner(object):
         reason = str(res.get("reason") or "")
         return res.get("status") == "failed" and reason.startswith(SOFT_REASON_PREFIXES)
 
+    def pick_summary(self):
+        """What the pick did to the playlist's run state, from sources/pick.json: the video, whether it was named with --video-id, and
+        whether the pick was recorded (attempt count and today's marker, which keep the weekly job off the same video). A shadow or
+        dry pick is never recorded and the summary says so. None when the package has no pick."""
+        try:
+            with open(os.path.join(self.pkg, "sources", "pick.json")) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not data.get("videoId"):
+            return None
+        quiet = bool(self.shadow or self.dry_run)
+        recorded = False if quiet else (data.get("recorded") if data.get("requested") else data.get("attempt") is not None)
+        if quiet:
+            note = "not recorded in the playlist state (%s mode): the weekly job can still pick this video" % ("dry-run" if self.dry_run else "--shadow")
+        elif recorded:
+            note = "recorded in the playlist state (attempt %s): the weekly job will not pick it again within the attempt budget" % data.get("attempt")
+        else:
+            note = "not recorded in the playlist state (the pick was an earlier one for today)"
+        return {"video_id": data["videoId"], "requested": bool(data.get("requested")), "recorded": bool(recorded), "note": note}
+
     def _finish(self, status, t_start, detail="", disabled=(), unreached=()):
         summary = {"run_id": self.run_id, "status": status, "detail": detail, "package": self.pkg,
                    "dry_run": self.dry_run, "shadow": self.shadow, "independence": self.independence,
@@ -947,6 +987,7 @@ class Runner(object):
                    "not_reached": list(unreached), "needs_human": self.needs_human,
                    "soft_failures": {k: v.get("reason") for k, v in self.soft_failures.items()},
                    "not_publishable": (self.not_publishable or {}).get("reason"), "preflight_note": self.preflight_note,
+                   "pick": self.pick_summary(),
                    "wall_s": round(time.time() - t_start, 3), "stage_log": self.log_path}
         os.makedirs(os.path.join(self.pkg, "evals"), exist_ok=True)
         summary = redact_obj(json.loads(json.dumps(summary, default=str)))

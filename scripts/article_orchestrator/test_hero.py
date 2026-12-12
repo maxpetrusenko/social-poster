@@ -590,6 +590,102 @@ class CaptionsPassTheGate(unittest.TestCase):
                 self.assertEqual(out.returncode, 0, "%s / %s: %s" % (provider, headline, out.stdout[-400:]))
 
 
+class PostMediaRetry(unittest.TestCase):
+    """The claude_post_media adapter tries a failed or timed-out render once more (a render takes about 5 s; on a loaded host one hung for
+    185 s and failed while the next took 5 s)."""
+
+    def setUp(self):
+        from article_orchestrator import tools
+        self.root = tempfile.mkdtemp(prefix="pm-retry-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(tools.configure, None)
+        self.counter = os.path.join(self.root, "calls")
+        self.script = os.path.join(self.root, "skill", "post-media", "bin", "post-media")
+        os.makedirs(os.path.dirname(self.script))
+        self.tools = tools
+
+    def install(self, fail_first):
+        body = ("#!%s\nimport os, sys\nsys.path.insert(0, %r)\nfrom article_orchestrator import hero\n"
+                "n = len(open(%r).read()) if os.path.exists(%r) else 0\nopen(%r, 'a').write('x')\n"
+                "if n < %d:\n    sys.stderr.write('post-media: snapshot failed for still-wide\\n'); sys.exit(1)\n"
+                "slug = sys.argv[2]\nhome = os.environ['POST_MEDIA_HOME']\nout = os.path.join(home, slug, 'stills')\nos.makedirs(out, exist_ok=True)\n"
+                "hero.write_png(os.path.join(out, slug + '-1600x900.png'), 1600, 900)\n"
+                % (sys.executable, SCRIPTS, self.counter, self.counter, self.counter, fail_first))
+        with open(self.script, "w") as fh:
+            fh.write(body)
+        os.chmod(self.script, os.stat(self.script).st_mode | stat.S_IXUSR)
+        self.tools.configure({"fallback_dirs": [], "tools": {"post-media": {"candidates": [self.script]}}})
+
+    def calls(self):
+        return len(open(self.counter).read()) if os.path.exists(self.counter) else 0
+
+    def test_a_render_that_fails_once_is_tried_again_and_succeeds(self):
+        self.install(fail_first=1)
+        res = hero.ClaudePostMediaAdapter({}).generate(BRIEF, os.path.join(self.root, "out"), 60)
+        self.assertEqual(res.status, "ok", res.__dict__)
+        self.assertEqual(self.calls(), 2)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "out", "hero-raw.png")))
+
+    def test_a_render_that_fails_every_time_ends_with_the_last_error_after_two_attempts(self):
+        self.install(fail_first=99)
+        res = hero.ClaudePostMediaAdapter({}).generate(BRIEF, os.path.join(self.root, "out"), 60)
+        self.assertEqual(res.status, "error")
+        self.assertIn("attempt 2", res.reason + (res.detail or ""))
+        self.assertIn("snapshot failed for still-wide", res.reason + (res.detail or ""))
+        self.assertEqual(self.calls(), hero.POST_MEDIA_ATTEMPTS)
+
+    def test_a_first_attempt_that_times_out_leaves_the_budget_for_the_second(self):
+        self.install(fail_first=0)
+        seen = []
+        real = hero._run
+
+        def run(argv, timeout, env, cwd=None, input_text=None):
+            seen.append(timeout)
+            if len(seen) == 1:
+                raise hero.procutil.ProcTimeout("hung")
+            return real(argv, timeout, env, cwd=cwd, input_text=input_text)
+        with mock.patch.object(hero, "_run", run):
+            res = hero.ClaudePostMediaAdapter({}).generate(BRIEF, os.path.join(self.root, "out"), 100)
+        self.assertEqual(res.status, "ok", res.__dict__)
+        self.assertEqual(len(seen), 2)
+        self.assertLessEqual(seen[0], 50.0)  # at most half of the budget goes to the first attempt
+        self.assertGreater(seen[1], 40.0)
+
+    def test_a_still_left_by_a_hung_attempt_is_not_accepted_when_the_retry_writes_nothing(self):
+        self.install(fail_first=0)
+        n = {"i": 0}
+
+        def run(argv, timeout, env, cwd=None, input_text=None):
+            n["i"] += 1
+            if n["i"] == 1:  # the hung attempt wrote its still, then timed out
+                slug = argv[-3]
+                out = os.path.join(env["POST_MEDIA_HOME"], slug, "stills")
+                os.makedirs(out, exist_ok=True)
+                hero.write_png(os.path.join(out, slug + "-1600x900.png"), 1600, 900)
+                raise hero.procutil.ProcTimeout("hung")
+            return 0, "", ""  # the retry exits 0 and writes nothing
+        with mock.patch.object(hero, "_run", run):
+            res = hero.ClaudePostMediaAdapter({}).generate(BRIEF, os.path.join(self.root, "out"), 100)
+        self.assertEqual(n["i"], 2)
+        self.assertEqual(res.status, "error", res.__dict__)
+        self.assertIn("wrote no still", res.reason + (res.detail or ""))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "out", "hero-raw.png")))
+
+    def test_a_first_attempt_is_capped_at_the_first_attempt_cap(self):
+        self.install(fail_first=0)
+        seen = []
+        real = hero._run
+        with mock.patch.object(hero, "_run", lambda argv, timeout, env, cwd=None, input_text=None: (seen.append(timeout), real(argv, timeout, env, cwd=cwd, input_text=input_text))[1]):
+            hero.ClaudePostMediaAdapter({}).generate(BRIEF, os.path.join(self.root, "out"), 900)
+        self.assertEqual(seen, [hero.POST_MEDIA_FIRST_CAP_S])
+
+    def test_no_time_left_is_an_error_not_a_crash(self):
+        self.install(fail_first=0)
+        res = hero.ClaudePostMediaAdapter({}).generate(BRIEF, os.path.join(self.root, "out"), 0.5)
+        self.assertEqual(res.status, "error")
+        self.assertEqual(self.calls(), 0)
+
+
 class Hardening(unittest.TestCase):
     def test_allow_env_is_validated_like_the_other_providers(self):
         path = os.path.join(tempfile.mkdtemp(prefix="hero-env-"), "c.json")
