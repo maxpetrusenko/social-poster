@@ -44,8 +44,8 @@ if kind == "prepublish":
     dims.update(pp.get("dims", {}))
     for k in pp.get("drop_dims", []):
         dims.pop(k, None)
-    s1 = srcs.get("S1", "")[:70]
-    s2 = srcs.get("S2", "")[:70]
+    s1 = srcs.get("S1", "")[:120]
+    s2 = srcs.get("S2", "")[:120]
     findings = [
         {"dimension": keys[0], "verdict": "supported", "article_quote": sents[0], "source_id": "S1", "source_quote": s1, "note": "matches"},
         {"dimension": keys[1], "verdict": "supported", "article_quote": sents[1], "source_id": "S2", "source_quote": s2, "note": "matches"},
@@ -64,6 +64,14 @@ if kind == "prepublish":
             findings = findings[:pp["few"]]
     reply = {"veto": pp.get("veto", False), "overallScore": pp.get("overall", min(dims.values()) if dims else 0), "dimensions": dims,
              "findings": findings, "summary": "fake review"}
+    if pp.get("unsupported") and not (pp.get("fix_on_repair") and "YOUR PREVIOUS REPLY WAS REJECTED" in prompt):
+        findings[2]["verdict"] = "unsupported"  # the finding is for keys[3]; dims and veto are as the plan sets them
+    elif pp.get("unsupported"):
+        findings[2]["verdict"] = "unsupported"
+        dims[keys[3]] = 5.0
+        reply["dimensions"] = dims
+        reply["veto"] = True
+        reply["overallScore"] = 5.0
     for k, v in pp.get("set", {}).items():
         reply[k] = v
     done("Here is my review.\n" + json.dumps(reply))
@@ -241,6 +249,11 @@ class PrepublishRecord(PrepublishCase):
         self.assertFalse(rec["reviewerIndependent"])
         self.assertFalse(rec["independence"]["reviewerIndependent"])
         self.assertEqual(rec["independenceReason"], "writer_family_unknown")
+        # an unverified-independence review is never recorded as passed: the exporter reads status and veto, not reviewerIndependent
+        self.assertEqual((rec["status"], rec["veto"], rec["qualityReviewerVetoCleared"], rec["reviewerVeto"]), ("not_independent", True, False, False))
+        ok, msg = exporter_prepublish_check(self.pkg, *self.final())
+        self.assertFalse(ok)
+        self.assertIn("did not clear veto", msg)
 
     def test_a_reviewer_family_that_wrote_revised_or_gave_feedback_is_refused(self):
         self.run_full()
@@ -312,7 +325,13 @@ class PrepublishRecord(PrepublishCase):
         self.assertIn("article_quote", row["reason"])
         self.assertFalse(os.path.exists(self.rec_path()))
         self.assertEqual(len(self.pp_calls()), 4)  # two fresh calls, each with one repair call
-        self.assertTrue(any("YOUR PREVIOUS REPLY WAS REJECTED" in c["prompt"] for c in self.pp_calls()))
+        repairs = [c["prompt"] for c in self.pp_calls() if "YOUR PREVIOUS REPLY WAS REJECTED" in c["prompt"]]
+        self.assertEqual(len(repairs), 2)
+        for p in repairs:  # the prepublish repair prompt, not the judge's generic one
+            self.assertIn("gets no source_id and the verdict not_checkable", p)
+            self.assertIn("between its fence markers", p)
+            self.assertNotIn("between <<<ARTICLE and ARTICLE>>>", p)
+            self.assertNotIn("score it 0", p)
         rejected = os.listdir(os.path.join(self.pkg, "evals", "judge-rejected"))
         self.assertTrue([f for f in rejected if "prepublish" in f])
 
@@ -321,6 +340,39 @@ class PrepublishRecord(PrepublishCase):
         self.assertEqual(self.make_v().run()["status"], "failed")
         self.assertIn("source S1 source_quote", self.rows("prepublish")[-1]["reason"])
         self.assertFalse(os.path.exists(self.rec_path()))
+
+    def test_the_reviewer_contradicting_itself_is_rejected_after_one_repair_that_names_the_clash(self):
+        self.pp(unsupported=True)  # an unsupported finding, every dimension 9.6, no veto
+        self.assertEqual(self.make_v().run()["status"], "failed")
+        row = self.rows("prepublish")[-1]
+        self.assertIn("prepublish_reply_inconsistent", row["reason"])
+        self.assertFalse(os.path.exists(self.rec_path()))
+        calls = self.pp_calls()
+        self.assertEqual(len(calls), 4)  # two fresh calls, each with one repair call
+        repairs = [c["prompt"] for c in calls if "YOUR PREVIOUS REPLY WAS REJECTED" in c["prompt"]]
+        self.assertEqual(len(repairs), 2)
+        for p in repairs:
+            self.assertIn("Your reply contradicts itself", p)
+            self.assertIn("dimension no_unsupported_claims is scored 9.6", p)
+            self.assertIn("unsupported but veto is false", p)
+
+    def test_a_reply_that_fixes_its_own_contradiction_on_the_repair_call_is_recorded_as_given(self):
+        self.pp(unsupported=True, fix_on_repair=True)
+        self.run_full()
+        self.assertEqual(len(self.pp_calls()), 2)
+        rec = self.rec()
+        self.assertEqual((rec["status"], rec["veto"], rec["dimensions"]["no_unsupported_claims"]), ("vetoed", True, 5.0))
+        self.assertTrue([c for c in rec["checks"] if c["id"] == "verdicts_agree_with_scores_and_veto"][0]["enforced"])
+
+    def test_an_unsupported_finding_with_a_low_score_and_the_veto_is_consistent(self):
+        self.pp(unsupported=True, veto=True, dims={"no_unsupported_claims": 4.0}, overall=4.0)
+        self.run_full()
+        self.assertEqual((self.rec()["status"], self.rec()["dimensions"]["no_unsupported_claims"]), ("vetoed", 4.0))
+
+    def test_an_unsupported_finding_with_a_low_score_but_no_veto_is_rejected(self):
+        self.pp(unsupported=True, dims={"no_unsupported_claims": 4.0}, overall=4.0)
+        self.assertEqual(self.make_v().run()["status"], "failed")
+        self.assertIn("prepublish_reply_inconsistent", self.rows("prepublish")[-1]["reason"])
 
     def test_a_source_quote_is_checked_against_the_stored_snapshot_not_the_sources_file_extract(self):
         # the source's own "quote" field is short; a reviewer quote that is in the snapshot but not in that field still passes
@@ -463,6 +515,38 @@ class PrepublishPrompt(PrepublishCase):
         self.assertIn("did not write, revise or give feedback", p)
 
 
+class ScoredReplyRepair(unittest.TestCase):
+    """rounds.scored_reply sends the caller's repair prompt; callers that pass none (judge rounds, verify_score) get the generic one."""
+
+    def run_it(self, **kw):
+        jh, _ = rounds.harness()
+        sent = []
+        n = {"i": 0}
+
+        def validator(obj, raw):
+            n["i"] += 1
+            if n["i"] == 1:
+                raise jh.QuoteError("bad", [("k", "some quote")])
+            return {"ok": True}
+
+        def call(prompt, fake):
+            sent.append(prompt)
+            return mock.Mock(text='{"a": 1}', provider="p"), []
+        with mock.patch.object(rounds, "save_rejected", return_value="x"):
+            got = rounds.scored_reply(None, 1, "w", "t", "PROMPT", validator, "fake", call, [], **kw)
+        self.assertEqual(got[0], {"ok": True})
+        return sent
+
+    def test_the_callers_repair_prompt_is_the_one_sent(self):
+        sent = self.run_it(repair_fn=lambda p, r, b: "CUSTOM REPAIR " + p)
+        self.assertEqual(sent, ["PROMPT", "CUSTOM REPAIR PROMPT"])
+
+    def test_without_a_repair_function_the_generic_judge_repair_prompt_is_sent(self):
+        sent = self.run_it()
+        self.assertEqual(sent[1], rounds.repair_prompt("PROMPT", '{"a": 1}', [("k", "some quote")]))
+        self.assertIn("score it 0", sent[1])
+
+
 class PrepublishGraph(PrepublishCase):
     def test_graph_package_gate_waits_for_the_review_and_preflight_covers_the_verifier_role(self):
         g = runner.load_graph()["stages"]
@@ -502,8 +586,8 @@ class PrepublishValidator(unittest.TestCase):
         self.srcs = doc["sources"]
         names = [d for d, _ in verify.PREPUBLISH_DIMENSIONS]
         self.reply = {"veto": False, "overallScore": 9.6, "dimensions": {d: 9.6 for d in names}, "findings": [
-            {"dimension": names[0], "verdict": "supported", "article_quote": "Fares on the northern lines rose by twelve percent",
-             "source_id": "S1", "source_quote": "average fares on the northern lines rose by twelve percent", "note": "ok"}] * 3}
+            {"dimension": names[0], "verdict": "supported", "article_quote": "Fares on the northern lines rose by twelve percent in the filing. The operator disputed",
+             "source_id": "S1", "source_quote": "average fares on the northern lines rose by twelve percent in its annual filing, published on 3 March", "note": "ok"}] * 3}
 
     def check(self, **change):
         rep = copy.deepcopy(self.reply)
@@ -521,6 +605,30 @@ class PrepublishValidator(unittest.TestCase):
         self.assertEqual(out["ignoredDimensions"], ["seo"])
         self.assertNotIn("seo", out["dimensions"])
 
+    def test_markup_padding_does_not_make_a_short_quote_long_enough(self):
+        # "re" + 20 underscores folds to "re": it must not verify against a snapshot or an article that merely contains "ab"
+        pad = "re" + "_" * 20
+        for field, kw in (("source_quote", {}), ("article_quote", {})):
+            rep = copy.deepcopy(self.reply)
+            rep["findings"][0] = dict(rep["findings"][0], **{field: pad})
+            with self.assertRaises(ValueError, msg=field):
+                verify.prepublish_validator(self.jh, self.md, self.srcs, self.pkg)(rep, "")
+        self.assertFalse(verify.meaningful_quote(verify._fold(self.jh, pad)))
+        self.assertTrue(verify.meaningful_quote("a " * 12))
+        self.assertTrue(verify.meaningful_quote("x" * 80))
+        self.assertFalse(verify.meaningful_quote("x" * 79))
+
+    def test_the_inconsistency_rule_in_the_validator(self):
+        rep = copy.deepcopy(self.reply)
+        rep["findings"][2] = dict(rep["findings"][2], verdict="unsupported", dimension="no_unsupported_claims", source_id=None, source_quote=None)
+        with self.assertRaises(self.jh.QuoteError) as cm:
+            verify.prepublish_validator(self.jh, self.md, self.srcs, self.pkg)(rep, "")
+        self.assertEqual(cm.exception.bad[0][0], verify.INCONSISTENT)
+        rep["veto"] = True
+        rep["dimensions"]["no_unsupported_claims"] = 9.4
+        out = verify.prepublish_validator(self.jh, self.md, self.srcs, self.pkg)(rep, "")
+        self.assertEqual(out["dimensions"]["no_unsupported_claims"], 9.4)  # never fixed in code
+
     def test_the_source_quote_must_be_at_least_20_characters_and_in_the_snapshot(self):
         rep = copy.deepcopy(self.reply)
         rep["findings"][0] = dict(rep["findings"][0], source_quote="rose by twelve")
@@ -532,22 +640,23 @@ class PrepublishValidator(unittest.TestCase):
         self.assertTrue(cm.exception.bad[0][0].startswith("finding 1 source S1"))
 
     def test_an_article_quote_that_leaves_out_the_link_address_is_verbatim_in_the_words_a_reader_sees(self):
-        md = "# T\n\n### S\n\nThe [regulator](https://example.com/regulator?a=1) reported a rise on the northern lines in March.\n"
-        for q in ("The regulator reported a rise on the northern lines", "The [regulator](https://example.com/regulator?a=1) reported a rise",
-                  "The regulator [source: example.com] reported a rise"):
+        md = "# T\n\n### S\n\nThe [regulator](https://example.com/regulator?a=1) reported a clear rise on the northern lines in March, and the operator disputed it.\n"
+        for q in ("The regulator reported a clear rise on the northern lines in March, and the operator",
+                  "The [regulator](https://example.com/regulator?a=1) reported a clear rise on the northern lines in March, and",
+                  "The regulator [source: example.com] reported a clear rise on the northern lines in March, and"):
             rep = copy.deepcopy(self.reply)
             rep["findings"] = [dict(f, article_quote=q) for f in rep["findings"]]
             out = verify.prepublish_validator(self.jh, md, self.srcs, self.pkg)(rep, "")
             self.assertTrue(out["findings"][0]["articleQuoteVerbatim"], q)
-        for bad in ("The regulator reported a fall on the northern lines", "The regulator"):  # other words; shorter than 20 characters
+        for bad in ("The regulator reported a clear fall on the northern lines in March, and the operator", "The regulator"):  # other words; too short
             rep["findings"] = [dict(f, article_quote=bad) for f in rep["findings"]]
             with self.assertRaises(self.jh.QuoteError):
                 verify.prepublish_validator(self.jh, md, self.srcs, self.pkg)(rep, "")
 
     def test_curly_quotes_and_line_breaks_in_a_quote_still_match(self):
         rep = copy.deepcopy(self.reply)
-        rep["findings"][0] = dict(rep["findings"][0], article_quote="Fares on the northern lines\nrose by twelve percent",
-                                  source_quote="published on 3 March after a review of the operator’s accounts")
+        rep["findings"][0] = dict(rep["findings"][0], article_quote="Fares on the northern lines\nrose by twelve percent in the filing. The operator disputed",
+                                  source_quote="in its annual filing, published on 3 March after a review of the operator’s accounts")
         out = verify.prepublish_validator(self.jh, self.md, self.srcs, self.pkg)(rep, "")
         self.assertTrue(out["findings"][0]["sourceQuoteVerbatimInSnapshot"])
 

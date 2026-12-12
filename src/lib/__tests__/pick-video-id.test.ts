@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { applyRunState, loadRunState, MAX_ATTEMPTS } from "../../../scripts/lib/playlist-queue.mjs";
+import { applyRunState, loadRunState, MAX_ATTEMPTS, PlaylistStateError, recordPick } from "../../../scripts/lib/playlist-queue.mjs";
 
 // pick-next-playlist-video.mjs --video-id: a requested id is validated strictly and never fetches the playlist. The pick is recorded in
 // the same run state the default pick writes (attempts and today's marker); --no-record (the orchestrator's --shadow mode) writes nothing.
@@ -82,6 +82,51 @@ describe("pick-next-playlist-video --video-id run state", () => {
     try {
       expect(pick(["--video-id", "short"], dir).status).toBe(2);
       expect(fs.readdirSync(dir)).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  it("leaves a malformed attempts file untouched and fails with a typed error and exit 3", () => {
+    const dir = ws();
+    try {
+      const file = path.join(dir, "playlist-attempts.json");
+      const bad = '{"other000000": 1, "third000000": ';
+      fs.writeFileSync(file, bad);
+      const r = pick(["--video-id", "KSRsR7eSu7A"], dir);
+      expect(r.status).toBe(3);
+      expect(r.stderr).toContain("playlist_state_unreadable");
+      expect(r.stdout).toBe("");
+      expect(fs.readFileSync(file, "utf8")).toBe(bad);
+      expect(fs.readdirSync(dir)).toEqual(["playlist-attempts.json"]);
+      expect(() => recordPick(dir, "KSRsR7eSu7A", "2026-12-11")).toThrow(PlaylistStateError);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a state file that is not a JSON object and an unreadable one, writing nothing", () => {
+    const dir = ws();
+    try {
+      const file = path.join(dir, "playlist-attempts.json");
+      fs.writeFileSync(file, "[1,2]");
+      expect(() => recordPick(dir, "KSRsR7eSu7A", "2026-12-11")).toThrow(PlaylistStateError);
+      expect(fs.readFileSync(file, "utf8")).toBe("[1,2]");
+      fs.rmSync(file);
+      fs.mkdirSync(file); // reading a directory fails with EISDIR, not ENOENT
+      expect(() => recordPick(dir, "KSRsR7eSu7A", "2026-12-11")).toThrow(PlaylistStateError);
+      expect(fs.existsSync(path.join(dir, "playlist-picked.json"))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps other videos' attempt counts and leaves no temp file behind", () => {
+    const dir = ws();
+    try {
+      fs.writeFileSync(path.join(dir, "playlist-attempts.json"), JSON.stringify({ other000000: 1 }));
+      expect(recordPick(dir, "KSRsR7eSu7A", "2026-12-11")).toBe(1);
+      expect(loadRunState(dir).attempts).toEqual({ other000000: 1, KSRsR7eSu7A: 1 });
+      expect(fs.readdirSync(dir).sort()).toEqual(["playlist-attempts.json", "playlist-picked.json"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

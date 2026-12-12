@@ -651,6 +651,26 @@ class PostMediaRetry(unittest.TestCase):
         self.assertLessEqual(seen[0], 50.0)  # at most half of the budget goes to the first attempt
         self.assertGreater(seen[1], 40.0)
 
+    def test_a_still_left_by_a_hung_attempt_is_not_accepted_when_the_retry_writes_nothing(self):
+        self.install(fail_first=0)
+        n = {"i": 0}
+
+        def run(argv, timeout, env, cwd=None, input_text=None):
+            n["i"] += 1
+            if n["i"] == 1:  # the hung attempt wrote its still, then timed out
+                slug = argv[-3]
+                out = os.path.join(env["POST_MEDIA_HOME"], slug, "stills")
+                os.makedirs(out, exist_ok=True)
+                hero.write_png(os.path.join(out, slug + "-1600x900.png"), 1600, 900)
+                raise hero.procutil.ProcTimeout("hung")
+            return 0, "", ""  # the retry exits 0 and writes nothing
+        with mock.patch.object(hero, "_run", run):
+            res = hero.ClaudePostMediaAdapter({}).generate(BRIEF, os.path.join(self.root, "out"), 100)
+        self.assertEqual(n["i"], 2)
+        self.assertEqual(res.status, "error", res.__dict__)
+        self.assertIn("wrote no still", res.reason + (res.detail or ""))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "out", "hero-raw.png")))
+
     def test_a_first_attempt_is_capped_at_the_first_attempt_cap(self):
         self.install(fail_first=0)
         seen = []

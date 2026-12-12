@@ -863,7 +863,7 @@ def save_rejected(ctx, n, which, tag, reply, why):
     return rel
 
 
-def scored_reply(ctx, n, which, tag, prompt, validator, fake_text, call, skipped, repair=None):
+def scored_reply(ctx, n, which, tag, prompt, validator, fake_text, call, skipped, repair_fn=None):
     """One reply that the validator accepts, or None. A reply with quotes that are not in the text gets REPAIR_RETRIES repair
     calls (repair_prompt: the quotes that failed, the exact-copy rule); an invalid reply of another kind, or a quote that is
     still not found after the repair, is recorded in `skipped` and no score is taken from it. call(prompt, fake_text) ->
@@ -883,7 +883,7 @@ def scored_reply(ctx, n, which, tag, prompt, validator, fake_text, call, skipped
                 tag if not repair else tag + " repair", ex, saved)})
             if repair >= REPAIR_RETRIES:
                 return None, None, False
-            res, sk = call((repair or repair_prompt)(prompt, res.text, ex.bad), fake_text)
+            res, sk = call((repair_fn or repair_prompt)(prompt, res.text, ex.bad), fake_text)
             skipped += sk
             if res is None:
                 return None, None, True

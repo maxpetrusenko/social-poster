@@ -297,12 +297,18 @@ class ClaudePostMediaAdapter(Adapter):
             env["POST_MEDIA_HOME"] = home
             # A render takes about 5 s. On a loaded host one run hung for 185 s and then failed ("snapshot failed for still-wide") while
             # the next one took 5 s, so a failed or timed-out render is tried once more, with the budget that is left.
+            made = os.path.join(proj, "stills", "%s-1600x900.png" % slug)
             t0, failure = time.monotonic(), error(self.name, "post-media: no time left for an attempt")
             for attempt in range(POST_MEDIA_ATTEMPTS):
                 left = deadline_s - (time.monotonic() - t0)
                 if left <= 1.0:
                     break
                 cap = left if attempt == POST_MEDIA_ATTEMPTS - 1 else max(5.0, min(left / 2.0, POST_MEDIA_FIRST_CAP_S))
+                try:
+                    os.remove(made)  # a still left by an earlier (hung) attempt must never stand for this one
+                except FileNotFoundError:
+                    pass
+                started_ns = time.time_ns()
                 try:
                     rc, so, se = _run(tools.argv_for(pm, ["stills", slug, "--formats", "still-wide"]), cap, env)
                 except procutil.ProcTimeout:
@@ -311,13 +317,17 @@ class ClaudePostMediaAdapter(Adapter):
                 if rc != 0:
                     failure = error(self.name, "post-media exit %s (attempt %d): %s" % (rc, attempt + 1, (se or so)[-300:].strip()))
                     continue
+                try:
+                    fresh = os.path.isfile(made) and os.stat(made).st_mtime_ns >= started_ns
+                except OSError:
+                    fresh = False
+                if not fresh:
+                    failure = error(self.name, "post-media wrote no still at the expected path (attempt %d)" % (attempt + 1))
+                    continue
                 failure = None
                 break
             if failure is not None:
                 return failure
-            made = os.path.join(proj, "stills", "%s-1600x900.png" % slug)
-            if not os.path.isfile(made):
-                return error(self.name, "post-media wrote no still at the expected path")
             os.makedirs(out_dir, exist_ok=True)
             dest = os.path.join(out_dir, "hero-raw.png")
             shutil.copyfile(made, dest)

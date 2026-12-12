@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readdirSync, readFileSync, renameSync, statSync, mkdirSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -409,15 +409,69 @@ export function applyRunState(queue, { attempts = {}, marker = null, today }) {
   return { chosen: eligible[0] ?? null, alreadyPicked: false, needsHuman, eligible };
 }
 
-/** Records the pick: bumps attempts and writes today's marker. */
+/** Typed failure of the run-state files: an existing file that cannot be read or is not a JSON object. The file is left as it is. */
+export class PlaylistStateError extends Error {
+  constructor(file, why) {
+    super(`playlist_state_unreadable: ${file}: ${why}`);
+    this.name = "PlaylistStateError";
+    this.code = "playlist_state_unreadable";
+    this.file = file;
+  }
+}
+
+/** Like readState, but a missing file is {} and an existing file that is unreadable or not a JSON object throws PlaylistStateError. */
+function readStateStrict(file) {
+  let raw;
+  try {
+    raw = readFileSync(file, "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return {};
+    throw new PlaylistStateError(file, `cannot be read (${err && err.code ? err.code : err})`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new PlaylistStateError(file, "is not valid JSON");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new PlaylistStateError(file, "is not a JSON object");
+  return parsed;
+}
+
+/** Temp file in the same directory, fsync, rename: a reader sees the old file or the whole new one, never half of it. */
+function writeJsonAtomic(file, value) {
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const fd = openSync(tmp, "w");
+  try {
+    writeSync(fd, `${JSON.stringify(value, null, 2)}\n`);
+    fsyncSync(fd);
+  } catch (err) {
+    closeSync(fd);
+    try { unlinkSync(tmp); } catch { /* the temp file is ours */ }
+    throw err;
+  }
+  closeSync(fd);
+  try {
+    renameSync(tmp, file);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* the temp file is ours */ }
+    throw err;
+  }
+}
+
+/**
+ * Records the pick: bumps attempts and writes today's marker, each file atomically. An existing state file that is malformed or
+ * unreadable throws PlaylistStateError before anything is written, so other videos' attempt counts are never overwritten.
+ */
 export function recordPick(workspaceRoot, videoId, today) {
   const attemptsFile = path.join(workspaceRoot, "playlist-attempts.json");
   const markerFile = path.join(workspaceRoot, "playlist-picked.json");
-  const attempts = readState(attemptsFile);
+  const attempts = readStateStrict(attemptsFile);
+  readStateStrict(markerFile); // checked first too: a bad marker file stops the pick before the attempts file changes
   attempts[videoId] = (attempts[videoId] || 0) + 1;
   mkdirSync(workspaceRoot, { recursive: true });
-  writeFileSync(attemptsFile, `${JSON.stringify(attempts, null, 2)}\n`);
-  writeFileSync(markerFile, `${JSON.stringify({ date: today, videoId }, null, 2)}\n`);
+  writeJsonAtomic(attemptsFile, attempts);
+  writeJsonAtomic(markerFile, { date: today, videoId });
   return attempts[videoId];
 }
 

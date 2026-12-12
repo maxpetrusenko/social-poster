@@ -12,8 +12,22 @@ import {
   loadRunState,
   loadPriority,
   orderQueue,
-  recordPick,
+  PlaylistStateError,
+  recordPick as recordPickUnchecked,
 } from "./lib/playlist-queue.mjs";
+
+// A malformed or unreadable run-state file stops the pick with exit 3 and a typed message; the file is left untouched.
+function recordPick(...a) {
+  try {
+    return recordPickUnchecked(...a);
+  } catch (err) {
+    if (err instanceof PlaylistStateError) {
+      console.error(`pick-next-playlist-video: ${err.message}`);
+      process.exit(3);
+    }
+    throw err;
+  }
+}
 
 const args = process.argv.slice(2);
 const listMode = args.includes("--list");
