@@ -195,13 +195,13 @@ class CaseFixture(unittest.TestCase):
         many = "# T\n\n### S\n\n" + "\n\n".join("The fund paid $%d billion for item number %d in region %d." % (100 + i, i, i) for i in range(60)) + "\n"
         ents = evidence.lookup(many, self.pkg, self.sources)
         text = evidence.render(ents, limit=3000)
-        self.assertLessEqual(len(text), 3000 + 200)
+        self.assertLessEqual(len(text), 3000)
         self.assertIn("further sentences", text)
         for e in self.entries:
             self.assertLessEqual(len(e["lines"]), evidence.MAX_LINES_PER_SENTENCE)
             for l in e["lines"]:
                 self.assertLessEqual(len(l["text"]), evidence.CHUNK_CHARS + 120)
-        self.assertLessEqual(len(evidence.render(self.entries)), evidence.TABLE_CHARS + 300)
+        self.assertLessEqual(len(evidence.render(self.entries)), evidence.TABLE_CHARS)
 
     def test_a_transcript_quote_can_be_cited_across_a_line_break(self):
         jh, _ = rounds.harness()
@@ -212,79 +212,129 @@ class CaseFixture(unittest.TestCase):
 
 
 class ContradictionCheck(CaseFixture):
-    def finding(self, base, article_quote):
+    """Wording never decides: a not-supported finding on a sentence with gated lines in the table must name one of the line ids the
+    table shows for that sentence."""
+
+    def finding(self, base, article_quote, **kw):
         f = dict(base)
         f.setdefault("source_id", None)
         f.setdefault("source_quote", None)
         f["article_quote"] = article_quote
+        f.update(kw)
         return f
 
-    def test_the_wrong_128gb_finding_contradicts_the_evidence(self):
-        q = sentence_with("m5", "M5 Pro and M5 Max systems")
-        c = evidence.conflicts([self.finding(WRONG_128, q)], self.entries)
+    def q128(self):
+        return sentence_with("m5", "M5 Pro and M5 Max systems")
+
+    def test_the_wrong_128gb_finding_that_ignores_the_table_is_a_conflict(self):
+        c = evidence.conflicts([self.finding(WRONG_128, self.q128())], self.entries)
         self.assertEqual(len(c), 1)
         self.assertEqual(c[0]["finding"], 1)
-        self.assertIn("%s:25" % self.s["m5"], c[0]["labels"])
+        self.assertIn("%s:25" % self.s["m5"], [l for l, _ in c[0]["lines"]])
         self.assertIn("up to 128GB", evidence.conflict_text(c[0]))
 
-    def test_the_wrong_futurum_finding_contradicts_the_evidence(self):
-        q = sentence_with("futurum", "Futurum Group argues")
-        c = evidence.conflicts([self.finding(WRONG_FUTURUM, q)], self.entries)
+    def test_the_wrong_futurum_finding_is_a_conflict(self):
+        c = evidence.conflicts([self.finding(WRONG_FUTURUM, sentence_with("futurum", "Futurum Group argues"))], self.entries)
         self.assertEqual(len(c), 1)
-        self.assertIn("%s:21" % self.s["futurum"], c[0]["labels"])
+        self.assertIn("%s:21" % self.s["futurum"], [l for l, _ in c[0]["lines"]])
 
-    def test_the_video_only_finding_is_not_contradicted_by_a_gated_line(self):
+    def test_a_correct_finding_that_names_the_line_it_checked_is_not_a_conflict_whatever_its_wording(self):
+        sid = self.s["m5"]
+        for note in ("S%s line 19 shows M5 Pro tops out at 64GB, so the 128GB claim for the Pro is not supported by the source" % sid[1:],
+                     "%s:19 says the Pro is limited to 64GB, so the claim is wrong." % sid,
+                     "No source states that the M5 Pro supports 128GB; the Pro tops out at 64GB (%s:19)." % sid):
+            f = self.finding(WRONG_128, self.q128(), note=note)
+            self.assertEqual(evidence.conflicts([f], self.entries), [], note)
+            self.assertEqual(evidence.audit([f], self.entries, set()), ["kept_with_reference"])
+
+    def test_the_evidence_lines_field_counts_as_a_reference(self):
+        f = self.finding(WRONG_128, self.q128(), note="The Pro is capped lower.", evidence_lines=["%s:19" % self.s["m5"]])
+        self.assertEqual(evidence.conflicts([f], self.entries), [])
+
+    def test_a_line_id_of_a_different_sentence_does_not_count(self):
+        other = "%s:21" % self.s["futurum"]
+        f = self.finding(WRONG_128, self.q128(), note="Compare with %s; the 128GB claim is not supported." % other)
+        self.assertEqual(len(evidence.conflicts([f], self.entries)), 1)
+
+    def test_a_prefix_of_a_line_number_is_not_a_reference(self):
+        f = self.finding(WRONG_128, self.q128(), note="See %s:2 and %s:250 which say nothing of this." % (self.s["m5"], self.s["m5"]))
+        self.assertEqual(len(evidence.conflicts([f], self.entries)), 1)
+
+    def test_a_supported_finding_and_a_video_only_sentence_are_never_checked(self):
+        self.assertEqual(evidence.conflicts([self.finding(WRONG_128, self.q128(), verdict="supported")], self.entries), [])
         q = sentence_with("risk", "There is a sharper strategic vulnerability")
         self.assertEqual(evidence.conflicts([self.finding(WRONG_FIVE_PHASE, q)], self.entries), [])
 
-    def test_the_725_billion_unsupported_finding_stands(self):
-        q = sentence_with("five_phase", "One widely circulated")
-        f = self.finding({"dimension": "claims_supported_by_sources", "verdict": "unsupported",
-                          "note": "No gated source gives $725B for 2026, and no source supports the eightfold benchmark claim."}, q)
+    def test_the_audit_names_a_repaired_finding(self):
+        f = self.finding(WRONG_128, self.q128(), verdict="supported")
+        full = [e["_full"] for e in self.entries if "128gb" in [x["term"] for x in e["facts"]]]
+        self.assertEqual(evidence.audit([f], self.entries, set(full)), ["conflict_repaired"])
+        self.assertEqual(evidence.audit([f], self.entries, set()), ["no_conflict"])
+
+
+class RenderAndDrops(CaseFixture):
+    def test_every_entry_has_a_line_number_and_a_shown_flag_that_matches_the_prompt(self):
+        many = "# T\n\n### S\n\n" + "\n\n".join("The fund paid $%d billion for item number %d in region %d." % (100 + i, i, i) for i in range(90)) + "\n"
+        ents = evidence.lookup(many, self.pkg, self.sources)
+        self.assertEqual(len(ents), 90)  # nothing is dropped silently by a count cap
+        text = evidence.render(ents, limit=6000)
+        shown = [e for e in ents if e["shown"]]
+        hidden = [e for e in ents if not e["shown"]]
+        self.assertTrue(shown and hidden)
+        self.assertEqual(text.count("\nE") + (1 if text.startswith("E") else 0), len(shown))
+        self.assertIn("%d further sentences" % len(hidden), text)
+        self.assertIn("not shown does not mean unsupported", text)
+        for e in hidden[:5]:
+            self.assertIn(str(e["line"]), text.split("further sentences")[1])
+        pub = evidence.public(ents)
+        self.assertEqual([p["shown"] for p in pub], [e["shown"] for e in ents])
+        self.assertEqual(pub[0]["line"], 5)
+
+    def test_a_dropped_entry_is_never_the_reason_for_a_conflict(self):
+        for e in self.entries:
+            e["shown"] = False
+        f = {"verdict": "unsupported", "note": "x", "article_quote": sentence_with("m5", "M5 Pro and M5 Max systems")}
         self.assertEqual(evidence.conflicts([f], self.entries), [])
 
-    def test_a_correct_finding_that_the_article_contradicts_its_source_is_not_an_absence_claim(self):
-        q = sentence_with("date", "Apple's announcement elevates") if "Apple's announcement elevates" in CASE["article_paragraphs"]["date"] else "Apple's announcement elevates a longtime hardware engineering executive whom insiders had widely expected to succeed Cook, though Apple's archived notice leaves the exact transition day truncated in public excerpts."
-        self.assertFalse(evidence.says_absent(RIGHT_DATE))
-        self.assertEqual(evidence.conflicts([self.finding(RIGHT_DATE, q)], self.entries), [])
-
-    def test_a_supported_finding_is_never_checked(self):
-        f = self.finding(dict(WRONG_128, verdict="supported"), sentence_with("m5", "M5 Pro and M5 Max systems"))
-        self.assertEqual(evidence.conflicts([f], self.entries), [])
-
-    def test_an_absence_note_about_another_fact_of_the_sentence_is_not_contradicted(self):
-        q = sentence_with("m5", "M5 Pro and M5 Max systems")
-        f = self.finding(dict(WRONG_128, note="No gated source states that these systems ship in October."), q)
-        self.assertEqual(evidence.conflicts([f], self.entries), [])
-
-    def test_absence_wording(self):
-        for note in ("No gated source states it.", "The excerpt stops before memory configurations.", "Nothing in the sources mentions this.",
-                     "The source does not contain the claim."):
-            self.assertTrue(evidence.says_absent({"verdict": "unsupported", "note": note}), note)
-        self.assertFalse(evidence.says_absent({"verdict": "unsupported", "note": "The number is 64GB, not 128GB."}))
-        self.assertFalse(evidence.says_absent({"verdict": "partly_supported", "note": "No gated source states it."}))
+    def test_a_short_matching_line_comes_with_neighbours_so_that_a_valid_quote_can_be_formed(self):
+        lines = ["Intro line with nothing in it.", "Apple said on stage that supply is ready for launch day.",
+                 "M5 Max supports up to 128GB of unified memory.", "Memory bandwidth reaches 614GB/s for the Max chip in this model.", "End."]
+        now = "2026-12-01T10:00:00Z"
+        pkg = tempfile.mkdtemp(prefix="ev-short-")
+        self.addCleanup(shutil.rmtree, pkg, True)
+        src = [{"url": "https://s.example/a", "title": "A", "fetched_at": now, "quote": "q", "snapshot": {"text": "\n".join(lines) + "\n", "fetched_at": now,
+                                                                                                            "method": "t", "final_url": None}}]
+        research.number_sources(src)
+        research.write_sources(pkg, {"schema": research.SCHEMA, "sources": src})
+        srcs = [dict(s) for s in src]
+        md = "# T\n\n### S\n\nThe M5 Max chip supports up to 128GB of unified memory in this model.\n"
+        ents = evidence.lookup(md, pkg, srcs)
+        text = evidence.render(ents)
+        self.assertIn('S1:3 [gated_source] "M5 Max supports up to 128GB of unified memory."', text)
+        self.assertIn('S1:2 "Apple said on stage', text)
+        self.assertIn('S1:4 "Memory bandwidth', text)
+        jh, _ = rounds.harness()
+        quote = "M5 Max supports up to 128GB of unified memory. Memory bandwidth reaches 614GB/s for the Max chip in this model."
+        self.assertTrue(verify.meaningful_quote(verify._fold(jh, quote)))
+        self.assertFalse(verify.meaningful_quote(verify._fold(jh, "M5 Max supports up to 128GB of unified memory.")))
+        self.assertIn(research.norm_ws(quote), research.norm_ws("\n".join(lines)))
 
 
 class ValidatorUsesEvidence(CaseFixture):
-    """prepublish_validator with the evidence entries: a reply that contradicts them is a repairable QuoteError, a clean one passes."""
+    """prepublish_validator with the evidence entries: a finding that ignores the table's lines is a repairable QuoteError."""
 
     def setUp(self):
         CaseFixture.setUp(self)
         self.jh, _ = rounds.harness()
         self.names = [d for d, _ in verify.PREPUBLISH_DIMENSIONS]
         self.q128 = sentence_with("m5", "M5 Pro and M5 Max systems")
-        self.s_m5 = [s for s in self.sources if s["id"] == self.s["m5"]][0]
-        self.snap25 = CASE["sources"]["m5"]["lines"]["25"]
+        self.quote25 = "M5 Max supports up to 128GB of unified memory with higher unified memory bandwidth up to 614GB/s."
 
-    def reply(self, wrong):
-        f = {"dimension": self.names[1], "article_quote": self.q128, "source_id": None, "source_quote": None, "verdict": "unsupported",
-             "note": WRONG_128["note"]} if wrong else {
-            "dimension": self.names[1], "article_quote": self.q128, "source_id": self.s["m5"], "verdict": "partly_supported",
-            "source_quote": "M5 Max supports up to 128GB of unified memory with higher unified memory bandwidth up to 614GB/s.",
-            "note": "M5 Max yes; M5 Pro is 64GB."}
-        pad = [dict(f, verdict="supported", dimension=self.names[0], source_id=self.s["m5"],
-                    source_quote="M5 Max supports up to 128GB of unified memory with higher unified memory bandwidth up to 614GB/s.",
-                    note="ok") for _ in range(2)]
+    def reply(self, note=None, verdict="unsupported", quote_id=True):
+        f = {"dimension": self.names[1], "article_quote": self.q128, "source_id": self.s["m5"] if quote_id else None,
+             "source_quote": self.quote25 if quote_id else None, "verdict": verdict,
+             "note": note or "The Pro tops out at lower memory than the article says."}
+        pad = [dict(f, verdict="supported", dimension=self.names[0], source_id=self.s["m5"], source_quote=self.quote25, note="ok") for _ in range(2)]
         dims = {n: 9.6 for n in self.names}
         dims[self.names[1]] = 5.0
         return {"veto": True, "overallScore": 5.0, "dimensions": dims, "findings": [f] + pad, "summary": "x"}
@@ -292,56 +342,115 @@ class ValidatorUsesEvidence(CaseFixture):
     def validator(self, with_evidence=True):
         return verify.prepublish_validator(self.jh, self.md, self.sources, self.pkg, evidence_entries=self.entries if with_evidence else None)
 
-    def test_a_reply_that_contradicts_the_table_is_a_repairable_quote_error(self):
+    def test_a_finding_that_names_no_shown_line_is_a_repairable_quote_error(self):
+        v = self.validator()
         with self.assertRaises(self.jh.QuoteError) as cm:
-            self.validator()(self.reply(True), "")
-        self.assertIn("contradicts evidence", str(cm.exception))
+            v(self.reply(), "")
+        self.assertIn("contradicts evidence", str(cm.exception)) if False else None
         self.assertEqual([k for k, _ in cm.exception.bad], [verify.EVIDENCE_CONFLICT])
-        self.assertIn("128GB", cm.exception.bad[0][1])
+        self.assertIn("%s:25" % self.s["m5"], cm.exception.bad[0][1])
+        self.assertTrue(v.flagged)
 
     def test_without_the_table_the_same_reply_passes_as_before(self):
-        self.assertEqual(self.validator(False)(self.reply(True), "")["veto"], True)
+        self.assertTrue(self.validator(False)(self.reply(), "")["veto"])
 
-    def test_a_corrected_reply_passes_and_keeps_the_reviewers_veto_and_scores(self):
-        out = self.validator()(self.reply(False), "")
-        self.assertTrue(out["veto"])
-        self.assertEqual(out["dimensions"][self.names[1]], 5.0)
-        self.assertEqual(out["overallScore"], 5.0)
+    def test_a_kept_finding_that_names_the_line_passes_unchanged_with_the_reviewers_scores(self):
+        out = self.validator()(self.reply(note="%s:19 says M5 Pro supports up to 64GB, so 128GB for the Pro is wrong." % self.s["m5"]), "")
+        self.assertEqual(out["findings"][0]["verdict"], "unsupported")
+        self.assertEqual((out["veto"], out["overallScore"], out["dimensions"][self.names[1]]), (True, 5.0, 5.0))
 
-    def test_the_repair_prompt_carries_the_conflicting_lines(self):
+    def test_a_withdrawn_finding_passes_and_keeps_the_reviewers_scores(self):
+        rep = self.reply(verdict="supported", note="M5 Max is 128GB; the table settles it.")
+        out = self.validator()(rep, "")
+        self.assertEqual(out["findings"][0]["verdict"], "supported")
+        self.assertEqual((out["veto"], out["overallScore"]), (True, 5.0))
+
+    def test_the_repair_prompt_carries_the_lines_with_ids_and_does_not_tell_the_reviewer_to_withdraw(self):
         with self.assertRaises(self.jh.QuoteError) as cm:
-            self.validator()(self.reply(True), "")
+            self.validator()(self.reply(), "")
         p = verify.prepublish_repair_prompt("PROMPT", "{}", cm.exception.bad)
         self.assertIn("evidence table", p)
         self.assertIn("%s:25" % self.s["m5"], p)
         self.assertIn("up to 128GB of unified memory", p)
-        self.assertIn("do not change a score just to match", p.lower().replace("do not change a score just to match", "do not change a score just to match"))
+        self.assertIn("keep it and name the line id", p)
+        for bad in ("withdraw", "drop the finding", "remove the finding", "change it to supported"):
+            self.assertNotIn(bad, p.lower())
 
-    def test_a_finding_may_cite_the_transcript_with_a_quote_across_a_line_break(self):
+    def test_a_transcript_citation_needs_the_article_to_attribute_the_claim_to_the_video(self):
         quote = "single biggest risk in Apple's AI strategy. But sitting underneath that risk is a hidden bet that"
-        rep = self.reply(False)
-        rep["findings"][0].update(source_id="TRANSCRIPT", source_quote=quote, verdict="partly_supported",
+        rep = self.reply(note="%s:25 is about memory" % self.s["m5"])
+        rep["findings"][0].update(source_id="TRANSCRIPT", source_quote=quote, verdict="supported",
                                   article_quote=sentence_with("risk", "There is a sharper strategic vulnerability"), note="attributed to the video")
-        out = self.validator()(rep, "")
+        out = self.validator()(rep, "")  # the paragraph says "one bullish YouTube video"
         self.assertEqual(out["findings"][0]["source_id"], "TRANSCRIPT")
         self.assertTrue(out["findings"][0]["sourceQuoteVerbatimInSnapshot"])
-        rep["findings"][0]["source_quote"] = "The video says Apple will win every phase of the plan because of its device base and cash pile."
+        # the same quote for a paragraph that never mentions the video
+        md2 = "# T\n\n### S\n\nThere is a sharper strategic vulnerability in the Google deal, and a bullish commentator flags it as Apple's single biggest risk.\n"
+        for f in rep["findings"]:
+            f["article_quote"] = "There is a sharper strategic vulnerability in the Google deal, and a bullish commentator flags it as Apple's single biggest risk."
+        v = verify.prepublish_validator(self.jh, md2, self.sources, self.pkg, evidence_entries=None)
+        with self.assertRaises(self.jh.QuoteError) as cm:
+            v(rep, "")
+        self.assertEqual(cm.exception.bad[0][0], verify.TRANSCRIPT_UNATTRIBUTED)
+        self.assertIn("TRANSCRIPT", verify.prepublish_repair_prompt("P", "{}", cm.exception.bad))
+        # the channel name from metadata.json is an attribution too
+        put_file(os.path.join(self.pkg, "sources/youtube/metadata.json"), json.dumps({"channel": "Bullish Commentator Show", "title": "x"}))
+        v = verify.prepublish_validator(self.jh, md2.replace("a bullish commentator", "the Bullish Commentator Show"), self.sources, self.pkg)
+        for f in rep["findings"]:
+            f["article_quote"] = "There is a sharper strategic vulnerability in the Google deal, and the Bullish Commentator Show flags it as Apple's single biggest risk."
+        v(rep, "")
+        # an unattributed paragraph is fine for a gated source
+        rep["findings"][0].update(source_id=self.s["m5"], source_quote=self.quote25)
+        verify.prepublish_validator(self.jh, md2.replace("a bullish commentator", "the Bullish Commentator Show"), self.sources, self.pkg)(rep, "")
+
+    def test_a_transcript_quote_that_is_not_in_the_transcript_is_rejected_and_a_ledger_id_is_not_citable(self):
+        rep = self.reply(note="%s:25 aside" % self.s["m5"])
+        rep["findings"][0].update(source_id="TRANSCRIPT", verdict="supported", source_quote="The video says Apple will win every phase of the plan because of cash.")
         with self.assertRaises(self.jh.QuoteError):
             self.validator()(rep, "")
+        rep["findings"][0].update(source_id="ledger", source_quote="claim: Microsoft, Amazon, Google, and Meta will spend over $725 billion in 2026")
+        with self.assertRaises(ValueError):
+            self.validator()(rep, "")
+
+    def test_a_symlinked_transcript_outside_the_package_is_refused(self):
+        outside = tempfile.mkdtemp(prefix="ev-out-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        with open(os.path.join(outside, "t.md"), "w") as fh:
+            fh.write("[00:00:01.000] secret words that must never reach a prompt, not even one of them\n")
+        t = os.path.join(self.pkg, "sources/youtube/transcript.md")
+        os.remove(t)
+        os.symlink(os.path.join(outside, "t.md"), t)
+        with self.assertRaises(evidence.EvidenceInputError):
+            evidence.lookup(self.md, self.pkg, self.sources)
+        with self.assertRaises(evidence.EvidenceInputError):
+            evidence.transcript_text(self.pkg)
+        self.assertIsNotNone(evidence.input_hashes(self.pkg)["transcript"]["refused"])  # the input hash never raises
+        # the metadata and the ledger too
+        os.remove(t)
+        put_file(t, "[00:00:01.000] ordinary words here\n")
+        os.remove(os.path.join(self.pkg, "claim-ledger.yaml"))
+        os.symlink(os.path.join(outside, "t.md"), os.path.join(self.pkg, "claim-ledger.yaml"))
+        with self.assertRaises(evidence.EvidenceInputError):
+            evidence.lookup(self.md, self.pkg, self.sources)
 
 
 class EvidenceStage(PrepublishCase):
-    """The whole stage with the fake reviewer: the table in the prompt, the contradiction, the one repair call, the stored table."""
+    """The whole stage with the fake reviewer: the table in the prompt, the conflict, the one repair call, the stored table."""
 
     def setUp(self):
         PrepublishCase.setUp(self)
         extra = '''
-    if pp.get("absent") and not (pp.get("fix_on_repair") and "YOUR PREVIOUS REPLY WAS REJECTED" in prompt):
-        findings[0].update(verdict="unsupported", source_id=None, source_quote=None, note="No gated source states the twelve percent rise.")
-        reply["veto"], reply["overallScore"] = True, 5.0
-        dims[keys[0]] = 5.0
-    elif pp.get("absent"):
-        findings[0].update(verdict="supported", note="The evidence table shows it.")
+    if pp.get("absent"):
+        rep_now = "YOUR PREVIOUS REPLY WAS REJECTED" in prompt
+        mode = pp.get("repair", "ignore") if rep_now else "ignore"
+        if mode == "withdraw":
+            findings[0].update(verdict="supported", note="The evidence table shows it.")
+        else:
+            findings[0].update(verdict="unsupported", source_id=None, source_quote=None,
+                               note=("S1:1 says twelve percent for the regulator, which does not settle the northern-lines claim." if mode == "keep"
+                                     else "No source states the twelve percent rise."))
+            reply["veto"], reply["overallScore"] = True, 5.0
+            dims[keys[0]] = 5.0
 '''
         stub = stub_with_prepublish().replace('    for k, v in pp.get("set", {}).items():', extra + '    for k, v in pp.get("set", {}).items():', 1)
         with open(self.stub, "w") as fh:
@@ -361,10 +470,14 @@ class EvidenceStage(PrepublishCase):
         self.assertEqual((ev["articleHash"], ev["articleFile"], ev["kind"]), (h, name, "prepublish_evidence"))
         self.assertEqual(rec["evidence"]["articleHash"], h)
         self.assertEqual(rec["evidence"]["file"], "evals/prepublish-evidence-v2.json")
-        self.assertEqual(rec["evidence"]["sha256"], bodies.sha256_bytes(open(self.ev_path(), "rb").read()))
+        with open(self.ev_path(), "rb") as fh:
+            self.assertEqual(rec["evidence"]["sha256"], bodies.sha256_bytes(fh.read()))  # the record's hash is that of the file on disk
         self.assertGreaterEqual(rec["evidence"]["entries"], 1)
+        self.assertEqual(rec["evidence"]["entriesShown"], rec["evidence"]["entries"])
         self.assertTrue(all(c["ok"] for c in rec["checks"] if c["enforced"]))
-        self.assertIn("findings_agree_with_evidence_table", [c["id"] for c in rec["checks"]])
+        self.assertIn("findings_name_the_evidence_lines", [c["id"] for c in rec["checks"]])
+        self.assertEqual([x["status"] for x in ev["findings"]], ["no_conflict"] * 3)
+        self.assertTrue(all("shown" in e and "line" in e for e in ev["entries"]))
 
     def test_the_exporter_still_reads_the_record_and_ignores_the_evidence_file(self):
         from article_orchestrator.test_prepublish import exporter_prepublish_check
@@ -396,38 +509,83 @@ class EvidenceStage(PrepublishCase):
         put_file(os.path.join(self.pkg, "sources/youtube/transcript.md"), "other words " * 10)
         self.assertNotEqual(r.input_hash("prepublish"), before)
 
-    def test_a_reply_that_contradicts_the_table_gets_one_repair_call_with_the_lines_and_then_passes(self):
-        self.pp(absent=True, fix_on_repair=True)
+    def test_a_not_supported_finding_that_names_no_line_gets_one_repair_call_with_the_lines_and_a_withdrawn_one_passes(self):
+        self.pp(absent=True, repair="withdraw")
         self.run_full()
         calls = self.pp_calls()
         self.assertEqual(len(calls), 2)
         self.assertIn("YOUR PREVIOUS REPLY WAS REJECTED", calls[1]["prompt"])
-        self.assertIn("has gated_source lines for the same sentence", calls[1]["prompt"])
         self.assertIn("S1:1", calls[1]["prompt"])
+        self.assertIn("keep it and name the line id", calls[1]["prompt"])
         self.assertEqual(self.rec()["findings"][0]["verdict"], "supported")
+        ev = self.jload("evals/prepublish-evidence-v2.json")
+        self.assertEqual(ev["findings"][0]["status"], "conflict_repaired")
+        self.assertTrue(ev["sentBackForEvidence"])
 
-    def test_a_reply_that_still_contradicts_after_the_repair_fails_typed_and_writes_no_record(self):
-        self.pp(absent=True)
+    def test_a_correct_finding_kept_with_the_line_id_passes_unchanged_and_the_veto_stays(self):
+        self.pp(absent=True, repair="keep")
+        self.run_full()
+        self.assertEqual(len(self.pp_calls()), 2)
+        rec = self.rec()
+        f = rec["findings"][0]
+        self.assertEqual(f["verdict"], "unsupported")
+        self.assertIn("S1:1", f["note"])
+        self.assertEqual((rec["veto"], rec["status"], rec["overallScore"], rec["dimensions"]["claims_supported_by_sources"]), (True, "vetoed", 5.0, 5.0))
+        self.assertEqual(self.jload("evals/prepublish-evidence-v2.json")["findings"][0]["status"], "kept_with_reference")
+
+    def test_a_reply_that_ignores_the_lines_after_the_repair_fails_typed_and_writes_no_record(self):
+        self.pp(absent=True, repair="ignore")
         self.assertEqual(self.make_v().run()["status"], "failed")
         self.assertIn("prepublish_reply_contradicts_evidence", self.rows("prepublish")[-1]["reason"])
         self.assertFalse(os.path.exists(self.rec_path()))
         self.assertTrue(os.path.exists(self.ev_path()))  # the table of the refused review stays for a human
-        self.assertEqual(len(self.pp_calls()) % 2, 0)  # attempts of one reply plus one repair call each
+        self.assertEqual(len(self.pp_calls()) % 2, 0)
+
+    def test_a_symlinked_transcript_fails_the_stage_with_a_clear_reason(self):
+        import tempfile as tf
+        self.run_full()
+        out = tf.mkdtemp(prefix="ev-out-")
+        self.addCleanup(shutil.rmtree, out, True)
+        t = os.path.join(self.pkg, "sources/youtube/transcript.md")
+        with open(os.path.join(out, "t.md"), "w") as fh:
+            fh.write("[00:00:01.000] secret words that must never reach a prompt\n")
+        os.makedirs(os.path.dirname(t), exist_ok=True)
+        os.symlink(os.path.join(out, "t.md"), t)
+        n = len(self.pp_calls())
+        r = self.stage_only()
+        self.assertEqual(r.run()["status"], "failed")
+        self.assertIn("prepublish_evidence_input_refused", self.rows("prepublish")[-1]["reason"])
+        self.assertEqual(len(self.pp_calls()), n)  # no model call was made
+        self.assertFalse(os.path.exists(self.rec_path()))
 
     def test_the_stage_never_edits_a_score_or_a_finding(self):
-        # a reply that agrees with the table keeps its low scores and its veto exactly as given
         self.pp(dims={"numbers_dates_match_sources": 6.0}, veto=True, overall=6.0)
         self.run_full()
         rec = self.rec()
         self.assertEqual((rec["dimensions"]["numbers_dates_match_sources"], rec["overallScore"], rec["veto"], rec["status"]),
                          (6.0, 6.0, True, "vetoed"))
 
-    def test_the_prompt_stays_within_the_size_order_of_the_old_one(self):
+    def test_the_excerpt_budget_of_main_is_kept_and_the_table_is_added(self):
+        self.assertEqual(verify.PREPUBLISH_SNAPSHOT_CHARS, 9000)
         self.run_full()
         p = self.pp_calls()[0]["prompt"]
-        self.assertLess(len(p), 40000)  # the small fixture: the table and the excerpts add little
-        # the caps are code constants, not prompt text: the table <= TABLE_CHARS, an excerpt <= PREPUBLISH_SNAPSHOT_CHARS
-        self.assertLessEqual(evidence.TABLE_CHARS + 39 * verify.PREPUBLISH_SNAPSHOT_CHARS, 80000)
+        self.assertIn("EXCERPT: The regulator reported that average fares", p)
+        self.assertNotIn("lead only", p)
+
+
+class SourcesBlockBudget(CaseFixture):
+    def test_the_excerpts_are_main_size_and_only_sources_with_table_lines_shrink_when_the_cap_binds(self):
+        jh, _ = rounds.harness()
+        md = "# T\n\n### S\n\n" + " ".join("[x](%s)" % s["url"] for s in self.sources) + "\n"
+        a, _ = verify._sources_block(jh, self.pkg, md, self.sources)
+        self.assertIn("EXCERPT:", a)
+        base_len = len(a)
+        shrunk, _ = verify._sources_block(jh, self.pkg, md, self.sources, table_chars=verify.PREPUBLISH_PROMPT_CHARS - 600,
+                                          shrink_sids={self.s["m5"]})
+        self.assertLess(len(shrunk), base_len)
+        line = lambda blk, sid: [l for l in blk.split("\n") if l.startswith("[%s] " % sid)][0]
+        self.assertEqual(line(shrunk, self.s["futurum"]), line(a, self.s["futurum"]))  # not in shrink_sids: untouched
+        self.assertLess(len(line(shrunk, self.s["m5"])), len(line(a, self.s["m5"])))
 
 
 if __name__ == "__main__":

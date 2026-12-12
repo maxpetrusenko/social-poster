@@ -33,7 +33,6 @@ TRANSCRIPT_ID = "TRANSCRIPT"  # the pseudo source id a finding may cite for the 
 
 MAX_LINES_PER_SENTENCE = 4
 MAX_FACTS_PER_SENTENCE = 12
-MAX_ENTRIES = 70
 CHUNK_CHARS = 280  # longest piece of a source line shown (long lines are cut into pieces at word boundaries)
 SENTENCE_CHARS = 260
 TABLE_CHARS = 34000  # the whole table in the prompt (about 8,500 tokens)
@@ -41,6 +40,8 @@ COMMON_FRACTION = 0.12  # a name or bare number found in more than this share of
 COMMON_MIN_HITS = 25  # ... and in more than this many (a small corpus has no common names)
 RARE_HITS = 20  # a name found in at most this many pieces counts double
 MIN_SENTENCE_CHARS = 25
+SHORT_LINE = 160  # a matching line shorter than this is shown with its neighbouring lines
+NEIGHBOUR_CHARS = 150
 
 NUM_WORDS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
              "eleven": 11, "twelve": 12}
@@ -222,7 +223,26 @@ def lex_facts(normed_sentence, units):
 
 # ---------------------------------------------------------------- corpus
 
-def _read(path):
+class EvidenceInputError(ValueError):
+    """A file the lookup must read (transcript, metadata, ledger) is a symlink or resolves outside the package: refused, never read."""
+
+
+def _read(path, pkg=None):
+    """Bytes of a file, None when it does not exist. With `pkg`, the file must be a regular file whose real path (and the real path of
+    every directory above it inside the package) stays inside the package: a symlink is refused (EvidenceInputError), like a snapshot."""
+    if pkg is not None:
+        root = os.path.realpath(pkg)
+        rel = os.path.relpath(path, pkg)
+        cur = pkg
+        for part in rel.split(os.sep):
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur):
+                raise EvidenceInputError("%s is a symlink; the evidence lookup does not read it" % rel)
+        real = os.path.realpath(path)
+        if os.path.exists(path) and not (real == root or real.startswith(root + os.sep)):
+            raise EvidenceInputError("%s resolves outside the package; the evidence lookup does not read it" % rel)
+        if os.path.exists(path) and not os.path.isfile(path):
+            raise EvidenceInputError("%s is not a regular file" % rel)
     try:
         with open(path, "rb") as fh:
             return fh.read()
@@ -247,6 +267,19 @@ def _pieces(text):
     return out
 
 
+def _neighbours(sid, lines, i):
+    """The nearest non-empty line before and after line i (1-based), each bounded and with its own id: a short matching line then
+    comes with enough text for a source_quote of 80 characters or 12 words (the validator's rule is not loosened)."""
+    out = []
+    for step in (-1, 1):
+        j = i - 1 + step
+        while 0 <= j < len(lines) and j != i - 1 + 3 * step and not lines[j].strip():
+            j += step
+        if 0 <= j < len(lines) and lines[j].strip():
+            out.append({"label": "%s:%d" % (sid, j + 1), "text": lines[j].strip()[:NEIGHBOUR_CHARS]})
+    return out
+
+
 def _ts_strip(line):
     return re.sub(r"^\s*\[\d\d:\d\d:\d\d(?:\.\d+)?\]\s*", "", line)
 
@@ -254,7 +287,7 @@ def _ts_strip(line):
 def transcript_text(pkg):
     """(text, rel) of the video transcript with its timestamps taken off each line (a quote may run over a line break); ('', None) if none."""
     for rel in TRANSCRIPT_RELS:
-        raw = _read(os.path.join(pkg, rel))
+        raw = _read(os.path.join(pkg, rel), pkg)
         if raw:
             return "\n".join(_ts_strip(l) for l in raw.decode("utf-8", "replace").split("\n")), rel
     return "", None
@@ -262,7 +295,10 @@ def transcript_text(pkg):
 
 def _file_hash(pkg, rels):
     for rel in rels:
-        raw = _read(os.path.join(pkg, rel))
+        try:
+            raw = _read(os.path.join(pkg, rel), pkg)
+        except EvidenceInputError as ex:  # the stage refuses it with this reason; the input hash only records that it was refused
+            return {"file": rel, "sha256": None, "refused": str(ex)}
         if raw is not None:
             return {"file": rel, "sha256": hashlib.sha256(raw).hexdigest()}
     return {"file": None, "sha256": None}
@@ -277,25 +313,26 @@ def build_corpus(pkg, sources):
     """-> list of units {label, cls, text, shown, norm, sid}. One unit per piece of a line; `shown` may carry the next line (transcript)."""
     units = []
 
-    def add(label, cls, piece, sid=None, shown=None):
+    def add(label, cls, piece, sid=None, shown=None, ctx=None):
         units.append({"label": label, "cls": cls, "text": piece, "shown": shown if shown is not None else piece,
-                      "norm": norm(piece), "sid": sid})
+                      "norm": norm(piece), "sid": sid, "ctx": ctx or []})
 
     for s in sources:
         sid = s["id"]
         text, bad = research.snapshot_text(s, pkg)
         if bad or not text:
             continue
-        for i, line in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
+        slines = text.replace("\r\n", "\n").split("\n")
+        for i, line in enumerate(slines, 1):
             for p in _pieces(line):
-                add("%s:%d" % (sid, i), GATED, p, sid)
+                add("%s:%d" % (sid, i), GATED, p, sid, ctx=_neighbours(sid, slines, i) if len(p) < SHORT_LINE else None)
         q = s.get("quote")
         if isinstance(q, str) and q.strip() and re.sub(r"\s+", " ", q).strip()[:160] not in re.sub(r"\s+", " ", text):
             for p in _pieces(q):
                 add("%s:quote" % sid, GATED, p, sid)
     traw, trel = None, None
     for rel in TRANSCRIPT_RELS:
-        raw = _read(os.path.join(pkg, rel))
+        raw = _read(os.path.join(pkg, rel), pkg)
         if raw:
             traw, trel = raw.decode("utf-8", "replace"), rel
             break
@@ -307,7 +344,7 @@ def build_corpus(pkg, sources):
             nxt = _ts_strip(lines[i]) if i < len(lines) else ""
             add("transcript:%d" % i, VIDEO, _ts_strip(line), TRANSCRIPT_ID, shown=(_ts_strip(line) + " " + nxt).strip())
     for rel in METADATA_RELS:
-        raw = _read(os.path.join(pkg, rel))
+        raw = _read(os.path.join(pkg, rel), pkg)
         if not raw:
             continue
         try:
@@ -321,7 +358,7 @@ def build_corpus(pkg, sources):
                         for p in _pieces(line):
                             add("metadata.%s:%d" % (k, i), VIDEO, p, TRANSCRIPT_ID)
         break
-    raw = _read(os.path.join(pkg, LEDGER_REL))
+    raw = _read(os.path.join(pkg, LEDGER_REL), pkg)
     if raw:
         for i, line in enumerate(raw.decode("utf-8", "replace").split("\n"), 1):
             for p in _pieces(line):
@@ -336,9 +373,10 @@ def _url_key(u):
 
 
 def article_sentences(md):
-    """-> [(sentence markdown, visible text, [urls])] for every body sentence (headings, the image line and blank lines are not claims)."""
+    """-> [(sentence markdown, visible text, [urls], article line number)] for every body sentence (headings, the image line and blank
+    lines are not claims)."""
     out = []
-    for raw in md.replace("\r\n", "\n").split("\n"):
+    for lineno, raw in enumerate(md.replace("\r\n", "\n").split("\n"), 1):
         line = raw.strip()
         if not line or line.startswith("#") or re.match(r"^!\[", line) or re.match(r"^\*[^*].*\*$", line):
             continue
@@ -346,7 +384,7 @@ def article_sentences(md):
         for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z\"\u201c(\[*])", line):
             vis = visible(sent)
             if len(vis) >= MIN_SENTENCE_CHARS:
-                out.append((sent, vis, re.findall(r"\]\((https?://[^)\s]+)\)", sent)))
+                out.append((sent, vis, re.findall(r"\]\((https?://[^)\s]+)\)", sent), lineno))
     return out
 
 
@@ -408,7 +446,7 @@ def lookup(md, pkg, sources, units=None):
     # how common is each name / weak number over the whole corpus: a term that is in most lines tells nothing
     common = {}
     claims = []
-    for sent, vis, urls in article_sentences(md):
+    for sent, vis, urls, lineno in article_sentences(md):
         cite_free = visible(re.sub(r"\s*\((?:\s*\[[^\]]+\]\([^)]*\)\s*,?)+\s*\)", "", sent))  # "(9to5Mac, Fortune)": a citation, not a claim
         parts = [cite_free]
         if len(extract_facts(cite_free)) > CLAUSE_SPLIT_FACTS:
@@ -416,8 +454,8 @@ def lookup(md, pkg, sources, units=None):
             if len(cl) >= 2:
                 parts = cl
         for part in parts:
-            claims.append((vis if part is cite_free else part, part, urls))
-    for vis, cite_free, urls in claims:
+            claims.append((vis if part is cite_free else part, part, urls, lineno))
+    for vis, cite_free, urls, lineno in claims:
         linked_ids = {by_url[_url_key(u)] for u in urls if _url_key(u) in by_url}
         facts = extract_facts(cite_free, linked=bool(linked_ids))
         keep = []
@@ -503,13 +541,11 @@ def lookup(md, pkg, sources, units=None):
         if suppressed and not hits_kept_any(scored):
             continue
         entries.append({
-            "sentence": vis[:SENTENCE_CHARS], "_full": vis, "facts": [{"kind": f.kind, "term": f.term} for f in facts], "_facts": facts,
+            "line": lineno, "sentence": vis[:SENTENCE_CHARS], "_full": vis, "facts": [{"kind": f.kind, "term": f.term} for f in facts], "_facts": facts,
             "lines": [{"label": units[t[2]]["label"], "class": units[t[2]]["cls"], "text": units[t[2]]["shown"][:CHUNK_CHARS + 120],
-                       "facts": [facts[fi].term for fi in t[3]]} for t in chosen],
+                       "context": units[t[2]]["ctx"], "facts": [facts[fi].term for fi in t[3]]} for t in chosen],
             "unmatched": [facts[fi].term for fi in range(n_support) if fi not in matched_any and facts[fi].kind != "date_any"],
             "common_only": suppressed, "strong_gated": strong[:6]})
-        if len(entries) >= MAX_ENTRIES:
-            break
     return entries
 
 
@@ -522,39 +558,44 @@ def public(entries):
 
 
 def render(entries, limit=TABLE_CHARS):
-    """The evidence table as prompt text, one block per sentence, bounded by `limit` characters; later entries are dropped whole
-    (and counted) rather than cut."""
-    blocks, used, dropped = [], 0, 0
+    """The evidence table as prompt text, one block per sentence, bounded by `limit` characters. Sets entry["shown"] on every
+    entry: an entry that does not fit is dropped whole (never cut) and named at the end by its article line number, so what the
+    stored record says was shown is what the reviewer saw."""
+    blocks, used = [], 0
+    out_of_room = False
+    footer = 160 + 6 * 60  # room for the line of dropped entries at the end, so the whole table stays within `limit`
+    limit = max(0, limit - footer)
     for i, e in enumerate(entries, 1):
-        head = 'E%d | %s | facts: %s' % (i, research.prompt_safe(e["sentence"], SENTENCE_CHARS),
-                                         ", ".join(research.prompt_safe(f["term"], 40) for f in e["facts"][:8]))
-        rows = ['    %s [%s] "%s"' % (l["label"], l["class"], research.prompt_safe(l["text"], CHUNK_CHARS + 120)) for l in e["lines"]]
+        head = 'E%d | line %d | %s | facts: %s' % (i, e.get("line", 0), research.prompt_safe(e["sentence"], SENTENCE_CHARS),
+                                                  ", ".join(research.prompt_safe(f["term"], 40) for f in e["facts"][:8]))
+        rows = []
+        for l in e["lines"]:
+            rows.append('    %s [%s] "%s"' % (l["label"], l["class"], research.prompt_safe(l["text"], CHUNK_CHARS + 120)))
+            for c in l.get("context", []):
+                rows.append('        %s "%s"' % (c["label"], research.prompt_safe(c["text"], NEIGHBOUR_CHARS)))
         if not e["lines"]:
             rows = ["    only lines that repeat a common name, none shown" if e.get("common_only") else "    NO MATCH in any source, transcript or ledger"]
         elif e["unmatched"]:
             rows.append("    no match for: " + ", ".join(research.prompt_safe(t, 40) for t in e["unmatched"][:6]))
         block = "\n".join([head] + rows)
-        if used + len(block) + 1 > limit:
-            dropped = len(entries) - i + 1
-            break
+        if out_of_room or used + len(block) + 1 > limit:
+            out_of_room = True
+            e["shown"] = False
+            continue
+        e["shown"] = True
         blocks.append(block)
         used += len(block) + 1
-    if dropped:
-        blocks.append("(%d further sentences with checkable facts are not shown; look them up in the excerpts)" % dropped)
+    hidden = [e for e in entries if not e["shown"]]
+    if hidden:
+        blocks.append("(%d further sentences with checkable facts are not shown, at article lines %s; not shown does not mean unsupported: "
+                      "look them up in the excerpts)" % (len(hidden), ", ".join(str(e.get("line", 0)) for e in hidden[:60]) + (", ..." if len(hidden) > 60 else "")))
     return "\n".join(blocks) if blocks else "(the article has no sentence with a figure, date, name or quotation)"
 
 
 # ---------------------------------------------------------------- contradiction check
-
-ABSENCE_RE = re.compile(r"\b(?:no|not|none|nothing|neither|without|absent|missing|lacks?|never|stops?|cannot|can't|isn't|doesn't|don't|does not|did not)\b"
-                        r".{0,80}?\b(?:sources?|excerpts?|snapshots?|mention\w*|contains?|stated?|states|gives?|supports?|supported|found|appears?|"
-                        r"says?|reports?|confirm\w*|before|includes?|evidence|backing|there|in the)\b", re.I | re.S)
-
-
-def says_absent(finding):
-    """A finding that says a claim has no support in the sources: verdict unsupported or not_checkable and a note in plain absence words."""
-    return finding.get("verdict") in ("unsupported", "not_checkable") and bool(ABSENCE_RE.search(str(finding.get("note") or "")))
-
+# Wording never decides. A finding that is not `supported` on a sentence for which the table shows gated_source lines must name at
+# least one of the line ids the table shows for that sentence (in its note or in `evidence_lines`); one that names none is sent back
+# once, with the lines, and fails the stage only if it still names none.
 
 def _entries_for(quote, entries):
     q = fold(visible(quote or ""))
@@ -568,33 +609,120 @@ def _entries_for(quote, entries):
     return out
 
 
+def entry_ids(e):
+    """Every line id the table shows for an entry (the lines, their neighbours) plus its strong gated lines."""
+    ids = set()
+    for l in e["lines"]:
+        ids.add(l["label"])
+        ids.update(c["label"] for c in l.get("context", []))
+    ids.update(st["label"] for st in e.get("strong_gated", []))
+    return ids
+
+
+def references(finding, ids):
+    """The ids (of `ids`) that a finding names in its note or its evidence_lines: `S28:25`, or `S28 line 25`."""
+    text = " ".join([str(finding.get("note") or "")] + [str(x) for x in (finding.get("evidence_lines") or []) if isinstance(x, str)])
+    got = set()
+    for i in ids:
+        m = re.fullmatch(r"([A-Za-z0-9]+):(\d+)", i)
+        pats = [re.escape(i)] + ([r"%s\s*(?:line|l\.?|ln)\s*#?%s" % (re.escape(m.group(1)), m.group(2))] if m else [])
+        if any(re.search(r"(?<![\w:])(?:%s)(?!\d)" % p, text, re.I) for p in pats):
+            got.add(i)
+    return got
+
+
+def triggered(finding, entries):
+    """-> [entries] of the finding's sentence for which the table shows gated lines, when the finding is not `supported`."""
+    if finding.get("verdict") == "supported":
+        return []
+    return [e for e in _entries_for(finding.get("article_quote"), entries) if e.get("shown", True) and e.get("strong_gated")]
+
+
 def conflicts(findings, entries):
-    """Findings that say a claim is absent from the sources while the evidence table has a gated_source match for that sentence.
-    -> [{finding: 1-based index, sentence, lines: [(label, text)]}]. A match counts when one gated line matches at least two of the
-    sentence's facts (or its only fact) and at least one of those facts is named in the finding's own note, so a finding about
-    another part of the sentence is not contradicted by a line about this one."""
+    """Findings that are not `supported`, on a sentence with gated_source lines in the table, and that name none of the line ids the
+    table shows for it. -> [{finding: 1-based index, sentence, lines: [(label, text)], ids}]."""
     out = []
-    if not entries:
-        return out
-    gated_text = {}
     for i, f in enumerate(findings, 1):
-        if not says_absent(f):
+        es = triggered(f, entries)
+        if not es:
             continue
-        note = norm(f.get("note") or "")
-        for e in _entries_for(f.get("article_quote"), entries):
-            lines = []
-            for st in e.get("strong_gated", []):
-                noted = [t for t in st["facts"] if any(fa.term == t and fa.hits(note) for fa in e["_facts"])]
-                if noted:
+        ids = set().union(*[entry_ids(e) for e in es])
+        if references(f, ids):
+            continue
+        lines, seen = [], set()
+        for e in es:
+            for st in e["strong_gated"]:
+                if st["label"] not in seen:
+                    seen.add(st["label"])
                     lines.append((st["label"], st["text"]))
-            if lines:
-                out.append({"finding": i, "sentence": e["sentence"], "labels": [l for l, _ in lines[:3]], "shown": lines[:3]})
-                break
+        out.append({"finding": i, "sentence": es[0]["sentence"], "lines": lines[:4], "ids": sorted(ids), "fulls": [e["_full"] for e in es]})
+    return out
+
+
+def audit(findings, entries, flagged_sentences):
+    """Per finding, for the stored record: no_conflict | kept_with_reference | conflict_repaired. `flagged_sentences` are the sentences
+    (entry["_full"]) a first reply was sent back for."""
+    out = []
+    for i, f in enumerate(findings, 1):
+        es = _entries_for(f.get("article_quote"), entries)
+        was_flagged = any(e["_full"] in flagged_sentences for e in es)
+        if triggered(f, entries):
+            out.append("kept_with_reference")
+        elif was_flagged:
+            out.append("conflict_repaired")  # sent back, and the finding is no longer a not-supported one on that sentence
+        else:
+            out.append("no_conflict")
     return out
 
 
 def conflict_text(c):
-    """One plain sentence for the repair prompt: the finding, the sentence, the gated lines (text from the table, or the label)."""
-    rows = "; ".join('%s "%s"' % (l, t[:240]) for l, t in c["shown"])
-    return ('finding %d says the claim is absent from the sources, but the evidence table has a gated_source match for the article '
-            'sentence "%s": %s' % (c["finding"], c["sentence"][:160], rows))
+    """One plain block for the repair prompt: the finding, its sentence, the gated lines with their ids."""
+    rows = "; ".join('%s "%s"' % (l, t[:240]) for l, t in c["lines"])
+    return ('finding %d (article sentence "%s") is not supported, and names none of the lines the table shows for that sentence: %s'
+            % (c["finding"], c["sentence"][:160], rows))
+
+
+# ---------------------------------------------------------------- video attribution (a TRANSCRIPT citation)
+
+VIDEO_ATTRIBUTION = re.compile(r"\b(video|youtube|youtuber|transcript|presenter|narrator|vlogger|channel|the host|the creator|video essay)\b|"
+                               r"youtube\.com/|youtu\.be/", re.I)
+
+
+def video_meta_names(pkg):
+    """Channel, uploader, author and title strings of the video (metadata.json), at least 4 characters."""
+    out = []
+    for rel in METADATA_RELS:
+        raw = _read(os.path.join(pkg, rel), pkg)
+        if not raw:
+            continue
+        try:
+            meta = json.loads(raw)
+        except ValueError:
+            break
+        if isinstance(meta, dict):
+            for k in ("channel", "uploader", "author", "creator", "channel_name", "title"):
+                v = meta.get(k)
+                if isinstance(v, str) and len(v.strip()) >= 4:
+                    out.append(v.strip())
+        break
+    return out
+
+
+def article_paragraph(md, quote):
+    """The article line (markdown) whose visible words contain the quote, or ''."""
+    q = fold(visible(quote or ""))
+    if not q:
+        return ""
+    for line in md.replace("\r\n", "\n").split("\n"):
+        if q in fold(visible(line)):
+            return line
+    return ""
+
+
+def video_attributed(paragraph, names):
+    """True when the paragraph carries a video attribution: a word from the fixed list (video, YouTube, transcript, presenter, channel...),
+    a link to the video, or the channel, author or title from metadata.json."""
+    if VIDEO_ATTRIBUTION.search(paragraph):
+        return True
+    f = fold(visible(paragraph))
+    return any(fold(n) and fold(n) in f for n in names)
