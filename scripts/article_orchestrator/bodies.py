@@ -12,13 +12,17 @@ import shutil
 import time
 
 try:
-    from . import hero, intake as intake_mod, model_call, research as research_mod
+    from . import hero, intake as intake_mod, model_call, preflight as preflight_mod, research as research_mod, tools
 except ImportError:  # pragma: no cover
     import hero
     import intake as intake_mod
     import model_call
+    import preflight as preflight_mod
     import research as research_mod
+    import tools
 
+ORCHESTRATOR_META = "article_orchestrator"  # writtenBy value of the version.json / workflow.json this runner writes
+RESEARCH_PROMPT_CHARS = 30000  # most of the gated sources text one model prompt carries (about 7,500 tokens); the gate still counts every source
 HERO_WRITE_RESERVE_S = 5.0  # budget kept back from the hero chain for writing the files
 RESEARCH_WRITE_RESERVE_S = 5.0  # budget kept back from the research chain for writing sources.json
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,7 +49,9 @@ def current_article(pkg_dir):
     declared = ""
     try:
         with open(os.path.join(pkg_dir, "version.json")) as fh:
-            declared = (json.load(fh) or {}).get("articleFile") or ""
+            ver = json.load(fh) or {}
+        if ver.get("writtenBy") != ORCHESTRATOR_META:  # the orchestrator's own version.json never pins an older file
+            declared = ver.get("articleFile") or ""
     except Exception:
         pass
     parsed = []
@@ -104,10 +110,34 @@ def source_text(ctx):
 
 # ------------------------------------------------------------- code stages
 
+def node_exe():
+    return tools.which("node") or "node"
+
+
+def preflight(ctx):
+    """Every tool and model route the enabled graph needs, before any model call (preflight.py). Writes evals/preflight.json;
+    fails with preflight_failed: <problem ids> and the machine-readable list in the row's extra."""
+    rep = preflight_mod.check(ctx.runner)
+    preflight_mod.write_report(ctx.pkg, rep)
+    extra = {"problems": [p["id"] for p in rep["problems"]], "warnings": [w["id"] for w in rep["warnings"]],
+             "tools": {k: v["how"] for k, v in rep["tools"].items()}}
+    if not rep["ok"]:
+        return {"ok": False, "reason": "preflight_failed: " + ", ".join(p["id"] for p in rep["problems"]), "extra": extra}
+    return {"extra": extra}
+
+
+def dry_preflight(ctx):
+    preflight_mod.write_report(ctx.pkg, {"ok": True, "dryRun": True, "tools": {}, "problems": [], "warnings": [], "stages": sorted(ctx.runner.stages)})
+    return {"dry_placeholder": True}
+
+
 def pick(ctx):
-    argv = ["node", os.path.join(REPO, "scripts/pick-next-playlist-video.mjs")]
+    argv = [node_exe(), os.path.join(REPO, "scripts/pick-next-playlist-video.mjs")]
     if ctx.runner.shadow or ctx.runner.dry_run:
         argv.append("--no-record")
+    want = ctx.runner.video_id
+    if want:
+        argv += ["--video-id", want]  # validated twice: Runner.__init__ and the picker itself
     rc, out, err = ctx.run(argv, cwd=REPO)
     if rc != 0:
         return {"ok": False, "reason": "picker_exit_%s" % rc, "exit_code": rc, "stderr": err}
@@ -117,6 +147,8 @@ def pick(ctx):
         return {"ok": False, "reason": "picker_output_not_json", "exit_code": rc, "stderr": err}
     if not data.get("videoId"):
         return {"ok": False, "reason": "no_unprocessed_video", "exit_code": rc, "stderr": err}
+    if want and data.get("videoId") != want:
+        return {"ok": False, "reason": "picker_returned_another_video: asked %s, got %s" % (want, str(data.get("videoId"))[:20])}
     write(ctx, "sources/pick.json", json.dumps(data, indent=2) + "\n")
     return {"exit_code": rc, "stderr": err}
 
@@ -133,7 +165,7 @@ def intake(ctx):
     if not res["ok"]:
         return {"ok": False, "reason": res["reason"], "extra": {"failed": rep.get("failed"), "checks": rep.get("checks")}}
     return {"extra": dict(res["binding"], video_id=rep.get("videoId"), transcript_words=rep.get("transcriptWords"),
-                          source=res["source"])}
+                          source=res["source"], language=rep.get("language"))}
 
 
 def _log_provider_attempt(ctx, rec):
@@ -214,7 +246,7 @@ def research_gate(ctx):
 
 
 def _node_gate(ctx, extra_args, report_rel):
-    argv = ["node", os.path.join(REPO, "scripts/verify-article-package.mjs")] + extra_args + [ctx.pkg]
+    argv = [node_exe(), os.path.join(REPO, "scripts/verify-article-package.mjs")] + extra_args + [ctx.pkg]
     rc, out, err = ctx.run(argv, cwd=REPO)
     res = {"exit_code": rc, "stderr": err}
     try:
@@ -240,6 +272,8 @@ def package_gate(ctx):
         if bad:
             return {"ok": False, "reason": "invented_sources: the final draft links %d non-source URL(s): %s" % (
                 len(bad), ", ".join(b["url"] for b in bad[:5])), "extra": {"added_links": bad}}
+    from . import verify as verify_mod  # lazy: verify imports rounds, which imports this module
+    verify_mod.write_package_meta(ctx)  # version.json + workflow.json (schemaVersion 2) the gate and the preview read
     extra = []
     if "hero_image" in ctx.runner.stages or "hero_gate" in ctx.runner.stages:
         # a graph with a hero stage always needs the sidecar, and the stage log ties its provider and image to hero_image
@@ -247,12 +281,63 @@ def package_gate(ctx):
     return _node_gate(ctx, extra, "evals/gate-pass.json")
 
 
+def _inside(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def preview_site_root(ctx):
+    """(site root, mode). A configured --site-root, or <package>/preview-site when none is configured. A root inside this
+    checkout, the live article workspace or the social-poster checkout of the mini is refused: a shadow run never writes there."""
+    r = ctx.runner
+    if r.site_root:
+        site, mode = os.path.abspath(os.path.expanduser(r.site_root)), "configured"
+    else:
+        site, mode = ctx.path("preview-site"), "package_local"
+    forbidden = [r.repo_root, os.environ.get("ARTICLE_WORKSPACE_DIR") or os.path.join(r.repo_root, "data", "article-workspace"),
+                 os.path.expanduser("~/Desktop/Projects/social-poster")]
+    if mode == "configured" and any(_inside(site, f) for f in forbidden if f):
+        return None, "site_root_inside_checkout"
+    return site, mode
+
+
 def preview(ctx):
-    rc, out, err = ctx.run(["node", os.path.join(REPO, "scripts/export-medium-public-preview.mjs"),
-                            "--package", ctx.pkg], cwd=REPO)
+    """Builds the public preview of the package with export-medium-public-preview.mjs. The package gate must have passed for
+    these bytes (the script refuses otherwise). It is a review copy: --allow-low-rating skips the title-vN, prepublish-vN and
+    the 9.5 rating gates of the older flow, which this flow does not produce; the package gate and its hash-bound rating
+    record still apply. Output goes under <site root>/public/medium/<slug>/ and is reported in evals/preview.json."""
+    site, mode = preview_site_root(ctx)
+    if site is None:
+        return {"ok": False, "reason": "preview_refused: " + mode}
+    os.makedirs(site, exist_ok=True)
+    argv = [node_exe(), os.path.join(REPO, "scripts/export-medium-public-preview.mjs"), "--package", ctx.pkg,
+            "--site-root", site, "--public-base-url", "file://" + site, "--allow-low-rating"]
+    rc, out, err = ctx.run(argv, cwd=REPO)
     if rc != 0:
         return {"ok": False, "reason": "preview_exit_%s" % rc, "exit_code": rc, "stderr": err}
-    return {"exit_code": rc, "stderr": err}
+    version = {}
+    try:
+        with open(ctx.path("version.json")) as fh:
+            version = json.load(fh)
+    except (OSError, ValueError):
+        pass
+    slug = version.get("slug") or os.path.basename(ctx.pkg)
+    out_dir = os.path.join(site, "public", "medium", slug)
+    index = os.path.join(out_dir, "index.html")
+    if not os.path.isfile(index):
+        return {"ok": False, "reason": "preview_wrote_no_index: " + index}
+    name, h = current_article(ctx.pkg)
+    info = {"mode": mode, "siteRoot": site, "outputDir": out_dir, "indexHtml": index, "slug": slug, "articleFile": name,
+            "articleHash": h, "allowLowRating": True, "reviewCopy": True,
+            "note": ("built into the package-local preview-site: no site root was configured" if mode == "package_local"
+                     else "built into the configured site root")}
+    write(ctx, "evals/preview.json", json.dumps(info, indent=2) + "\n")
+    return {"exit_code": rc, "stderr": err, "extra": {"mode": mode, "index_html": index}}
+
+
+def verify_score(ctx):
+    from . import verify as verify_mod  # lazy: verify imports rounds, which imports this module
+    return verify_mod.verify_score(ctx)
 
 
 # ------------------------------------------------------------- model stages
@@ -260,7 +345,7 @@ def preview(ctx):
 def strategy_brief(ctx):
     # only the gated sources file: strategy never reads research files the research_sources gate did not bind
     prompt = fill(prompt_for(ctx), metadata=read(ctx, "sources/youtube/metadata.json"),
-                  source_text=source_text(ctx), research=research_mod.sources_prompt_text(ctx.pkg))
+                  source_text=source_text(ctx), research=research_mod.sources_prompt_text(ctx.pkg, max_chars=RESEARCH_PROMPT_CHARS))
     res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("strategy_brief", FAKE_STRATEGY))
     parts = re.split(r"^=== (brief\.yaml|claim-ledger\.yaml) ===\s*$", res.text, flags=re.M)
     docs = {parts[i]: parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)}
@@ -274,7 +359,8 @@ def strategy_brief(ctx):
 def write_v1(ctx):
     prompt = fill(prompt_for(ctx), brief=read(ctx, "brief.yaml"), claim_ledger=read(ctx, "claim-ledger.yaml"),
                   metadata=read(ctx, "sources/youtube/metadata.json"), source_text=source_text(ctx),
-                  sources=research_mod.sources_prompt_text(ctx.pkg))
+                  sources=research_mod.sources_prompt_text(ctx.pkg, max_chars=RESEARCH_PROMPT_CHARS,
+                                                           prefer_text=read(ctx, "claim-ledger.yaml")))
     res = ctx.call_model("writer", prompt, fake_text=ctx.runner.fake_text("write_v1", FAKE_ARTICLE))
     if res.text.lstrip().startswith("BLOCKER:"):
         return {"ok": False, "reason": "writer_blocker: " + res.text.strip()[:200]}
@@ -455,11 +541,11 @@ def hero_gate(ctx):
     return res
 
 
-REAL = {"pick": pick, "intake": intake, "research": research, "research_gate": research_gate,
+REAL = {"preflight": preflight, "verify_score": verify_score, "pick": pick, "intake": intake, "research": research, "research_gate": research_gate,
         "pre_review_gate": pre_review_gate, "package_gate": package_gate, "preview": preview,
         "write_v1": write_v1, "strategy_brief": strategy_brief, "gate_fix": gate_fix, "hero_brief": hero_brief,
         "hero_image": hero_image, "hero_gate": hero_gate}
-NOT_CONFIGURED = ("judge", "revise", "verify_score")
+NOT_CONFIGURED = ("judge", "revise")
 
 
 # ------------------------------------------------------------- dry run
@@ -482,7 +568,7 @@ def fake_fixed(article):
 
 
 def dry_pick(ctx):
-    write(ctx, "sources/pick.json", json.dumps({"videoId": "FAKEVIDEO01", "dryRun": True}) + "\n")
+    write(ctx, "sources/pick.json", json.dumps({"videoId": ctx.runner.video_id or "FAKEVIDEO01", "dryRun": True}) + "\n")
 
 
 def dry_gate(ctx):
@@ -589,5 +675,5 @@ def dry_research(ctx):
 
 
 DRY = dict(REAL)
-DRY.update({"pick": dry_pick, "intake": dry_intake, "research": dry_research, "pre_review_gate": dry_gate, "package_gate": dry_package_gate,
+DRY.update({"preflight": dry_preflight, "pick": dry_pick, "intake": dry_intake, "research": dry_research, "pre_review_gate": dry_gate, "package_gate": dry_package_gate,
             "preview": dry_generic, "hero_image": dry_hero_image, "hero_gate": dry_hero_gate})

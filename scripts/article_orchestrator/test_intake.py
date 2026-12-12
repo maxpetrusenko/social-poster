@@ -227,6 +227,40 @@ class RunIntake(Pkg):
         self.assertIsNone(intake.locate(VID, [ws]))
 
 
+class LocateAndLanguage(Pkg):
+    def test_locate_matches_the_metadata_id_not_the_slug_suffix(self):
+        root = os.path.join(self.root, "articles")
+        other = os.path.join(root, "youtube-x-" + VID.lower())  # slug suffix looks like the id (lowercased) but the metadata is another video
+        mine = os.path.join(root, "youtube-top-001-percent-playbook-zzzz")  # slug says nothing about the id
+        for base, vid in ((other, "AAAAAAAAAAA"), (mine, VID)):
+            os.makedirs(os.path.join(base, "sources", "youtube"))
+            put(os.path.join(base, intake.TRANSCRIPT_REL), transcript(vid=vid))
+            put(os.path.join(base, intake.METADATA_REL), json.dumps(meta(vid=vid)))
+        text, m, found = intake.locate(VID, [root])
+        self.assertEqual((found, m["id"]), (mine, VID))
+        self.assertIsNone(intake.locate("BBBBBBBBBBB", [root]))
+        self.assertIsNone(intake.locate(VID, [os.path.join(self.root, "missing")]))
+
+    def test_a_missing_metadata_language_is_accepted_only_by_the_detection(self):
+        self.files(m=meta(language=""))
+        rep = self.gate()
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["language"]["metadata"], "")
+        self.assertEqual(rep["language"]["accepted_by"], "detected_only")
+        self.assertGreaterEqual(rep["language"]["detected_english_ratio"], rep["language"]["threshold"])
+        es = "El gobierno anunció una nueva política económica para los próximos años con muchas medidas importantes. " * 30
+        self.files(text=transcript(body=es), m=meta(language=""))
+        rep = self.gate()
+        self.assertFalse(rep["ok"])
+        self.assertIn("language", rep["failed"])
+        self.assertEqual(rep["language"]["accepted_by"], "rejected")
+
+    def test_a_metadata_language_that_is_present_is_recorded_with_the_detection(self):
+        self.files()
+        lang = self.gate()["language"]
+        self.assertEqual((lang["metadata"], lang["accepted_by"]), ("en", "metadata_and_detected"))
+
+
 class RunnerRule(TmpCase):
     """The runner side: no model stage or call before the intake gate is ok for the files on disk now."""
 

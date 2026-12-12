@@ -4,7 +4,7 @@ read_when: running or extending the personal Medium article stage runner (slice 
 
 Stage runner for the personal Medium create path. Python 3.9, standard library only. The agent no longer decides the stage order: `stages.json` does. Independent stages run in parallel, every stage has a hard timeout, and `evals/stage-log.jsonl` records one row per attempt, with tokens.
 
-Slice 1 fills `pick`, `intake`, `research`, `research_gate`, `pre_review_gate`, `package_gate`, `preview`, `write_v1`, `strategy_brief`, `gate_fix`, `hero_brief`, `hero_image` and `hero_gate`. The feedback round (below) fills `feedback`, `revise`, `links_retained`, `link_fix`, `rubric_before`, `judge`, `pairwise_ab`, `pairwise_ba` and `judge_round`. `verify_score` fails with `not_configured` in a real run; a later slice fills it. Nothing here touches the live cron, `~/.hermes` or a mini checkout.
+Slice 1 fills `pick`, `intake`, `research`, `research_gate`, `pre_review_gate`, `package_gate`, `preview`, `write_v1`, `strategy_brief`, `gate_fix`, `hero_brief`, `hero_image` and `hero_gate`. The feedback round (below) fills `feedback`, `revise`, `links_retained`, `link_fix`, `rubric_before`, `judge`, `pairwise_ab`, `pairwise_ba` and `judge_round`. `verify_score` and `preflight` are filled too (see "End-to-end run" below). Nothing here touches the live cron, `~/.hermes` or a mini checkout.
 
 ## Run
 
@@ -15,7 +15,7 @@ python3 scripts/run-article-orchestrator.py --article-id demo --dry-run
 # choose where the package goes (never inside data/article-workspace)
 python3 scripts/run-article-orchestrator.py --article-id demo --dry-run --shadow-root /tmp/orch-shadow
 
-# other flags: --resume  --only <stage>  --research-config FILE  --intake-config FILE  --with-preview  --allow-degraded-independence  --graph FILE  --roles FILE
+# other flags: --resume  --only <stage>  --research-config FILE  --intake-config FILE  --with-preview  --video-id ID  --site-root DIR  --tools-config FILE  --allow-degraded-independence  --graph FILE  --roles FILE
 ```
 
 Exit 0 ok, 1 failed, 3 `needs_human` (the gate still failed after 2 `gate_fix` runs; the summary names `evals/pre-review-gate.json`), 2 usage. The run summary is `evals/orchestrator-run.json`.
@@ -149,6 +149,21 @@ pre_review_gate + hero_gate (ok for this article hash)
 | no eligible judge family, forbidden credential, code error, failed deterministic gate | fatal | fatal |
 
 - `graph_revision_round.json` is the same round on an existing package with no write, hero or research stages: `--shadow-root DIR --graph scripts/article_orchestrator/graph_revision_round.json` over a package holding `article-v<N>.md`.
+
+## End-to-end run
+
+One command takes a video from pick to a preview build with no manual step: `--shadow-root DIR --video-id <11-char id> --with-preview`. What makes that hold:
+
+- **`--video-id`**: the picker gets `--video-id ID` (strict `^[A-Za-z0-9_-]{11}$`, exit 2 otherwise, no playlist fetch, no run-state change) and `pick` fails with `picker_returned_another_video` on a mismatch. Without the flag the picker behaves as before.
+- **Tool resolution (`tools.py`, `tools.json`)**: one place resolves every external tool: the config candidates, then PATH, then the fallback dirs (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.bun/bin`). Child processes get the resolved dirs in their PATH, so an ssh session with a short PATH works. `--tools-config FILE` replaces the defaults. `post-media` is a skill directory resolved from a configured path, not vendored: on the mini install it at `~/.agent-fleet/skills/post-media` and run `npm install` in its `template/`.
+- **`preflight`** (first stage, `always_run`, deterministic): checks every tool, gate file and model route the enabled graph needs and writes `evals/preflight.json` with a machine-readable `problems` list (`id`, `kind`, `stages`, `detail`, `tried`). It fails with `preflight_failed: <ids>` before any model call; a located video needs no `yt-dlp`.
+- **Title lock**: after `strategy_brief` the title is fixed. The feedback prompt says the title is out of scope, and code drops feedback items whose quote is the H1 title (logged as `dropped_title_items` in `evals/feedback-rN.json`); the revise guard that refuses a changed H1 stays. This is a repo choice, not a platform rule: the hero title card is rendered from the title, so a late title change would leave the hero stale. The owner can change it by removing the two prompt prefixes and `drop_title_items` in `rounds.py`.
+- **`verify_score`**: an independent verifier (never a family that wrote, revised or gave feedback on the text) writes `evals/rating-vN.json`, bound to the sha256 of the final article, in the format the package gate already reads. It reuses the judge's rubric-after when that was computed on the identical text, else scores fresh. Deterministic blockers (pre-review, hero, links, sources-cited gate reports) always count; judge-derived blockers count only when `judge_blocks_publish` is true, and the record names the mode (`blockerMode`). A down route fails closed with `verifier_unavailable` and no record. `version.json` and `workflow.json` are written by the orchestrator (`writtenBy: article_orchestrator`) before `package_gate`.
+- **`preview`** builds a review copy (`--allow-low-rating`; the package gate and the hash-bound rating still apply) into `--site-root`, or into `<package>/preview-site` when none is set (`evals/preview.json` says which). A site root inside the repo, the live workspace or the mini's own checkout is refused.
+- **Gate freshness**: any stage that changes the text (revise, link_fix, gate_fix, hero) leaves the text-bound gate rows stale. Before a model review starts, on a normal run and on `--resume`, the runner re-runs the stale deterministic gates in dependency order (links_retained, pre_review_gate, hero_gate); one that still fails stops the review with `review_blocked_by_gate`.
+- **Judge quote check**: the rubric prompt keeps clauses out of `quotes` (an optional `note` string takes them). `norm_for_quote` folds only typographic and markup differences (curly quotes, dashes, no-break and zero-width spaces, markdown links and emphasis, the TITLE:/SECTION: labels); an invented quote still fails. A reply with unverified quotes gets one repair call that names them; the rejected raw replies are kept in `evals/judge-rejected/`, and no score is recorded from an unverified reply.
+- **Token cost**: every Hermes provider runs with an empty `-t` value (no toolsets). The default toolsets sent about 20,000 tokens of tool schemas with every call and invited tool loops (measured: 21,145 input tokens for "Reply OK", 627 with no toolsets). The research text in the `strategy_brief` and `write_v1` prompts is capped (`RESEARCH_PROMPT_CHARS`, preferred sources first, round robin over domains); the gates still use the full source set.
+- **`stage-report.py`** ignores `skipped_resume` rows as attempts, reports active and elapsed time separately, and reads research tokens from the summary row's `extra.usage`.
 
 ## Stage log row
 

@@ -20,9 +20,10 @@ import sys
 import tempfile
 
 try:
-    from . import procutil
+    from . import procutil, tools
 except ImportError:  # pragma: no cover
     import procutil
+    import tools
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TRANSCRIPT_REL = "sources/youtube/transcript.md"
@@ -71,8 +72,8 @@ def _first_existing(cands, which=True):
         if os.path.isabs(p):
             if os.path.isfile(p):
                 return p
-        elif which and shutil.which(p):
-            return shutil.which(p)
+        elif which and tools.which(p):
+            return tools.which(p)
     return None
 
 
@@ -135,7 +136,9 @@ def normalize_metadata(raw, video_id):
 
 def locate(video_id, roots):
     """(transcript text, metadata dict, package path) from an existing article package of this video id, or None.
-    Read-only: nothing under the root is opened for writing."""
+    A package matches by the video id in its metadata (exact, case-sensitive), never by its directory name: a slug can
+    carry a lowercased or damaged copy of the id (youtube-top-001-percent-playbook-fymftftn-g holds another id than its
+    suffix says). Read-only: nothing under the root is opened for writing."""
     for root in roots or []:
         root = os.path.expanduser(root)
         try:
@@ -143,9 +146,9 @@ def locate(video_id, roots):
         except OSError:
             continue
         for n in names:
-            if not n.lower().endswith(video_id.lower()):
-                continue
             base = os.path.join(root, n)
+            if not os.path.isdir(base):
+                continue
             for tdir, mrel in (("sources/youtube", "sources/youtube/metadata.json"),
                                ("sources/supplied-video/youtube", "sources/supplied-video/metadata.json")):
                 tp, mp = os.path.join(base, tdir, "transcript.md"), os.path.join(base, mrel)
@@ -253,12 +256,20 @@ def gate(pkg, cfg, pick_id):
                              "%.2f words per second over %ds, accepted %.1f to %.1f" % (wps, dur, lo, hi)))
     else:
         checks.append(_check("transcript_matches_duration", False, "metadata has no positive duration"))
-    lang = str(meta.get("language") or "").lower()
+    lang = str(meta.get("language") or "").strip().lower()
     ratio = stopword_ratio(text)
-    lang_ok = any(lang == p or lang.startswith(p + "-") or lang.startswith(p + "_") for p in cfg["languages"]) \
-        and ratio >= cfg["min_english_stopword_ratio"]
-    checks.append(_check("language", lang_ok, "metadata language %r, English function-word ratio %.2f (minimum %.2f)"
-                         % (lang, ratio, cfg["min_english_stopword_ratio"])))
+    detected_ok = ratio >= cfg["min_english_stopword_ratio"]
+    meta_ok = any(lang == p or lang.startswith(p + "-") or lang.startswith(p + "_") for p in cfg["languages"])
+    # a metadata language that is present must be accepted AND the transcript must read as English; a metadata language that
+    # is missing (older packages never recorded one) is accepted only when the detected-language check passes its threshold
+    if lang:
+        lang_ok, accepted_by = meta_ok and detected_ok, ("metadata_and_detected" if meta_ok and detected_ok else "rejected")
+    else:
+        lang_ok, accepted_by = detected_ok, ("detected_only" if detected_ok else "rejected")
+    language = {"metadata": lang, "detected_english_ratio": round(ratio, 4), "threshold": cfg["min_english_stopword_ratio"],
+                "accepted_by": accepted_by}
+    checks.append(_check("language", lang_ok, "metadata language %r, English function-word ratio %.2f (minimum %.2f), accepted by %s"
+                         % (lang, ratio, cfg["min_english_stopword_ratio"], accepted_by)))
     ids = {"pick": pick_id, "metadata": meta.get("id")}
     m = HEADER_ID_RE.search(text[:2000])
     if m:
@@ -276,7 +287,7 @@ def gate(pkg, cfg, pick_id):
                                           ", ".join("%s=%s" % (k, v) for k, v in sorted(ids.items())))))
     failed = [c["id"] for c in checks if not c["ok"]]
     return {"phase": "intake", "ok": not failed, "videoId": pick_id, "failed": failed, "checks": checks,
-            "transcriptWords": words,
+            "transcriptWords": words, "language": language,
             "transcriptSha256": sha256_file(tp) if have_t else "", "metadataSha256": sha256_file(mp) if have_m else "",
             "checkedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 

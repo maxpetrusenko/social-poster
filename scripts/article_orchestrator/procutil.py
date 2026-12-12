@@ -9,6 +9,11 @@ import signal
 import subprocess
 import time
 
+try:
+    from . import tools
+except ImportError:  # pragma: no cover
+    import tools
+
 KILL_GRACE_S = 1.0
 PIPE_GRACE_S = 1.0
 
@@ -54,6 +59,7 @@ def run_group(argv, timeout, input_text=None, env=None, cwd=None):
     if timeout is None or timeout <= 0:
         raise ProcTimeout("no time left before start", seconds=0.0)
     t0 = time.monotonic()
+    env = tools.child_env(env)  # PATH = configured tool dirs + the given PATH + the fallback dirs (tools.py)
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,

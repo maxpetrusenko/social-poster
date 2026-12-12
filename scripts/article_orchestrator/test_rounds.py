@@ -30,7 +30,7 @@ plan = json.load(open(os.environ["STUB_PLAN"]))
 sys.path.insert(0, args["--judge-dir"])
 prompt = sys.stdin.read()
 t0 = time.time()
-kind = ("feedback" if "DEFECT CATEGORIES" in prompt else "link_fix" if "repairing one revision" in prompt else
+kind = ("feedback" if "DEFECT CATEGORIES" in prompt else "gate_fix" if "making a targeted fix before any review" in prompt else "link_fix" if "repairing one revision" in prompt else
         "revise" if "revising a Medium draft" in prompt else "rubric" if "scoring one Medium article" in prompt else
         "pairwise" if "comparing two versions" in prompt else "other")
 def block(start, end):
@@ -46,7 +46,7 @@ if cfg is not None:
     time.sleep((cfg[idx] if idx < len(cfg) else 0) if isinstance(cfg, list) else cfg)
 def done(text, rc=0):
     with open(plan["calls_log"], "a") as fh:
-        fh.write(json.dumps({"name": name, "kind": kind, "t0": t0, "t1": time.time(), "mode": mode, "prompt": prompt if kind == "link_fix" else ""}) + "\n")
+        fh.write(json.dumps({"name": name, "kind": kind, "t0": t0, "t1": time.time(), "mode": mode, "prompt": prompt if kind in ("link_fix", "feedback", "revise") else ""}) + "\n")
     if rc == 0:
         json.dump({"input_tokens": 100 + len(prompt) // 50, "output_tokens": 20, "provider": prov, "model": model,
                    "estimated_cost_usd": 0.0002 if prov == "deepseek" else plan.get("notional_cost")}, open(usage, "w"))
@@ -62,7 +62,14 @@ if kind == "feedback":
     draft = block("<<<DRAFT", "DRAFT>>>")
     body = [l for l in draft.splitlines() if l.strip() and not l.startswith("#")]
     quote = " ".join(body[0].split()[:12])
-    done(json.dumps({"defects": [{"rank": 1, "criterion": "padding_filler", "quote": quote, "fix": "tighten"}]}))
+    defects = [{"rank": 1, "criterion": "padding_filler", "quote": quote, "fix": "tighten"}]
+    if plan.get("feedback_title"):  # a defect that quotes the H1 title, ranked first
+        defects.insert(0, {"rank": 1, "criterion": "title_subtitle", "quote": re.search(r"^#\s+(.+)$", draft, re.M).group(1), "fix": "change the title"})
+    if plan.get("feedback_only_title"):
+        defects = defects[:1]
+    done(json.dumps({"defects": defects}))
+if kind == "gate_fix":
+    done(prompt.split("=== ARTICLE ===")[1].strip().replace("[[FAIL]]", ""))
 if kind == "revise":
     draft = block("<<<DRAFT", "DRAFT>>>")
     for u in plan.get("drop_links", []):
@@ -103,6 +110,9 @@ if kind == "rubric":
         n2, n1 = jh.criterion_counts(c)
         need = n2 if score == 2 else n1
         out[c["id"]] = {"score": score, "quotes": [" ".join(words[(i * 31) % max(1, len(words) - 12):][:12]) for i in range(max(need, 1))]}
+    clause = plan.get("rubric_clause")  # a judge that adds its own "what the reader learns" clause to the quotes (the D2 failure)
+    if clause == "always" or (clause and "YOUR PREVIOUS REPLY WAS REJECTED" not in prompt):
+        out[next(iter(out))]["quotes"].append("Reader learns: a clause the judge wrote, which the article does not contain")
     done(json.dumps({"criteria": out}))
 if kind == "pairwise":
     a = block("<<<VERSION A", "VERSION A>>>")

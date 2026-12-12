@@ -1,0 +1,21 @@
+{
+  "_doc": "External tool resolution, one place (tools.py). Order for every tool: (1) candidates in this file (absolute or ~ paths), (2) PATH of the running process, (3) fallback_dirs. Child processes of every stage get a PATH that holds the directories of the tools resolved from this file, then the process PATH, then the fallback_dirs that exist, so a tool found here or in a fallback dir is also found by the commands those tools run (post-media calls ffprobe, hermes and claude are looked up by name). An ssh session on the Mac mini has PATH=/usr/bin:/bin:... without /opt/homebrew/bin, which is why the fallback dirs exist. post-media is a skill directory, not a binary on PATH: its executable is bin/post-media.mjs inside the skill dir. Install on a host: copy the skill dir (source of truth: Projects/skills/skills/post-media in the skills repo; on the mini the documented place is ~/.agent-fleet/skills/post-media) and run `npm install` once in its template/ dir (the preflight stage refuses a skill dir whose template/node_modules is missing, because a first-run install inside the hero stage timeout is not reliable). Never vendor the skill into this repo. Point a run at another place with --tools-config FILE (same shape as this file; only the keys you give replace the defaults).",
+  "version": 1,
+  "fallback_dirs": ["/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.bun/bin"],
+  "tools": {
+    "node": {"candidates": []},
+    "python3": {"candidates": []},
+    "ffprobe": {"candidates": []},
+    "ffmpeg": {"candidates": []},
+    "yt-dlp": {"candidates": []},
+    "hermes": {"candidates": []},
+    "claude": {"candidates": []},
+    "post-media": {
+      "candidates": [
+        "~/.agent-fleet/skills/post-media/bin/post-media.mjs",
+        "~/Desktop/Projects/skills/skills/post-media/bin/post-media.mjs"
+      ],
+      "needs_dir": "template/node_modules"
+    }
+  }
+}

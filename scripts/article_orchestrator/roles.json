@@ -1,6 +1,6 @@
 {
-  "_doc": "Roles as data. Each role is an ordered provider list; the first enabled provider runs, QuotaExceeded or AuthRequired moves to the next one. Order is subscription-first; any billing api_backup provider goes last, and the first enabled provider of every role must be billing subscription (checked at load). kind claude_cli = `claude -p --output-format json` (usage from the JSON envelope); kind exec = any command: argv templates with {prompt_file} {model} {usage_file}, prompt_via stdin|file (a prompt is never put on argv), optional usage_file. family is what the independence check compares. enabled false = not proven today (route-probe 2026-12-11, judge pilot route inventory). billing is subscription | api_backup; billing_evidence says how that was established. Env rule: the child env is built from an allowlist: PATH, HOME, LANG, TMPDIR plus the provider's allow_env (nothing else, so *_TOKEN, AWS_* and every *_API_KEY stay behind); a provider call is refused if ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY is set; every other *_API_KEY variable is stripped from the child env unless the provider lists it in allow_env, and allow_env is only accepted as [\"DEEPSEEK_API_KEY\"] on a provider with billing api_backup. Round roles: feedback = Gemini first, then self-critique by the reviser (claude_sonnet) when the Gemini route is unavailable; reviser = Claude Sonnet through claude -p; judge = Gemini then DeepSeek (the allowed paid backup), never a family that wrote or revised the text, never the reviser's family, never the round's feedback family (rounds.py checks this with the judge harness's own role check). No GPT route: hermes_gpt stays disabled and codex_cli is unproven.",
-  "version": 3,
+  "_doc": "Roles as data. Each role is an ordered provider list; the first enabled provider runs, QuotaExceeded or AuthRequired moves to the next one. Order is subscription-first; any billing api_backup provider goes last, and the first enabled provider of every role must be billing subscription (checked at load). kind claude_cli = `claude -p --output-format json` (usage from the JSON envelope); kind exec = any command: argv templates with {prompt_file} {model} {usage_file}, prompt_via stdin|file (a prompt is never put on argv), optional usage_file. family is what the independence check compares. enabled false = not proven today (route-probe 2026-12-11, judge pilot route inventory). billing is subscription | api_backup; billing_evidence says how that was established. Env rule: the child env is built from an allowlist: PATH, HOME, LANG, TMPDIR plus the provider's allow_env (nothing else, so *_TOKEN, AWS_* and every *_API_KEY stay behind); a provider call is refused if ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY is set; every other *_API_KEY variable is stripped from the child env unless the provider lists it in allow_env, and allow_env is only accepted as [\"DEEPSEEK_API_KEY\"] on a provider with billing api_backup. Hermes toolsets: every hermes provider runs with an empty -t value (no toolset). Every role here is a text-in, text-out call; with the default toolsets Hermes sent about 21,000 input tokens of tool schemas per call (measured on the mini 2026-12-11: a one-word reply cost 21,145 input tokens, 627 with the empty -t value) and let the model loop over tools (gate_fix used 178,026 and 224,031 input tokens on a 2,000 word article). Round roles: feedback = Gemini first, then self-critique by the reviser (claude_sonnet) when the Gemini route is unavailable; reviser = Claude Sonnet through claude -p; judge = Gemini then DeepSeek (the allowed paid backup), never a family that wrote or revised the text, never the reviser's family, never the round's feedback family (rounds.py checks this with the judge harness's own role check). No GPT route: hermes_gpt stays disabled and codex_cli is unproven.",
+  "version": 4,
   "providers": {
     "claude_opus": {
       "kind": "claude_cli",
@@ -40,6 +40,8 @@
         "hermes",
         "--ignore-user-config",
         "--ignore-rules",
+        "-t",
+        "",
         "--usage-file",
         "{usage_file}",
         "chat",
@@ -71,6 +73,8 @@
         "hermes",
         "--ignore-user-config",
         "--ignore-rules",
+        "-t",
+        "",
         "--usage-file",
         "{usage_file}",
         "chat",
@@ -105,6 +109,8 @@
         "hermes",
         "--ignore-user-config",
         "--ignore-rules",
+        "-t",
+        "",
         "--usage-file",
         "{usage_file}",
         "chat",

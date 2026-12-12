@@ -21,10 +21,11 @@ import time
 import zlib
 
 try:
-    from . import model_call, procutil
+    from . import model_call, procutil, tools
 except ImportError:  # pragma: no cover
     import model_call
     import procutil
+    import tools
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -231,8 +232,8 @@ class ExecImageAdapter(Adapter):
             return unavailable(self.name, "not_reachable_from_host",
                                "no command for this route on the pipeline host (%s)" % self.cfg.get("note", self.route))
         exe = cmd[0]
-        if not shutil.which(exe):
-            return unavailable(self.name, "not_installed", "%s not on PATH" % exe)
+        if not tools.which(exe):
+            return unavailable(self.name, "not_installed", "%s not found (config, PATH or fallback dirs)" % exe)
         os.makedirs(out_dir, exist_ok=True)
         out = os.path.join(out_dir, "hero-raw.png")
         # a file left by an earlier or crashed attempt must never be taken for this attempt's output
@@ -271,9 +272,10 @@ class ClaudePostMediaAdapter(Adapter):
     route = "claude -p brief, post-media stills still-wide"
 
     def generate(self, brief, out_dir, deadline_s):
-        pm = shutil.which("post-media")
+        pm = tools.which("post-media")
         if not pm:
-            return unavailable(self.name, "not_installed", "post-media not on PATH")
+            return unavailable(self.name, "not_installed",
+                               "post-media not found: set a candidate in tools.json or --tools-config (a skill dir, bin/post-media.mjs)")
         home = tempfile.mkdtemp(prefix="hero-pm-")
         try:
             slug = "hero-" + hashlib.sha256(brief["headline"].encode()).hexdigest()[:8]
@@ -290,7 +292,7 @@ class ClaudePostMediaAdapter(Adapter):
             env = _base_env(("POST_MEDIA_HOME",))
             env["POST_MEDIA_HOME"] = home
             try:
-                rc, so, se = _run([pm, "stills", slug, "--formats", "still-wide"], deadline_s, env)
+                rc, so, se = _run(tools.argv_for(pm, ["stills", slug, "--formats", "still-wide"]), deadline_s, env)
             except procutil.ProcTimeout:
                 return error(self.name, "post-media timeout after %.0fs" % deadline_s)
             if rc != 0:

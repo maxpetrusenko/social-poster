@@ -86,11 +86,13 @@ class GraphValidation(unittest.TestCase):
     def test_default_graph_is_valid_and_has_the_declared_shape(self):
         g = default_graph()
         runner.validate_graph(g, model_call.load_roles())
-        self.assertEqual(list(g["stages"]), ["pick", "intake", "research", "research_gate", "strategy_brief", "hero_brief", "write_v1",
+        self.assertEqual(list(g["stages"]), ["preflight", "pick", "intake", "research", "research_gate", "strategy_brief", "hero_brief", "write_v1",
                                              "pre_review_gate", "gate_fix", "hero_image", "hero_gate", "rubric_before",
                                              "feedback", "revise", "links_retained", "link_fix", "judge", "pairwise_ab",
                                              "pairwise_ba", "judge_round", "verify_score", "package_gate", "preview"])
         st = g["stages"]
+        self.assertEqual(st["pick"]["needs"], ["preflight"])  # every tool and route is checked before anything else
+        self.assertTrue(st["preflight"]["always_run"])
         self.assertEqual(st["intake"]["needs"], ["pick"])
         self.assertEqual(st["research"]["needs"], ["intake"])  # the question is the title and the claims of the transcript
         self.assertEqual(st["research_gate"]["needs"], ["research"])
@@ -286,10 +288,21 @@ class GateRule(TmpCase):
         self.assertEqual(self.dry(only="hero_gate").run()["status"], "ok")
         r3 = self.dry(only="feedback")
         self.assertEqual(r3.run()["status"], "ok")
+        # text edited after the gates: their rows are stale, so the runner re-runs them (in order) before the model review
         with open(os.path.join(self.pkg, "article-v1.md"), "a") as fh:
             fh.write("edited after the gate\n")
+        _, new_hash = bodies.current_article(self.pkg)
         r4 = self.dry(only="feedback")
-        self.assertEqual(r4.run()["status"], "failed")
+        self.assertEqual(r4.run()["status"], "ok")
+        rows = log_rows(self.pkg)
+        regated = [x["stage"] for x in rows if x.get("article_hash") == new_hash and x["stage"] in ("pre_review_gate", "hero_gate")]
+        self.assertEqual(regated, ["pre_review_gate", "hero_gate"])
+        # an edit the gate rejects is still refused: the automatic re-run does not pass a failing text
+        with open(os.path.join(self.pkg, "article-v1.md"), "a") as fh:
+            fh.write("[[FAIL]]\n")
+        r5 = self.dry(only="feedback")
+        self.assertEqual(r5.run()["status"], "failed")
+        self.assertIn("review_blocked_by_gate", log_rows(self.pkg)[-1]["reason"])
 
     def test_cap_survives_a_new_runner_instance(self):
         fail = LONG + "[[FAIL]]\n"
@@ -504,7 +517,7 @@ class LogAndDryRun(TmpCase):
             else:
                 self.assertEqual(set(x["usage"]), {"input", "output", "cache_read", "cache_creation"})
         ran = {x["stage"] for x in rows}
-        self.assertEqual(ran, {"pick", "intake", "research", "research_gate", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
+        self.assertEqual(ran, {"preflight", "pick", "intake", "research", "research_gate", "hero_brief", "strategy_brief", "write_v1", "pre_review_gate",
                                "rubric_before", "feedback", "revise", "links_retained", "judge", "pairwise_ab", "pairwise_ba",
                                "judge_round", "hero_image", "hero_gate", "verify_score", "package_gate"})
         model_rows = [x for x in rows if x["stage"] in ("write_v1", "judge", "verify_score")]
@@ -532,12 +545,12 @@ class LogAndDryRun(TmpCase):
         self.assertGreaterEqual(PARSE(rows["judge"]["start"]), PARSE(rows["hero_gate"]["end"]) - 0.001)
 
     def test_real_mode_unfilled_stage_fails_not_configured(self):
-        g = {"stages": {"verify_score": stage(), "package_gate": stage(["verify_score"])}}
+        g = {"stages": {"unfilled": stage(), "package_gate": stage(["unfilled"])}}
         r = runner.Runner(self.pkg, graph=g)
         summary = r.run()
         self.assertEqual(summary["status"], "failed")
         row = log_rows(self.pkg)[0]
-        self.assertEqual((row["stage"], row["status"], row["reason"]), ("verify_score", "failed", "not_configured"))
+        self.assertEqual((row["stage"], row["status"], row["reason"]), ("unfilled", "failed", "not_configured"))
         self.assertNotIn("package_gate", [x["stage"] for x in log_rows(self.pkg)])
 
     def test_cli_dry_run_and_shadow_root_guard(self):
