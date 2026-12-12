@@ -93,6 +93,21 @@ class AllProvidersFailed(ModelError):
     reason = "AllProvidersFailed"
 
 
+class GatewayTransport(ProviderFailed):
+    """One Hermes call died because the Hermes gateway could not be reached (retried by run_exec_retrying)."""
+    reason = "gateway_transport"
+
+
+class GatewayUnreachable(ProviderFailed):
+    """The Hermes gateway stayed unreachable for every allowed attempt, or the stage deadline left no room to wait."""
+
+    def __init__(self, message="", provider=None, stderr="", exit_code=None, attempts=0, extra=None):
+        ProviderFailed.__init__(self, message, provider, stderr, exit_code)
+        self.attempts = attempts
+        self.reason = "hermes_gateway_unreachable_after_%d_attempts" % attempts
+        self.extra = extra
+
+
 def load_json(path):
     with open(path) as fh:
         return json.load(fh)
@@ -130,6 +145,43 @@ def classify(stderr="", stdout="", structured="", patterns=None):
                 return cls
         if structured and any(rx.search(structured) for rx in patterns[name]["structured"]):
             return cls
+    return None
+
+
+# ---------------------------------------------------------------- hermes gateway transport failures
+# One table decides what counts as a gateway transport failure. A failure is transport only when the call exited
+# non-zero AND a line of stderr (or of a short stdout) matches. Seen on the mini 2026-12-11 (proof run 5, the gateway
+# process restarted mid-run): exit 1, stderr `Error: Gateway inaccessible: incomplete_control_response`.
+# Anything else (model timeout, empty reply, schema failure, other exits) is not transport and is never retried.
+# A refused or reset connection counts only on a line that also names the gateway or its local address: a reset by an
+# upstream model provider is not a gateway drop.
+GATEWAY_CONTEXT = r"(?:\bgateway\b|127\.0\.0\.1|\blocalhost\b|\[::1\])"
+GATEWAY_TRANSPORT_PATTERNS = (
+    ("gateway_inaccessible", re.compile(r"\bGateway inaccessible\b", re.I)),
+    ("connection_refused", re.compile(GATEWAY_CONTEXT + r".*(?:\bconnection refused\b|\bECONNREFUSED\b)|"
+                                      r"(?:\bconnection refused\b|\bECONNREFUSED\b).*" + GATEWAY_CONTEXT, re.I)),
+    ("connection_reset", re.compile(GATEWAY_CONTEXT + r".*(?:\bconnection reset\b|\bECONNRESET\b)|"
+                                    r"(?:\bconnection reset\b|\bECONNRESET\b).*" + GATEWAY_CONTEXT, re.I)),
+    ("gateway_unreachable", re.compile(r"\bgateway\b.{0,40}\b(?:unreachable|not reachable|unavailable|not running)\b", re.I)),
+)
+GATEWAY_RETRY_WAITS = (20, 60)  # seconds before retry 1 and retry 2: at most 3 attempts in all
+GATEWAY_MIN_ATTEMPT_S = 10  # a retry needs this much budget left after its wait, or the call fails now
+_sleep = time.sleep  # tests replace this and the waits so they never sleep
+
+
+def is_hermes(provider):
+    cmd = provider.get("cmd") or []
+    return provider.get("kind") == "exec" and bool(cmd) and os.path.basename(str(cmd[0])) == "hermes"
+
+
+def gateway_transport_reason(rc, stderr=""):
+    """Name of the matching transport pattern, or None. rc 0 is never transport. stderr only, never stdout."""
+    if rc in (0, None):
+        return None
+    lines = [l.strip() for l in (stderr or "").splitlines()]
+    for name, rx in GATEWAY_TRANSPORT_PATTERNS:
+        if any(l and len(l) <= 400 and rx.search(l) for l in lines):
+            return name
     return None
 
 
@@ -422,7 +474,13 @@ def run_exec(provider, prompt, timeout, env, cwd, patterns):
         except OSError as ex:
             raise ProviderUnavailable("cannot run %s: %s" % (argv[0], ex), provider["name"], str(ex), 127)
         if rc != 0:
-            raise _fail(provider, rc, out, err, patterns)
+            fail = _fail(provider, rc, out, err, patterns)
+            if is_hermes(provider) and type(fail) is ProviderFailed:  # quota and auth keep their own handling
+                which = gateway_transport_reason(rc, err)
+                if which:
+                    fail = GatewayTransport(str(fail), provider["name"], err, rc)
+                    fail.pattern = which
+            raise fail
         # exit 0 can still be an error message as the whole output
         cls = classify(err, out, "", patterns)
         if cls:
@@ -437,6 +495,35 @@ def run_exec(provider, prompt, timeout, env, cwd, patterns):
         return out.strip(), usage, reason, rc, err, reported
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_exec_retrying(provider, prompt, deadline, env, cwd, patterns, record=None):
+    """run_exec, plus a bounded retry of Hermes gateway transport failures only.
+
+    deadline is a time.monotonic() value. After a transport failure it waits GATEWAY_RETRY_WAITS[n] and tries again, at
+    most len(GATEWAY_RETRY_WAITS) more times, and never waits past the deadline: when the remaining budget is not larger
+    than the wait it fails now. record(ex, attempt, wait_s) is called before each wait and record(None, next_attempt, 0) after it. Every other outcome, including
+    a model timeout, is exactly run_exec's."""
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return run_exec(provider, prompt, deadline - time.monotonic(), env, cwd, patterns)
+        except GatewayTransport as ex:
+            waits = GATEWAY_RETRY_WAITS
+            wait = waits[attempt - 1] if attempt <= len(waits) else None
+            if wait is None or deadline - time.monotonic() <= wait + GATEWAY_MIN_ATTEMPT_S:
+                why = "retries exhausted" if wait is None else "stage deadline leaves no room for the %ss wait plus a %ss attempt" % (wait, GATEWAY_MIN_ATTEMPT_S)
+                raise GatewayUnreachable("hermes gateway unreachable after %d attempt(s), %s; last: %s" % (attempt, why, ex),
+                                         provider["name"], ex.stderr, ex.exit_code, attempts=attempt,
+                                         extra={"gateway_retry": {"attempt": attempt, "reason": "gateway_transport",
+                                                                  "pattern": getattr(ex, "pattern", None), "wait_s": 0,
+                                                                  "gave_up": why}})
+            if record:
+                record(ex, attempt, wait)
+            _sleep(wait)
+            if record:
+                record(None, attempt + 1, 0)
 
 
 def run_fake(provider, prompt, timeout, fake_text):
@@ -470,13 +557,16 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
     last = None
     for p in plist:
         t0, w0 = time.monotonic(), time.time()
-        row = {"provider": ("fake/" if fake else "") + p["name"], "model": p.get("model"), "family": p.get("family"),
-               "billing": "fake" if fake else p.get("billing"), "start": now_iso(w0),
-               "requested_provider": "claude" if p.get("kind") == "claude_cli" else p.get("expect_provider"),
-               "requested_model": p.get("model"), "reported_provider": None, "reported_model": None,
-               "provider_verified": None, "cost_usd_est": None,
-               "route_kind": "fallback" if p.get("billing") == "api_backup" else "primary",
-               "usage": None, "usage_reason": None, "exit_code": None, "stderr": "", "reason": None}
+        def new_row():
+            return {"provider": ("fake/" if fake else "") + p["name"], "model": p.get("model"), "family": p.get("family"),
+                   "billing": "fake" if fake else p.get("billing"), "start": now_iso(w0),
+                   "requested_provider": "claude" if p.get("kind") == "claude_cli" else p.get("expect_provider"),
+                   "requested_model": p.get("model"), "reported_provider": None, "reported_model": None,
+                   "provider_verified": None, "cost_usd_est": None,
+                   "route_kind": "fallback" if p.get("billing") == "api_backup" else "primary",
+                   "usage": None, "usage_reason": None, "exit_code": None, "stderr": "", "reason": None}
+
+        row = new_row()
 
         def finish(status, **kw):
             kw = {k: (redact(v) if isinstance(v, str) else v) for k, v in kw.items()}
@@ -487,6 +577,17 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
             attempts.append(row)
             if on_attempt:
                 on_attempt(row)
+
+        def record_retry(ex, n, wait):
+            """A transport failure that will be retried: its own failed row (no usage, so nothing is counted twice)."""
+            nonlocal row, t0, w0
+            if ex is None:  # the wait is over: the next attempt's clock starts now
+                t0, w0 = time.monotonic(), time.time()
+                row = new_row()
+                return
+            finish("failed", reason="gateway_transport", exit_code=ex.exit_code, stderr=ex.stderr or str(ex), error=str(ex),
+                   extra={"gateway_retry": {"attempt": n, "of": len(GATEWAY_RETRY_WAITS) + 1, "reason": "gateway_transport",
+                                            "pattern": getattr(ex, "pattern", None), "wait_s": wait}})
 
         try:
             remaining = deadline - time.monotonic()
@@ -499,7 +600,8 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
                 if p["kind"] == "claude_cli":
                     text, usage, ureason, rc, err, reported = run_claude_cli(p, prompt, remaining, env, cwd, patterns)
                 elif p["kind"] == "exec":
-                    text, usage, ureason, rc, err, reported = run_exec(p, prompt, remaining, env, cwd, patterns)
+                    text, usage, ureason, rc, err, reported = run_exec_retrying(p, prompt, deadline, env, cwd, patterns,
+                                                                                record=record_retry)
                 else:
                     raise ProviderFailed("unknown provider kind %s" % p.get("kind"), p["name"])
                 if reported is not None:
@@ -516,7 +618,8 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
             finish("timeout", reason="Timeout", exit_code=124, stderr=ex.stderr or str(ex), error=str(ex))
             raise
         except ModelError as ex:
-            finish("failed", reason=ex.reason, exit_code=ex.exit_code, stderr=ex.stderr or str(ex), error=str(ex))
+            finish("failed", reason=ex.reason, exit_code=ex.exit_code, stderr=ex.stderr or str(ex), error=str(ex),
+                   **({"extra": ex.extra} if getattr(ex, "extra", None) else {}))
             raise
         finish("fallback_used" if failed_before else "ok", usage=usage, usage_reason=ureason, exit_code=rc,
                stderr=err or "")
