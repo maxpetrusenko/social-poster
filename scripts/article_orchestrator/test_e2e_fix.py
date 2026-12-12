@@ -918,6 +918,15 @@ class TitleRecord(VerifyHelpers, RoundCase):
         self.assertEqual(r.run()["status"], "failed")
         self.assertIn("title_changed_after_lock", self.rows("title_gate")[-1]["reason"])
 
+    def test_a_revised_subtitle_is_allowed_and_recorded(self):
+        self.assertEqual(self.make_v().run()["status"], "ok")
+        with open(os.path.join(self.pkg, "article-v1.md"), "w") as fh:
+            fh.write(ARTICLE.replace("Fares rose in the north", "An older subtitle"))
+        self.assertEqual(self.make_v(only="title_gate").run()["status"], "ok")
+        g = self.record()["titleGate"]
+        self.assertTrue(g["subtitleRevised"])
+        self.assertIn("subtitle revised", [c for c in g["checks"] if c["id"] == "title_lock_held"][0]["detail"])
+
     def test_fewer_than_ten_candidates_or_a_missing_score_fails_typed(self):
         put_file(os.path.join(self.pkg, "brief.yaml"), "title_candidates:\n  - title: \"A\"\n    subtitle: \"B\"\n")
         self.assertEqual(self.make_v().run()["status"], "failed")

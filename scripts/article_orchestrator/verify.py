@@ -337,7 +337,7 @@ def title_record(ctx):
     """evals/title-vN.json for the final article, the record the exporter's title gate reads. The title is locked after
     strategy_brief, so the pair scored is the article's own H1 and H3, scored together with the brief's candidates by a verifier
     route that never wrote, revised or gave feedback on the text. Deterministic checks (recorded, and a failure stops the stage):
-    the H1 and H3 equal what the first draft had (the lock held), the brief holds at least 10 candidates, every pair got a
+    the H1 equals the first draft's (the lock held; the subtitle may be revised by feedback), the brief holds at least 10 candidates, every pair got a
     score, and the record is bound to the sha256 of the final article. The 9.2 minimum is the exporter's decision."""
     r = ctx.runner
     name, h = bodies.current_article(ctx.pkg)
@@ -349,9 +349,10 @@ def title_record(ctx):
     if not title or not subtitle:
         return {"ok": False, "reason": "title_record_no_h1_or_h3: the article has no `# title` and `### subtitle`"}
     first = bodies.read(ctx, "article-v1.md")
-    lock_held = (rounds.title_of(first) == title and subtitle_of(first) == subtitle) if first else None
+    lock_held = (rounds.title_of(first) == title) if first else None  # the lock is the H1; feedback may still revise the subtitle
     if lock_held is False:
-        return {"ok": False, "reason": "title_changed_after_lock: the H1 or H3 differs from article-v1.md"}
+        return {"ok": False, "reason": "title_changed_after_lock: the H1 differs from article-v1.md"}
+    subtitle_revised = bool(first) and subtitle_of(first) != subtitle
     cands = brief_title_candidates(bodies.read(ctx, "brief.yaml"))
     if len(cands) < TITLE_MIN_CANDIDATES:
         return {"ok": False, "reason": "title_candidates_below_%d: brief.yaml holds %d" % (TITLE_MIN_CANDIDATES, len(cands))}
@@ -381,7 +382,7 @@ def title_record(ctx):
         raise VerifierOutage("no verifier route gave valid title scores: " + rounds._failure_text(skipped)[:300])
     rows = [{"title": t, "subtitle": st, "titleScore": scores[i][0], "subtitleScore": scores[i][1]} for i, (t, st) in enumerate(cands)]
     sel = {"title": title, "subtitle": subtitle, "titleScore": scores[len(cands)][0], "subtitleScore": scores[len(cands)][1]}
-    checks = [{"id": "title_lock_held", "ok": lock_held is not False, "detail": "H1 and H3 equal article-v1.md" if lock_held else "no article-v1.md to compare"},
+    checks = [{"id": "title_lock_held", "ok": lock_held is not False, "detail": ("H1 equals article-v1.md; subtitle %s" % ("revised by the feedback round" if subtitle_revised else "unchanged")) if lock_held else "no article-v1.md to compare"},
               {"id": "candidates_at_least_10", "ok": len(rows) >= TITLE_MIN_CANDIDATES, "detail": "%d candidates" % len(rows)},
               {"id": "all_pairs_scored", "ok": True, "detail": "%d pairs" % len(items)},
               {"id": "bound_to_article_hash", "ok": True, "detail": h}]
@@ -390,7 +391,7 @@ def title_record(ctx):
     rec = {"articleFile": name, "articleHash": h, "version": ver,
            "titleGate": {"candidateCount": len(rows), "candidates": rows, "selected": sel, "chosenTitleScore": sel["titleScore"],
                          "chosenSubtitleScore": sel["subtitleScore"], "minimumScore": TITLE_MIN_SCORE, "meetsMinimum": meets,
-                         "scale": "clickability, 1 to 10, scored by a verifier route", "titleLocked": True, "checks": checks},
+                         "scale": "clickability, 1 to 10, scored by a verifier route", "titleLocked": True, "subtitleRevised": subtitle_revised, "checks": checks},
            "scorer": route, "scorerIndependent": bool(r.dry_run or route["family"] not in excluded),
            "source": "brief.yaml title_candidates plus the article's own title and subtitle",
            "note": "The title is locked after strategy_brief; the candidates are the brief's, not new ones.", "createdAt": model_call.now_iso()}
