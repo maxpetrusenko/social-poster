@@ -22,14 +22,45 @@ SCRIPTS = os.path.dirname(HERE)
 REPO = os.path.dirname(SCRIPTS)
 sys.path.insert(0, SCRIPTS)
 
-from article_orchestrator import bodies, hero, model_call, runner  # noqa: E402
+from article_orchestrator import bodies, hero, model_call, preflight, runner  # noqa: E402
+
+REAL_PREFLIGHT_CHECK = preflight.check  # tests of the preflight stage itself put this back
 
 PARSE = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").timestamp()  # noqa: E731
 FORBIDDEN = model_call.FORBIDDEN_ENV + model_call.DEEPSEEK_ENV
 
 
+def _host_ok_check(runner, cfg=None, locate=None):
+    return {"ok": True, "dryRun": False, "tools": {}, "problems": [], "warnings": [], "stages": sorted(runner.stages)}
+
+
+class _CleanEnv(object):
+    """The environment without credentials, and a preflight that passes: a unit test must not depend on which tools the host
+    has (hermes, yt-dlp, post-media). The preflight tests restore the real check."""
+
+    def __init__(self):
+        self.env = mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in FORBIDDEN}, clear=True)
+        self.pf = mock.patch.object(preflight, "check", _host_ok_check)
+
+    def start(self):
+        self.env.start()
+        self.pf.start()
+
+    def stop(self):
+        self.pf.stop()
+        self.env.stop()
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+        return False
+
+
 def clean_env():
-    return mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in FORBIDDEN}, clear=True)
+    return _CleanEnv()
 
 
 def default_graph():
@@ -53,9 +84,11 @@ def put(path, text):
         fh.write(text)
 
 
-def log_rows(pkg):
+def log_rows(pkg, preflight=False):
+    """Rows of the stage log. A real (non-dry) run starts with a preflight row that tests of other stages do not look at."""
     with open(os.path.join(pkg, "evals", "stage-log.jsonl")) as fh:
-        return [json.loads(l) for l in fh if l.strip()]
+        rows = [json.loads(l) for l in fh if l.strip()]
+    return rows if preflight else [r for r in rows if r.get("stage") != "preflight"]
 
 
 def seed_inputs(pkg, graph=None, **kw):
@@ -504,7 +537,7 @@ class LogAndDryRun(TmpCase):
         summary = r.run()
         self.assertEqual(summary["status"], "ok", summary)
         self.assertEqual(summary["disabled"], ["preview"])
-        rows = log_rows(self.pkg)
+        rows = log_rows(self.pkg, preflight=True)
         required = {"stage", "attempt", "start", "end", "seconds", "status", "provider", "model", "family", "usage",
                     "usage_reason", "exit_code", "stderr_tail_path"}
         for x in rows:

@@ -13,6 +13,7 @@ Standard library only, Python 3.9.
 import datetime
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -134,6 +135,10 @@ def normalize_metadata(raw, video_id):
 
 # ---------------------------------------------------------------- locate (read-only) and fetch
 
+log = logging.getLogger(__name__)
+LOCATE_SKIPPED = []  # malformed packages the last locate() calls skipped, with the reason
+
+
 def locate(video_id, roots):
     """(transcript text, metadata dict, package path) from an existing article package of this video id, or None.
     A package matches by the video id in its metadata (exact, case-sensitive), never by its directory name: a slug can
@@ -156,10 +161,15 @@ def locate(video_id, roots):
                     continue
                 try:
                     with open(mp) as fh:
-                        meta = normalize_metadata(json.load(fh), video_id)
+                        raw = json.load(fh)
+                    if not isinstance(raw, dict):
+                        raise ValueError("metadata.json is %s, not an object" % type(raw).__name__)
+                    meta = normalize_metadata(raw, video_id)
                     with open(tp) as fh:
                         text = fh.read()
-                except (OSError, ValueError):
+                except (OSError, ValueError, AttributeError, TypeError, KeyError) as ex:
+                    LOCATE_SKIPPED.append({"package": base, "reason": "%s: %s" % (type(ex).__name__, str(ex)[:120])})
+                    log.warning("intake locate: skipped malformed package %s (%s)", base, ex)
                     continue
                 if meta["id"] == video_id and text.strip():
                     return text, meta, base

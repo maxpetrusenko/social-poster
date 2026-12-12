@@ -601,7 +601,7 @@ def revise(ctx):
     if not name:
         return {"ok": False, "reason": "no_article_to_revise"}
     ver = _jload(ctx, "version.json") or {}
-    declared = ver.get("articleFile") if ver.get("writtenBy") != bodies.ORCHESTRATOR_META else None  # not the one this runner wrote
+    declared = ver.get("articleFile") if not bodies.owns_version_json(ctx.pkg) else None  # not the one this run wrote
     if declared:
         return {"ok": False, "reason": "revise_article_pinned_by_version_json: %s" % declared}
     fb = _jload(ctx, "evals/feedback-r%d.json" % n)

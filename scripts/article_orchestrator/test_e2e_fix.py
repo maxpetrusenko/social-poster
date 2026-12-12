@@ -21,7 +21,7 @@ REPO = os.path.dirname(SCRIPTS)
 sys.path.insert(0, SCRIPTS)
 
 from article_orchestrator import bodies, model_call, preflight, procutil, rounds, runner, tools, verify  # noqa: E402
-from article_orchestrator.test_orchestrator import TmpCase, clean_env, log_rows  # noqa: E402
+from article_orchestrator.test_orchestrator import REAL_PREFLIGHT_CHECK, TmpCase, clean_env, log_rows  # noqa: E402
 from article_orchestrator.test_rounds import ARTICLE, ROUND_GRAPH, RoundCase  # noqa: E402
 
 ALL_TOOLS = ("node", "python3", "ffprobe", "ffmpeg", "yt-dlp", "hermes", "claude", "post-media")
@@ -154,6 +154,9 @@ class PreflightTests(PreflightCase):
     def setUp(self):
         TmpCase.setUp(self)
         self.addCleanup(tools.configure, None)
+        p = mock.patch.object(preflight, "check", REAL_PREFLIGHT_CHECK)
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_a_host_with_everything_passes_and_reports_how_each_tool_was_found(self):
         cfg, env, icfg = self.fake_host()
@@ -217,7 +220,7 @@ class PreflightTests(PreflightCase):
             with mock.patch.object(model_call, "call_role", side_effect=AssertionError("a model was called")):
                 summary = r.run()
         self.assertEqual(summary["status"], "failed")
-        rows = log_rows(self.pkg)
+        rows = log_rows(self.pkg, preflight=True)
         self.assertEqual([x["stage"] for x in rows], ["preflight"])
         self.assertTrue(rows[0]["reason"].startswith("preflight_failed: "), rows[0]["reason"])
         self.assertIn("tool:node", rows[0]["reason"])
@@ -235,7 +238,7 @@ class PreflightTests(PreflightCase):
         self.assertEqual(r.run()["status"], "ok")
         r2 = self.dry(resume=True)
         self.assertEqual(r2.run()["status"], "ok")
-        pre = [x for x in log_rows(self.pkg) if x["stage"] == "preflight"]
+        pre = [x for x in log_rows(self.pkg, preflight=True) if x["stage"] == "preflight"]
         self.assertEqual([x["status"] for x in pre], ["ok", "ok"])  # the second run really ran it
 
 
@@ -648,9 +651,27 @@ class PackageMeta(VerifyHelpers, RoundCase):
         self.assertEqual(ver["writtenBy"], bodies.ORCHESTRATOR_META)
         self.assertEqual(ver["title"], "A Specific Title About Rail Fares")
         self.assertEqual(ver["subtitle"], "Fares rose in the north")
-        # the orchestrator's own version.json never pins an older article file
+        # a version.json that only claims writtenBy still pins its article file: the pin is lifted only for the file the
+        # package_gate row of this package's own stage log is bound to (sha256 of the bytes)
         shutil.copy(os.path.join(self.pkg, "article-v2.md"), os.path.join(self.pkg, "article-v3.md"))
+        self.assertEqual(bodies.current_article(self.pkg)[0], "article-v2.md")
+        self.assertFalse(bodies.owns_version_json(self.pkg))
+        with open(log, "a") as fh:
+            fh.write(json.dumps({"stage": "package_gate", "status": "ok", "extra": {"version_sha256": bodies.version_sha256(self.pkg)}}) + "\n")
+        self.assertTrue(bodies.owns_version_json(self.pkg))
         self.assertEqual(bodies.current_article(self.pkg)[0], "article-v3.md")
+        with open(os.path.join(self.pkg, "version.json"), "a") as fh:  # a hand edit breaks the binding
+            fh.write(" ")
+        self.assertFalse(bodies.owns_version_json(self.pkg))
+        self.assertEqual(bodies.current_article(self.pkg)[0], "article-v2.md")
+
+    def test_a_hand_written_version_json_keeps_the_revise_pin(self):
+        self.seed_writer("gemini")
+        os.makedirs(self.pkg, exist_ok=True)
+        with open(os.path.join(self.pkg, "version.json"), "w") as fh:
+            json.dump({"articleFile": "article-v1.md", "writtenBy": bodies.ORCHESTRATOR_META}, fh)
+        self.assertEqual(self.make_v().run()["status"], "failed")
+        self.assertIn("revise_article_pinned_by_version_json", [r for r in self.rows("revise")][-1]["reason"])
 
 
 class PreviewStage(TmpCase):
@@ -660,49 +681,157 @@ class PreviewStage(TmpCase):
         put_file(os.path.join(self.pkg, "article-v1.md"), art)
         h = bodies.sha256_bytes(art.encode())
         put_file(os.path.join(self.pkg, "evals", "gate-pass.json"), json.dumps({"ok": True, "articleFile": "article-v1.md", "articleHash": h}))
-        put_file(os.path.join(self.pkg, "version.json"), json.dumps({"slug": "demo-pkg", "articleFile": "article-v1.md", "title": "t",
-                                                                      "writtenBy": bodies.ORCHESTRATOR_META}))
+        put_file(os.path.join(self.pkg, "version.json"), json.dumps({"slug": "demo-pkg", "articleFile": "article-v1.md", "title": "t"}))
         put_file(os.path.join(self.pkg, "workflow.json"), json.dumps({"schemaVersion": 2}))
         return h
 
-    def test_no_site_root_builds_into_the_package_and_says_so(self):
-        h = self.package()
-        r = runner.Runner(self.pkg, shadow=True, only="preview")
-        self.assertEqual(r.run()["status"], "ok", open(os.path.join(self.pkg, "evals", "stage-log.jsonl")).read())
-        info = json.load(open(os.path.join(self.pkg, "evals", "preview.json")))
-        self.assertEqual(info["mode"], "package_local")
-        self.assertIn("no site root was configured", info["note"])
-        self.assertTrue(info["indexHtml"].startswith(os.path.realpath(self.pkg)) or info["indexHtml"].startswith(self.pkg))
-        self.assertTrue(os.path.isfile(info["indexHtml"]))
-        self.assertEqual(info["articleHash"], h)
-        self.assertTrue(info["reviewCopy"])
+    def argv_seen(self, r):
+        """Run the preview stage with the process runner recording the exporter's argv (the exporter itself still runs)."""
+        seen = []
+        real = procutil.run_group
 
-    def test_a_configured_site_root_is_passed_through(self):
+        def spy(argv, *a, **kw):
+            seen.append(list(argv))
+            return real(argv, *a, **kw)
+        with mock.patch.object(procutil, "run_group", spy):
+            summary = r.run()
+        return summary, [a for a in seen if any("export-medium-public-preview" in x for x in a)]
+
+    def test_a_normal_run_never_passes_allow_low_rating_and_records_the_exporters_refusal(self):
+        self.package()
+        r = runner.Runner(self.pkg, shadow=True, only="preview")
+        summary, calls = self.argv_seen(r)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("--allow-low-rating", calls[0])
+        self.assertEqual(summary["status"], "complete_not_publishable", summary)
+        row = log_rows(self.pkg)[-1]
+        self.assertEqual(row["status"], "failed")
+        self.assertTrue(row["reason"].startswith("preview_refused:Refusing to export"), row["reason"])
+        self.assertTrue(summary["not_publishable"].startswith("preview_refused:"))
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "evals", "preview.json")))  # nothing was built
+
+    def test_shadow_mode_is_the_only_path_with_the_flag_and_builds_a_stamped_package_local_copy(self):
+        h = self.package()
+        r = runner.Runner(self.pkg, shadow=True, only="preview", shadow_preview=True)
+        summary, calls = self.argv_seen(r)
+        self.assertEqual(summary["status"], "ok", summary)
+        self.assertIn("--allow-low-rating", calls[0])
+        info = json.load(open(os.path.join(self.pkg, "evals", "preview.json")))
+        self.assertEqual((info["mode"], info["shadow"], info["publishable"]), ("package_local", True, False))
+        self.assertIn("not publishable", info["note"])
+        self.assertTrue(os.path.isfile(info["indexHtml"]))
+        self.assertTrue(os.path.isfile(os.path.join(info["outputDir"], "SHADOW-NOT-PUBLISHABLE.txt")))
+        self.assertEqual(info["articleHash"], h)
+        row = log_rows(self.pkg)[-1]
+        self.assertEqual((row["extra"]["shadow"], row["extra"]["publishable"]), (True, False))
+
+    def test_a_configured_safe_site_root_is_used_in_shadow_mode(self):
         self.package()
         site = os.path.join(self.root, "site")
-        r = runner.Runner(self.pkg, shadow=True, only="preview", site_root=site)
+        r = runner.Runner(self.pkg, shadow=True, only="preview", shadow_preview=True, site_root=site)
         self.assertEqual(r.run()["status"], "ok")
         info = json.load(open(os.path.join(self.pkg, "evals", "preview.json")))
         self.assertEqual((info["mode"], info["siteRoot"]), ("configured", site))
         self.assertTrue(os.path.isfile(os.path.join(site, "public", "medium", "demo-pkg", "index.html")))
 
-    def test_a_site_root_inside_the_checkout_or_the_live_workspace_is_refused(self):
+    def test_shadow_with_the_live_site_root_or_a_checkout_is_refused_by_real_path(self):
         self.package()
-        bads = (os.path.join(REPO, "somewhere"), os.path.join(REPO, "data", "article-workspace", "x"),
-                os.path.expanduser("~/Desktop/Projects/social-poster/public"))
+        link = os.path.join(self.root, "alias-to-repo")
+        os.symlink(REPO, link)
+        bads = (bodies.LIVE_SITE_ROOT, os.path.join(bodies.LIVE_SITE_ROOT, "public"), os.path.join(REPO, "somewhere"),
+                os.path.join(REPO, "data", "article-workspace", "x"), os.path.expanduser("~/Desktop/Projects/social-poster/public"),
+                os.path.join(link, "via-symlink"))
         existed = {b: os.path.exists(b) for b in bads}
         for bad in bads:
-            r = runner.Runner(self.pkg, shadow=True, only="preview", site_root=bad)
-            self.assertEqual(r.run()["status"], "failed", bad)
-            self.assertIn("site_root_inside_checkout", log_rows(self.pkg)[-1]["reason"])
-            self.assertEqual(os.path.exists(bad), existed[bad])
+            for kw in ({"shadow_preview": True}, {}):
+                r = runner.Runner(self.pkg, shadow=True, only="preview", site_root=bad, **kw)
+                self.assertEqual(r.run()["status"], "failed", bad)
+                self.assertIn("preview_site_root_refused: site_root_inside_checkout", log_rows(self.pkg)[-1]["reason"])
+                self.assertEqual(os.path.exists(bad), existed[bad])
 
-    def test_the_preview_is_refused_without_a_passing_package_gate(self):
+    def test_a_missing_package_gate_result_is_also_a_typed_refusal(self):
         self.package()
         os.remove(os.path.join(self.pkg, "evals", "gate-pass.json"))
-        r = runner.Runner(self.pkg, shadow=True, only="preview")
-        self.assertEqual(r.run()["status"], "failed")
-        self.assertIn("preview_exit_1", log_rows(self.pkg)[-1]["reason"])
+        r = runner.Runner(self.pkg, shadow=True, only="preview", shadow_preview=True)
+        self.assertEqual(r.run()["status"], "complete_not_publishable")
+        self.assertIn("preview_refused:", log_rows(self.pkg)[-1]["reason"])
+
+    def test_the_flag_exists_on_the_cli_and_is_off_by_default(self):
+        res = subprocess.run([sys.executable, os.path.join(SCRIPTS, "run-article-orchestrator.py"), "--help"], capture_output=True, text=True)
+        self.assertIn("--shadow ", res.stdout.replace("\n", " ") + " ")
+        self.assertFalse(runner.Runner(self.pkg, dry_run=True, shadow=True).shadow_preview)
+
+
+class EntryPaths(TmpCase):
+    """Preflight runs in every real entry path; the freshness loop is bounded; intake skips malformed packages."""
+
+    def failing_check(self):
+        return mock.patch.object(preflight, "check", lambda r, cfg=None, locate=None: {
+            "ok": False, "dryRun": False, "tools": {}, "warnings": [], "stages": [],
+            "problems": [{"id": "tool:node", "kind": "tool", "stages": ["pick"], "detail": "x", "tried": []}]})
+
+    def test_only_resume_and_a_custom_graph_all_run_preflight_first(self):
+        with self.failing_check():
+            for kw in ({"only": "strategy_brief"}, {"only": "judge"}, {"resume": True}, {}):
+                shutil.rmtree(os.path.join(self.pkg, "evals"), True)
+                r = runner.Runner(self.pkg, shadow=True, **kw)
+                self.assertEqual(r.run()["status"], "failed", kw)
+                self.assertEqual([x["stage"] for x in log_rows(self.pkg, preflight=True)], ["preflight"], kw)
+            # a graph file without a preflight stage cannot take it out
+            g = {"version": 1, "stages": {"only_stage": {"needs": [], "timeout_s": 5, "kind": "code", "outputs": [], "fallback": None,
+                                                         "on_timeout": "fail"}}}
+            shutil.rmtree(os.path.join(self.pkg, "evals"), True)
+            r = runner.Runner(self.pkg, graph=g, shadow=True, body_overrides={"only_stage": lambda ctx: {}})
+            self.assertEqual(r.run()["status"], "failed")
+            self.assertEqual([x["stage"] for x in log_rows(self.pkg, preflight=True)], ["preflight"])
+
+    def test_a_dry_run_with_only_records_why_preflight_was_skipped(self):
+        r = self.dry(only="strategy_brief")
+        summary = r.run()
+        self.assertIn("skipped: dry run", summary["preflight_note"])
+
+    def test_locate_skips_a_malformed_package_and_says_why(self):
+        from article_orchestrator import intake
+        root = os.path.join(self.root, "articles")
+        for name, payload in (("a-list", "[1, 2]"), ("b-null", "null"), ("c-text", "not json"), ("d-good", None)):
+            base = os.path.join(root, name)
+            put_file(os.path.join(base, "sources", "youtube", "transcript.md"), "hello words " * 30)
+            put_file(os.path.join(base, "sources", "youtube", "metadata.json"),
+                     payload if payload is not None else json.dumps({"id": "KSRsR7eSu7A", "title": "t", "duration": 100}))
+        del intake.LOCATE_SKIPPED[:]
+        found = intake.locate("KSRsR7eSu7A", [root])
+        self.assertEqual(os.path.basename(found[2]), "d-good")
+        skipped = {os.path.basename(x["package"]): x["reason"] for x in intake.LOCATE_SKIPPED}
+        self.assertTrue({"a-list", "b-null"} <= set(skipped), skipped)
+        self.assertIn("not an object", skipped["a-list"])
+
+
+class FreshnessLoop(VerifyHelpers, RoundCase):
+    def test_gate_fix_that_fires_inside_the_freshness_loop_leaves_every_gate_fresh(self):
+        self.seed_writer("gemini")
+        self.assertEqual(self.make_v().run()["status"], "ok")
+        # a hand edit that breaks the pre-review gate: freshness re-runs it, gate_fix repairs it (new text), so links_retained
+        # goes stale inside the loop and must be re-run in the next pass instead of the run being refused
+        with open(os.path.join(self.pkg, "article-v2.md"), "a") as fh:
+            fh.write("\n[[FAIL]]\n")
+        r = self.make_v(only="judge", resume=True)
+        r.body_overrides["pre_review_gate"] = bodies.dry_gate
+        self.assertEqual(r.run()["status"], "ok", self.rows("judge")[-1:])
+        _, h = bodies.current_article(self.pkg)
+        links = [x for x in log_rows(self.pkg) if x["stage"] == "links_retained" and x["article_hash"] == h]
+        self.assertTrue(links and links[-1]["status"] == "ok")
+        self.assertEqual(len([x for x in log_rows(self.pkg) if x["stage"] == "gate_fix" and x["status"] in ("ok", "fallback_used")]), 1)
+
+    def test_a_gate_that_never_settles_fails_with_a_typed_reason(self):
+        self.seed_writer("gemini")
+        self.assertEqual(self.make_v().run()["status"], "ok")
+        r = self.make_v(only="judge")
+        calls = []
+        r.stale_gates = lambda sid: ["links_retained"]  # never fresh
+        r.run_with_repair = lambda gid: calls.append(gid) or {"status": "ok"}
+        res = r.ensure_fresh_gates("judge")
+        self.assertIn("gates_not_stable_after_%d_passes" % runner.FRESH_PASSES, res["reason"])
+        self.assertEqual(len(calls), runner.FRESH_PASSES)
 
 
 class TokenCost(unittest.TestCase):

@@ -40,6 +40,38 @@ def sha256_bytes(b):
 ARTICLE_RE = re.compile(r"^article(?:-(medium))?-v(\d+)(?:-(packaged))?\.md$")
 
 
+def version_sha256(pkg_dir):
+    try:
+        with open(os.path.join(pkg_dir, "version.json"), "rb") as fh:
+            return sha256_bytes(fh.read())
+    except OSError:
+        return ""
+
+
+def owns_version_json(pkg_dir):
+    """True only when the version.json on disk is the one this orchestrator wrote for this package: it says writtenBy
+    article_orchestrator AND the package's own stage log holds an ok write_v1 row and a package_gate row whose
+    extra.version_sha256 is the sha256 of that exact file. A hand-written or edited version.json (the field is
+    self-declared) fails the hash and keeps its pin."""
+    sha = version_sha256(pkg_dir)
+    try:
+        with open(os.path.join(pkg_dir, "version.json")) as fh:
+            if (json.load(fh) or {}).get("writtenBy") != ORCHESTRATOR_META:
+                return False
+        rows = []
+        with open(os.path.join(pkg_dir, "evals", "stage-log.jsonl")) as fh:
+            for line in fh:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+    except (OSError, ValueError, AttributeError):
+        return False
+    wrote = any(r.get("stage") == "write_v1" and r.get("status") in ("ok", "fallback_used") for r in rows)
+    bound = any(r.get("stage") == "package_gate" and (r.get("extra") or {}).get("version_sha256") == sha for r in rows)
+    return bool(sha and wrote and bound)
+
+
 def current_article(pkg_dir):
     """(file name, sha256) of the file the gate treats as the article, same ranking as latestArticleFile."""
     try:
@@ -50,7 +82,7 @@ def current_article(pkg_dir):
     try:
         with open(os.path.join(pkg_dir, "version.json")) as fh:
             ver = json.load(fh) or {}
-        if ver.get("writtenBy") != ORCHESTRATOR_META:  # the orchestrator's own version.json never pins an older file
+        if not owns_version_json(pkg_dir):  # only the orchestrator's own, hash-bound version.json is exempt from the pin
             declared = ver.get("articleFile") or ""
     except Exception:
         pass
@@ -278,7 +310,10 @@ def package_gate(ctx):
     if "hero_image" in ctx.runner.stages or "hero_gate" in ctx.runner.stages:
         # a graph with a hero stage always needs the sidecar, and the stage log ties its provider and image to hero_image
         extra = ["--require-hero", "--stage-log", ctx.runner.log_path]
-    return _node_gate(ctx, extra, "evals/gate-pass.json")
+    res = _node_gate(ctx, extra, "evals/gate-pass.json")
+    if isinstance(res, dict):
+        res.setdefault("extra", {})["version_sha256"] = version_sha256(ctx.pkg)  # binds the version.json this run wrote
+    return res
 
 
 def _inside(path, root):
@@ -286,34 +321,57 @@ def _inside(path, root):
     return path == root or path.startswith(root + os.sep)
 
 
+LIVE_SITE_ROOT = "/Users/maxpetrusenko/Desktop/Projects/maxpetrusenko.com/nextjs"  # the exporter's own DEFAULT_SITE_ROOT
+NOT_PUBLISHABLE_PREFIX = "preview_refused:"
+
+
 def preview_site_root(ctx):
-    """(site root, mode). A configured --site-root, or <package>/preview-site when none is configured. A root inside this
-    checkout, the live article workspace or the social-poster checkout of the mini is refused: a shadow run never writes there."""
+    """(site root, mode). A configured --site-root, or <package>/preview-site when none is configured. A configured root that
+    is, or sits inside (real paths), this checkout, the live article workspace, the social-poster checkout of the mini or the
+    live site root is refused in a shadow run and in --shadow preview mode: those runs never write there."""
     r = ctx.runner
     if r.site_root:
         site, mode = os.path.abspath(os.path.expanduser(r.site_root)), "configured"
     else:
         site, mode = ctx.path("preview-site"), "package_local"
     forbidden = [r.repo_root, os.environ.get("ARTICLE_WORKSPACE_DIR") or os.path.join(r.repo_root, "data", "article-workspace"),
-                 os.path.expanduser("~/Desktop/Projects/social-poster")]
-    if mode == "configured" and any(_inside(site, f) for f in forbidden if f):
+                 os.path.expanduser("~/Desktop/Projects/social-poster"), LIVE_SITE_ROOT, os.environ.get("SITE_ROOT")]
+    if mode == "configured" and (r.shadow or r.shadow_preview) and any(_inside(site, f) for f in forbidden if f):
         return None, "site_root_inside_checkout"
     return site, mode
 
 
+def _exporter_reason(err, out):
+    """First line of what the exporter said when it refused (its own message, e.g. 'Refusing to export preview for ...: exact
+    rating gate failed. Need 9.5/10 with no blockers, got 5.')."""
+    for text in (err, out):
+        for line in str(text or "").splitlines():
+            if line.strip():
+                return line.strip()[:400]
+    return ""
+
+
 def preview(ctx):
-    """Builds the public preview of the package with export-medium-public-preview.mjs. The package gate must have passed for
-    these bytes (the script refuses otherwise). It is a review copy: --allow-low-rating skips the title-vN, prepublish-vN and
-    the 9.5 rating gates of the older flow, which this flow does not produce; the package gate and its hash-bound rating
-    record still apply. Output goes under <site root>/public/medium/<slug>/ and is reported in evals/preview.json."""
+    """Builds the public preview of the package with export-medium-public-preview.mjs, whose own checks decide: gate-pass.json
+    for these bytes, the title and prepublish gates and the exact rating gate (9.5/10, no blockers). A normal run never passes
+    --allow-low-rating. When the exporter refuses, the stage records its reason as the typed outcome `preview_refused:<reason>`
+    and the run ends complete_not_publishable. Only the explicit shadow mode (--shadow) passes --allow-low-rating; it is a review
+    copy, stamped not publishable in evals/preview.json, the stage row and a marker file in the output."""
     site, mode = preview_site_root(ctx)
     if site is None:
-        return {"ok": False, "reason": "preview_refused: " + mode}
+        return {"ok": False, "reason": "preview_site_root_refused: " + mode}
+    shadow = bool(ctx.runner.shadow_preview)
     os.makedirs(site, exist_ok=True)
     argv = [node_exe(), os.path.join(REPO, "scripts/export-medium-public-preview.mjs"), "--package", ctx.pkg,
-            "--site-root", site, "--public-base-url", "file://" + site, "--allow-low-rating"]
+            "--site-root", site, "--public-base-url", "file://" + site]
+    if shadow:
+        argv.append("--allow-low-rating")
     rc, out, err = ctx.run(argv, cwd=REPO)
     if rc != 0:
+        said = _exporter_reason(err, out)
+        if said.startswith("Refusing to export"):
+            return {"ok": False, "reason": NOT_PUBLISHABLE_PREFIX + said, "exit_code": rc, "stderr": err,
+                    "extra": {"exporter_verdict": said, "allow_low_rating": shadow}}
         return {"ok": False, "reason": "preview_exit_%s" % rc, "exit_code": rc, "stderr": err}
     version = {}
     try:
@@ -328,11 +386,15 @@ def preview(ctx):
         return {"ok": False, "reason": "preview_wrote_no_index: " + index}
     name, h = current_article(ctx.pkg)
     info = {"mode": mode, "siteRoot": site, "outputDir": out_dir, "indexHtml": index, "slug": slug, "articleFile": name,
-            "articleHash": h, "allowLowRating": True, "reviewCopy": True,
+            "articleHash": h, "allowLowRating": shadow, "shadow": shadow, "publishable": not shadow,
             "note": ("built into the package-local preview-site: no site root was configured" if mode == "package_local"
                      else "built into the configured site root")}
+    if shadow:
+        info["note"] += "; SHADOW review copy: the exporter's title, prepublish and rating checks were skipped, not publishable"
+        with open(os.path.join(out_dir, "SHADOW-NOT-PUBLISHABLE.txt"), "w") as fh:
+            fh.write("Shadow review copy built with --allow-low-rating. Not publishable.\n")
     write(ctx, "evals/preview.json", json.dumps(info, indent=2) + "\n")
-    return {"exit_code": rc, "stderr": err, "extra": {"mode": mode, "index_html": index}}
+    return {"exit_code": rc, "stderr": err, "extra": {"mode": mode, "index_html": index, "shadow": shadow, "publishable": not shadow}}
 
 
 def verify_score(ctx):

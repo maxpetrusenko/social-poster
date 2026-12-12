@@ -8,6 +8,7 @@ stage until the newest pre_review_gate row for the current article hash is ok. T
 """
 import argparse
 import concurrent.futures as cf
+import copy
 import glob
 import hashlib
 import json
@@ -61,6 +62,7 @@ PRE_LINKS_STAGE_IDS = ("rubric_before", "feedback", "revise", "link_fix", "link_
 # deterministic gate, IndependenceError/JudgeIndependenceError, ForbiddenCredential.
 SOFT_REASON_PREFIXES = ("judge_unavailable",)
 GATE_FIX_CAP = 2
+FRESH_PASSES = GATE_FIX_CAP + 1  # a repair inside the loop can make an earlier gate stale again; bounded by the repair cap
 KINDS = ("code", "model")
 STATUSES = ("ok", "failed", "timeout", "skipped_resume", "fallback_used")
 
@@ -214,7 +216,7 @@ class StageCtx(object):
 
 class Runner(object):
     def __init__(self, package_dir, graph=None, roles=None, dry_run=False, resume=False, only=None,
-                 shadow=False, with_preview=False, allow_degraded=False, repo_root=None, fake_texts=None,
+                 shadow=False, shadow_preview=False, with_preview=False, allow_degraded=False, repo_root=None, fake_texts=None,
                  max_workers=8, extra_inputs=None, body_overrides=None, hero_config=None, hero_adapters=None,
                  judge_config=None, research_config=None, research_adapters=None, intake_config=None, intake_run=None,
                  clock=None, video_id=None, site_root=None, tools_config=None):
@@ -231,10 +233,16 @@ class Runner(object):
         model_call.validate_roles(self.roles)
         validate_graph(self.graph, self.roles)
         self.stages = self.graph["stages"]
+        if not dry_run and "preflight" not in self.stages:
+            # a real run always checks the host first: a graph file cannot remove the stage
+            self.stages["preflight"] = copy.deepcopy(load_graph()["stages"]["preflight"])
         self.dry_run = dry_run
         self.resume = resume
         self.only = only
         self.shadow = shadow
+        self.shadow_preview = bool(shadow_preview)  # --shadow: the only mode that may build a preview with --allow-low-rating
+        self.preflight_note = None
+        self.not_publishable = None
         self.with_preview = with_preview
         self.allow_degraded = allow_degraded
         self.repo_root = repo_root or REPO
@@ -496,11 +504,18 @@ class Runner(object):
         if not self.stale_gates(sid):
             return None
         with self.fresh_lock:  # judge, pairwise_ab and pairwise_ba start together: one of them does the work
-            for gid in self.stale_gates(sid):
-                res = self.run_with_repair(gid)
-                if res["status"] != "ok":
-                    return {"status": "failed", "reason": "%s: stage %s refused: %s did not pass for the current text after an "
-                            "automatic re-run (%s)" % (GateRefused.reason, sid, gid, res.get("reason"))}
+            for _ in range(FRESH_PASSES):
+                stale = self.stale_gates(sid)
+                if not stale:
+                    return None
+                for gid in stale:  # a gate that needs its repair stage (gate_fix) changes the text: the pass is repeated
+                    res = self.run_with_repair(gid)
+                    if res["status"] != "ok":
+                        return {"status": "failed", "reason": "%s: stage %s refused: %s did not pass for the current text after an "
+                                "automatic re-run (%s)" % (GateRefused.reason, sid, gid, res.get("reason"))}
+            if self.stale_gates(sid):
+                return {"status": "failed", "reason": "%s: stage %s refused: gates_not_stable_after_%d_passes (%s)"
+                        % (GateRefused.reason, sid, FRESH_PASSES, ", ".join(self.stale_gates(sid)))}
         return None
 
     def research_adapters(self, cfg):
@@ -839,6 +854,16 @@ class Runner(object):
             if self.stages[sid].get("off_in_shadow") and self.shadow and not self.with_preview and self.only != sid:
                 disabled.add(sid)
         done, failed, started = set(disabled), {}, set()
+        if not self.dry_run and self.only != "preflight":
+            # every real entry path (whole run, --resume, --only, a custom graph) checks the host before any other stage
+            pre = self.run_with_repair("preflight")
+            self.results["preflight"] = pre
+            if pre["status"] != "ok":
+                return self._finish("failed", t_start, "preflight: %s" % pre.get("reason"), disabled=sorted(disabled),
+                                    unreached=[t for t in targets if t != "preflight"])
+            done.add("preflight")
+        elif self.dry_run and self.only and self.only != "preflight":
+            self.preflight_note = "skipped: dry run with --only %s" % self.only
         if self.only:
             done |= set(order) - set(targets)
         running = {}
@@ -864,6 +889,9 @@ class Runner(object):
                     self.results[sid] = res
                     if res["status"] == "ok":
                         done.add(sid)
+                    elif sid == "preview" and str(res.get("reason") or "").startswith(bodies.NOT_PUBLISHABLE_PREFIX):
+                        self.not_publishable = res  # the exporter refused: the package is complete, not publishable
+                        done.add(sid)
                     elif self.is_soft_failure(sid, res):
                         self.soft_failures[sid] = res
                         done.add(sid)
@@ -875,6 +903,8 @@ class Runner(object):
             status = "needs_human"
         elif failed:
             status = "failed"
+        elif self.not_publishable:
+            status = "complete_not_publishable"
         unreached = [s for s in targets if s not in done and s not in failed]
         detail = "; ".join("%s: %s" % (k, v["reason"]) for k, v in failed.items())
         return self._finish(status, t_start, detail, disabled=sorted(disabled), unreached=unreached)
@@ -895,6 +925,7 @@ class Runner(object):
                    "stages": {k: v for k, v in self.results.items()}, "disabled": list(disabled),
                    "not_reached": list(unreached), "needs_human": self.needs_human,
                    "soft_failures": {k: v.get("reason") for k, v in self.soft_failures.items()},
+                   "not_publishable": (self.not_publishable or {}).get("reason"), "preflight_note": self.preflight_note,
                    "wall_s": round(time.time() - t_start, 3), "stage_log": self.log_path}
         os.makedirs(os.path.join(self.pkg, "evals"), exist_ok=True)
         summary = redact_obj(json.loads(json.dumps(summary, default=str)))
@@ -960,6 +991,9 @@ def main(argv=None):
     ap.add_argument("--research-config", help="JSON file replacing research_providers.json (cap, provider order, gate numbers)")
     ap.add_argument("--intake-config", help="JSON file replacing intake_config.json")
     ap.add_argument("--video-id", help="run this video (11 characters, [A-Za-z0-9_-]) instead of the playlist's next one")
+    ap.add_argument("--shadow", action="store_true", dest="shadow_preview",
+                    help="shadow preview mode (off by default): the preview passes --allow-low-rating to the exporter, builds only into "
+                         "a package-local or safe configured root and is stamped not publishable")
     ap.add_argument("--site-root", help="site root the preview builds into (public/medium/<slug>/); default <package>/preview-site")
     ap.add_argument("--tools-config", help="JSON file replacing entries of tools.json (tool paths, fallback dirs)")
     a = ap.parse_args(argv)
@@ -985,7 +1019,7 @@ def main(argv=None):
         intake.load_config(a.intake_config)
         tools.load_config(a.tools_config)
         runner = Runner(pkg, graph=load_graph(a.graph), roles=model_call.load_roles(a.roles), dry_run=a.dry_run,
-                        resume=a.resume, only=a.only, shadow=bool(shadow_root), with_preview=a.with_preview,
+                        resume=a.resume, only=a.only, shadow=bool(shadow_root), with_preview=a.with_preview, shadow_preview=a.shadow_preview,
                         allow_degraded=a.allow_degraded_independence,
                         extra_inputs={"article_id": a.article_id, "video_id": a.video_id},
                         judge_config=a.judge_config, research_config=a.research_config, intake_config=a.intake_config,
@@ -996,7 +1030,7 @@ def main(argv=None):
         return 2
     summary = runner.run()
     print(json.dumps(summary, indent=2, default=str))
-    return {"ok": 0, "failed": 1, "needs_human": 3}[summary["status"]]
+    return {"ok": 0, "failed": 1, "needs_human": 3, "complete_not_publishable": 4}[summary["status"]]
 
 
 if __name__ == "__main__":
