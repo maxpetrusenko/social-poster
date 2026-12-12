@@ -19,6 +19,7 @@ SCRIPTS = os.path.dirname(HERE)
 sys.path.insert(0, SCRIPTS)
 
 from article_orchestrator import model_call, runner  # noqa: E402
+runner_mod = runner
 from article_orchestrator.test_orchestrator import TmpCase, log_rows, stage  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("stage_report", os.path.join(SCRIPTS, "stage-report.py"))
@@ -190,7 +191,12 @@ class GatewayRetry(TmpCase):
 
     def test_each_pattern_classifies(self):
         cases = [("gateway_inaccessible", 1, REAL_ERR),
-                 ("gateway_inaccessible", 1, "Error: Gateway inaccessible: socket closed"),
+                 ("gateway_inaccessible", 1, "Error: Gateway inaccessible: control_timeout"),
+                 ("gateway_draining", 1, "Error: Gateway draining: not_ready"),
+                 ("gateway_draining", 1, "Error: Gateway draining: update_paused"),
+                 ("gateway_starting", 1, "Error: Gateway starting: deadline"),
+                 ("gateway_starting", 1, "Error: Gateway absent: not_ready"),
+                 ("gateway_not_sent", 1, "Gateway disconnected before the request was sent; nothing was sent."),
                  ("connection_refused", 1, "Error: [Errno 61] Connection refused to hermes gateway"),
                  ("connection_refused", 1, "connect ECONNREFUSED 127.0.0.1:8642"),
                  ("connection_reset", 1, "Error: gateway connection reset by peer"),
@@ -211,7 +217,42 @@ class GatewayRetry(TmpCase):
         self.assertIsNone(model_call.gateway_transport_reason(1, "Error: rate limited"))
         self.assertIsNone(model_call.gateway_transport_reason(1, "x " * 400 + REAL_ERR))
         self.assertIsNone(model_call.gateway_transport_reason(1, "Error: request timed out"))
-        self.assertEqual(len(model_call.GATEWAY_TRANSPORT_PATTERNS), 4)  # one test case above per table entry
+        # deliberately not retried: auth/config faults, operator states, crashes on start, unknown outcome
+        for text in ("Error: Gateway inaccessible: authorization", "Error: Gateway inaccessible: profile_mismatch",
+                     "Error: Gateway inaccessible: unsafe_control_permissions", "Error: Gateway conflict: not_ready",
+                     "Error: Gateway incompatible: runtime_protocol", "Error: Gateway could not start: Traceback ...",
+                     "Gateway disconnected; turn outcome is unknown. Resume the printed session ID",
+                     "Gateway connection failed; no local fallback"):
+            self.assertIsNone(model_call.gateway_transport_reason(1, text), text)
+        self.assertEqual(len(model_call.GATEWAY_TRANSPORT_PATTERNS), 7)  # one test case above per table entry
+
+    def test_draining_signature_is_retried_end_to_end(self):
+        self.fake_hermes(1, stderr="Error: Gateway draining: not_ready")
+        res, rows = self.call()
+        self.assertEqual(res.text, "fine")
+        self.assertEqual(self.sleeps, [20])
+        self.assertEqual(rows[0]["extra"]["gateway_retry"]["pattern"], "gateway_draining")
+
+    def test_a_second_hermes_route_is_skipped_after_the_gateway_was_found_down(self):
+        from article_orchestrator import verify
+        calls = []
+
+        class Ctx(object):
+            gateway_down_by = None
+            runner = mock.Mock(dry_run=True)
+
+            def call_model(self, role, prompt, fake_text=None, only=None, skip_families=None):
+                calls.append(only[0])
+                if only[0] == "hermes_a":
+                    raise model_call.GatewayUnreachable("down", "hermes_a", attempts=3)
+                return model_call.ModelResult("ok", only[0], "m", "f", None, None, 0, "", [])
+        cands = [{"name": "hermes_a", "kind": "exec", "cmd": ["hermes"]}, {"name": "hermes_b", "kind": "exec", "cmd": ["hermes"]},
+                 {"name": "claude_c", "kind": "claude_cli"}]
+        skipped = []
+        res, _ = verify._verifier_call(Ctx(), set(), cands, skipped)("p", None)
+        self.assertEqual(calls, ["hermes_a", "claude_c"])  # the paid hermes route was not called; the non-hermes route was
+        self.assertEqual(res.provider, "claude_c")
+        self.assertIn("skipped: hermes gateway unreachable", skipped[1]["reason"])
 
     def test_quota_text_stays_quota(self):
         self.fake_hermes(99, stderr="Usage Limit Reached, resets in 4 days")

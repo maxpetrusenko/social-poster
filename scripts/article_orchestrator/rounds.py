@@ -508,6 +508,9 @@ def feedback(ctx):
     ctx.row_extra = extra_for
     skipped, chosen, parsed, res = [], None, None, None
     for p in cands:
+        if model_call.skip_for_gateway(ctx, p):
+            skipped.append({"provider": p["name"], "reason": "skipped: hermes gateway unreachable on route %s" % ctx.gateway_down_by})
+            continue
         try:
             res = ctx.call_model("feedback", prompt, fake_text=r.fake_text(ctx.sid, fake_feedback(md)), only=[p["name"]],
                                  skip_families=())
@@ -516,6 +519,7 @@ def feedback(ctx):
         except (model_call.ForbiddenCredential, model_call.IndependenceError):
             raise  # never a "skipped provider": the run must stop
         except model_call.ModelError as ex:
+            model_call.note_gateway_down(ctx, ex, p)
             skipped.append({"provider": p["name"], "reason": "%s: %s" % (ex.reason, str(ex)[:160])})
             continue
         try:
@@ -800,6 +804,9 @@ def _judge_call(ctx, n, which, prompt, fake_text, candidates, plan):
                 "independence_reason": why}
     ctx.row_extra = extra_for
     for i, p in enumerate(candidates):
+        if model_call.skip_for_gateway(ctx, p):
+            skipped.append({"provider": p["name"], "reason": "skipped: hermes gateway unreachable on route %s" % ctx.gateway_down_by})
+            continue
         start = time.monotonic()
         reserve = min(JUDGE_CALL_RESERVE_S, 0.1 * max(0.0, ctx.deadline - start))
         slice_end = start + max(0.0, ctx.deadline - reserve - start) / (len(candidates) - i)
@@ -815,6 +822,7 @@ def _judge_call(ctx, n, which, prompt, fake_text, candidates, plan):
             except (model_call.ForbiddenCredential, model_call.IndependenceError):
                 raise
             except model_call.ModelError as ex:
+                model_call.note_gateway_down(ctx, ex, p)
                 skipped.append({"provider": p["name"], "reason": "%s: %s" % (ex.reason, str(ex)[:160])})
                 break
             wfam, _ = r.original_writer_family()

@@ -156,8 +156,21 @@ def classify(stderr="", stdout="", structured="", patterns=None):
 # A refused or reset connection counts only on a line that also names the gateway or its local address: a reset by an
 # upstream model provider is not a gateway drop.
 GATEWAY_CONTEXT = r"(?:\bgateway\b|127\.0\.0\.1|\blocalhost\b|\[::1\])"
+# Strings the Hermes CLI prints (hermes_cli/gateway_client.py connect_gateway, read on the mini 2026-12-11):
+#   Gateway <state>: <reason_code or not_ready>   state = draining | starting | absent | conflict | incompatible | inaccessible
+#   Gateway could not start: <startup report>     Gateway disconnected; turn outcome is unknown ...
+#   Gateway disconnected before the request was sent; nothing was sent.   Gateway connection failed; no local fallback
+# Retried: draining and starting/absent (the gateway is exiting, restarting or not up yet; seen: `Gateway draining: not_ready`),
+# `Gateway inaccessible` only with the transient reasons incomplete_control_response (seen) and control_timeout, and the
+# "nothing was sent" disconnect. Left out on purpose: inaccessible with any other reason (profile_mismatch, authorization,
+# unsafe_* and invalid_* are configuration or auth faults), conflict and incompatible (need an operator or an update),
+# `could not start` (the daemon crashed on startup: not transient), `outcome is unknown` (the request may have been
+# processed), `connection failed; no local fallback` (also raised for OSErrors after the request was sent).
 GATEWAY_TRANSPORT_PATTERNS = (
-    ("gateway_inaccessible", re.compile(r"\bGateway inaccessible\b", re.I)),
+    ("gateway_inaccessible", re.compile(r"\bGateway inaccessible: (?:incomplete_control_response|control_timeout)\b", re.I)),
+    ("gateway_draining", re.compile(r"\bGateway draining: ", re.I)),
+    ("gateway_starting", re.compile(r"\bGateway (?:starting|absent): ", re.I)),
+    ("gateway_not_sent", re.compile(r"\bGateway disconnected before the request was sent; nothing was sent\b", re.I)),
     ("connection_refused", re.compile(GATEWAY_CONTEXT + r".*(?:\bconnection refused\b|\bECONNREFUSED\b)|"
                                       r"(?:\bconnection refused\b|\bECONNREFUSED\b).*" + GATEWAY_CONTEXT, re.I)),
     ("connection_reset", re.compile(GATEWAY_CONTEXT + r".*(?:\bconnection reset\b|\bECONNRESET\b)|"
@@ -172,6 +185,19 @@ _sleep = time.sleep  # tests replace this and the waits so they never sleep
 def is_hermes(provider):
     cmd = provider.get("cmd") or []
     return provider.get("kind") == "exec" and bool(cmd) and os.path.basename(str(cmd[0])) == "hermes"
+
+
+def note_gateway_down(ctx, ex, p):
+    """Record on the stage context that provider p's call failed because the Hermes gateway stayed unreachable."""
+    if isinstance(ex, GatewayUnreachable):
+        ctx.gateway_down_by = p["name"]
+
+
+def skip_for_gateway(ctx, p):
+    """True for a Hermes route other than the one that found the gateway down: it would only wait on the same dead gateway,
+    and a paid fallback route must not be reached merely because the gateway was down."""
+    by = getattr(ctx, "gateway_down_by", None)
+    return isinstance(by, str) and by != p["name"] and is_hermes(p)
 
 
 def gateway_transport_reason(rc, stderr=""):

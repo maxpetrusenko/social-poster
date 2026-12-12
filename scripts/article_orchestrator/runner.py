@@ -174,6 +174,7 @@ class StageCtx(object):
         self.pkg = runner.pkg
         self.rows = []  # statuses of rows written by this attempt
         self.tried = []  # providers tried
+        self.gateway_down_by = None  # provider whose Hermes calls ended hermes_gateway_unreachable_* in this stage
         self.row_extra = None  # dict, or callable(attempt row) -> dict, merged into the "extra" of every row a model call logs
 
     def path(self, rel):
