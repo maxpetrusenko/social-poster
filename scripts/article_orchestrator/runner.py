@@ -390,7 +390,8 @@ class Runner(object):
                      reported_model=a.get("reported_model"), provider_verified=a.get("provider_verified"),
                      usage=a["usage"], usage_reason=a["usage_reason"], exit_code=a["exit_code"],
                      stderr=a.get("stderr"), reason=a.get("reason"), input_hash=getattr(ctx, "input_hash", None),
-                     route_kind=a.get("route_kind"), cost_usd_est=a.get("cost_usd_est"), extra=self._row_extra(ctx, a))
+                     route_kind=a.get("route_kind"), cost_usd_est=a.get("cost_usd_est"),
+                     extra=dict(self._row_extra(ctx, a) or {}, **(a.get("extra") or {})) or None)
 
     @staticmethod
     def _row_extra(ctx, a):
