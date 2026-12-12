@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Deterministic picker for the YouTube playlist to Medium lane.
-// Prints one JSON object (the chosen video) or, with --list, the full ordered queue.
+// Prints one JSON object (the chosen video) or, with --list, the full ordered queue. --video-id ID picks that video.
 import path from "node:path";
 import {
   DEFAULT_PLAYLIST_URL,
@@ -22,6 +22,19 @@ const today = new Date().toISOString().slice(0, 10);
 const workspaceRoot = process.env.ARTICLE_WORKSPACE_DIR || path.join(process.cwd(), "data", "article-workspace");
 const priorityPath = process.env.PLAYLIST_PRIORITY_FILE || path.join(workspaceRoot, "playlist-priority.json");
 const playlistUrl = process.env.YOUTUBE_MEDIUM_PLAYLIST_URL || DEFAULT_PLAYLIST_URL;
+
+// --video-id ID: run this video instead of the playlist's next one. The id is checked against the strict YouTube id pattern
+// before anything else happens; no playlist fetch, no run-state change. Exit 2 on a bad id.
+const videoIdFlag = args.indexOf("--video-id");
+if (videoIdFlag >= 0) {
+  const wanted = args[videoIdFlag + 1] ?? "";
+  if (!/^[A-Za-z0-9_-]{11}$/.test(wanted)) {
+    console.error(`pick-next-playlist-video: --video-id must be 11 characters of [A-Za-z0-9_-], got ${JSON.stringify(wanted.slice(0, 20))}`);
+    process.exit(2);
+  }
+  console.log(JSON.stringify({ videoId: wanted, title: "", reason: "requested with --video-id", requested: true, alreadyPicked: false }));
+  process.exit(0);
+}
 
 const playlist = await fetchPlaylist(playlistUrl);
 const { pending, stalled } = await findPendingVideos(playlist.items, {

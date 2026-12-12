@@ -547,7 +547,58 @@ def rounds_from_log(log_rows):
     return out
 
 
+def _merge(intervals):
+    """Sorted, merged (start, end) pairs: overlapping or touching intervals count once."""
+    out = []
+    for lo, hi in sorted(intervals):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return out
+
+
+def _active(intervals):
+    return sum(hi - lo for lo, hi in _merge(intervals))
+
+
+def _row_interval(r):
+    """(start, end) of a real row. Some rows are written when the work is done (research provider rows, hero provider
+    failures: start == end == the logging time) and carry the work's length in `seconds`, so the interval reaches back by it."""
+    lo, hi = _log_ts(r.get("start")), _log_ts(r.get("end"))
+    if lo is None or hi is None or hi < lo:
+        return None
+    sec = r.get("seconds")
+    if isinstance(sec, (int, float)) and not isinstance(sec, bool) and sec > hi - lo:
+        lo = hi - float(sec)
+    return lo, hi
+
+
+def row_usage(r):
+    """(usage dict or None, where it came from). A model row carries `usage`. A research row has none of its own: the summary
+    row's extra.usage lists what the provider calls of the stage used (the per-provider rows repeat it nested one level
+    deeper, which is not read, so nothing counts twice)."""
+    if isinstance(r.get("usage"), dict):
+        return r["usage"], "row"
+    ex = r.get("extra")
+    u = ex.get("usage") if isinstance(ex, dict) else None
+    if isinstance(u, dict):
+        u = [u]
+    if isinstance(u, list):
+        parts = [x for x in u if isinstance(x, dict)]
+        if parts:
+            tot = {}
+            for key, _ in USAGE_KEYS:
+                vals = [x.get(key) for x in parts if x.get(key) is not None]
+                tot[key] = sum(vals) if vals else None
+            return tot, "extra"
+    return None, None
+
+
 def report_from_stage_log(pkg_dir, log_rows):
+    """Per stage and in total. skipped_resume rows are not attempts and add no time: a resume only re-reads outputs. Time is
+    reported twice: active (the union of the real rows' intervals, so a stage that ran in three resumed runs counts its own
+    seconds, and parallel stages count once) and elapsed (first start to last end, including every pause between runs)."""
     groups, order = {}, []
     for r in log_rows:
         sid = r.get("stage")
@@ -557,56 +608,69 @@ def report_from_stage_log(pkg_dir, log_rows):
             groups[sid] = []
             order.append(sid)
         groups[sid].append(r)
-    rows = []
+    rows, all_real = [], []
     for sid in order:
-        g = groups[sid]
-        starts = [t for t in (_log_ts(r.get("start")) for r in g) if t is not None]
-        ends = [t for t in (_log_ts(r.get("end")) for r in g) if t is not None]
-        start, end = (min(starts) if starts else None), (max(ends) if ends else None)
+        g_all = groups[sid]
+        g = [r for r in g_all if r.get("status") != "skipped_resume"]
+        ivs = [iv for iv in (_row_interval(r) for r in g) if iv]
+        all_real += ivs
+        start = min((lo for lo, _ in ivs), default=None)
+        end = max((hi for _, hi in ivs), default=None)
         models = []
         for r in g:
             if r.get("model") and r["model"] not in models:
                 models.append(r["model"])
-        with_usage = [r for r in g if isinstance(r.get("usage"), dict)]
+        usages = [(r, row_usage(r)) for r in g]
+        with_usage = [(r, u) for r, (u, _) in usages if u is not None]
+        sources = {src for _, (u, src) in usages if u is not None}
         row = {"id": sid, "compare_id": STAGE_LOG_COMPARE.get(sid, sid), "start": iso(start), "end": iso(end),
-               "wall_s": None if start is None or end is None else round(end - start, 1), "exclusive_s": None,
-               "model": ",".join(models) or None, "attempts": len(g), "status": g[-1].get("status"),
-               "api_calls": len(with_usage) or None, "api_calls_parent": None, "token_source": "stage_log",
-               "partial": bool(with_usage) and len(with_usage) < len([r for r in g if r.get("provider")]),
+               "wall_s": round(_active(ivs), 1) if ivs else None,
+               "span_s": None if start is None or end is None else round(end - start, 1), "exclusive_s": None,
+               "model": ",".join(models) or None, "attempts": len(g),
+               "resumed": len(g_all) - len(g),
+               "status": (g[-1] if g else g_all[-1]).get("status"),
+               "api_calls": len([1 for r, _ in with_usage if r.get("provider")]) or None, "api_calls_parent": None,
+               "token_source": "stage_log" if sources <= {"row"} else "stage_log_extra",
+               "partial": bool(with_usage) and len([1 for r, _ in with_usage if r.get("provider")]) < len([r for r in g if r.get("provider")]),
                "notes": []}
         for key, out in USAGE_KEYS:
-            vals = [r["usage"].get(key) for r in with_usage if r["usage"].get(key) is not None]
+            vals = [u.get(key) for _, u in with_usage if u.get(key) is not None]
             row[out] = sum(vals) if vals else None
         if not with_usage:
-            reasons = [r.get("usage_reason") for r in g if r.get("usage_reason")]
+            reasons = [r.get("usage_reason") for r in g_all if r.get("usage_reason")]
             row["null_reason"] = reasons[0] if reasons else "stage log rows carry no usage"
         else:
             row["null_reason"] = None
         rows.append(row)
-    all_start = min((_log_ts(x.get("start")) for x in log_rows if _log_ts(x.get("start")) is not None), default=None)
-    all_end = max((_log_ts(x.get("end")) for x in log_rows if _log_ts(x.get("end")) is not None), default=None)
-    wall = None if all_start is None or all_end is None else round(all_end - all_start, 1)
+    stamps = [t for x in log_rows for t in (_log_ts(x.get("start")), _log_ts(x.get("end"))) if t is not None]
+    elapsed = round(max(stamps) - min(stamps), 1) if stamps else None
+    active = round(_active(all_real), 1) if all_real else None
     stage_sum = round(sum(r["wall_s"] or 0 for r in rows), 1)
+
     def tot(k):
         vals = [r[k] for r in rows if r[k] is not None]
         return sum(vals) if vals else None
     return {"source": "stage_log", "package": os.path.abspath(pkg_dir), "generated_at": iso(time.time()),
             "session": None, "children": [], "stages": rows, "rounds": rounds_from_log(log_rows),
-            "totals": {"wall_s": wall, "stage_wall_sum_s": stage_sum,
-                       "parallel_saved_s": None if wall is None else round(max(0.0, stage_sum - wall), 1),
+            "totals": {"wall_s": active, "active_s": active, "elapsed_s": elapsed, "stage_wall_sum_s": stage_sum,
+                       "parallel_saved_s": None if active is None else round(max(0.0, stage_sum - active), 1),
                        "input_tokens": tot("input_tokens"), "output_tokens": tot("output_tokens"),
                        "cache_read_tokens": tot("cache_read_tokens"), "cache_write_tokens": tot("cache_write_tokens")},
             "unassigned_usage": [], "out_of_window_usage": [], "warnings": [
-                "tokens are the sum of usage in stage-log rows; null where a provider reported none (see null_reason)"]}
+                "wall_s is active time (union of the real rows' intervals); elapsed_s adds the pauses between resumed runs",
+                "tokens are the sum of usage in stage-log rows (research: the summary row's extra.usage); null where a provider "
+                "reported none (see null_reason)"]}
 
 
 def render_stage_log_markdown(rep):
     t = rep["totals"]
     lines = ["# stage-report (stage log): %s" % os.path.basename(rep["package"]), "",
-             "Wall %s s, sum of stage spans %s s, saved by parallel groups %s s. Tokens in/out/cache_read/cache_write: %s / %s / %s / %s."
-             % (fmt(t["wall_s"]), fmt(t["stage_wall_sum_s"]), fmt(t["parallel_saved_s"]), fmt(t["input_tokens"]),
+             "Active %s s (%s min), elapsed %s s (%s min), sum of stage active times %s s, saved by parallel groups %s s. "
+             "Tokens in/out/cache_read/cache_write: %s / %s / %s / %s."
+             % (fmt(t["active_s"]), fmt(None if t["active_s"] is None else round(t["active_s"] / 60.0, 1)), fmt(t["elapsed_s"]),
+                fmt(None if t["elapsed_s"] is None else round(t["elapsed_s"] / 60.0, 1)), fmt(t["stage_wall_sum_s"]), fmt(t["parallel_saved_s"]), fmt(t["input_tokens"]),
                 fmt(t["output_tokens"]), fmt(t["cache_read_tokens"]), fmt(t["cache_write_tokens"])), "",
-             "| stage | compare id | start | end | wall s | attempts | status | model | in | out | cache read | cache write | token_source | null reason |",
+             "| stage | compare id | start | end | active s | attempts | status | model | in | out | cache read | cache write | token_source | null reason |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rep["stages"]:
         lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
