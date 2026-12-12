@@ -513,8 +513,10 @@ def article_quote_ok(jh, quote, md):
 
 
 def inconsistencies(veto, dims, findings):
-    """Deterministic cross-check of a reply against itself. A finding of the unsupported kind for a dimension means that dimension
-    cannot sit at or above the pass mark, and the review must carry the veto. -> list of plain sentences; the scores are never fixed."""
+    """Deterministic cross-check of a reply against itself; the scores are never fixed. -> list of plain sentences.
+    - A finding with the verdict `unsupported` means its dimension cannot sit at or above the pass mark, and the review must carry the veto.
+    - A finding of any other kind that is not `supported` (partly_supported, not_checkable) on a dimension at or above the pass mark
+      needs the veto too: a reviewer that found a claim it could not confirm and still clears the dimension without a veto contradicts itself."""
     out = []
     bad = [f for f in findings if f.get("verdict") in CONTRADICTING_VERDICTS]
     for d in sorted({f["dimension"] for f in bad}):
@@ -522,6 +524,12 @@ def inconsistencies(veto, dims, findings):
             out.append("dimension %s is scored %s (pass mark %s) but a finding for it says unsupported" % (d, dims[d], PREPUBLISH_PASS_MARK))
     if bad and veto is not True:
         out.append("%d finding(s) say unsupported but veto is false" % len(bad))
+    if veto is not True:
+        weak = [f for f in findings if f.get("verdict") in PREPUBLISH_VERDICTS and f["verdict"] != "supported" and f not in bad]
+        for d in sorted({f["dimension"] for f in weak}):
+            if dims.get(d) is not None and dims[d] >= PREPUBLISH_PASS_MARK:
+                kinds = "/".join(sorted({f["verdict"] for f in weak if f["dimension"] == d}))
+                out.append("dimension %s is scored %s (pass mark %s) with no veto, but a finding for it is %s, not supported" % (d, dims[d], PREPUBLISH_PASS_MARK, kinds))
     return out
 
 
@@ -674,7 +682,7 @@ def fake_prepublish_reply(jh, md):
     words, n = pool.split(), PREPUBLISH_MIN_QUOTE_WORDS
     qs = [" ".join(words[i * n:(i + 1) * n]) for i in range(PREPUBLISH_MIN_FINDINGS)]
     names = [d for d, _ in PREPUBLISH_DIMENSIONS]
-    return json.dumps({"veto": False, "overallScore": 9.6, "dimensions": {d: 9.6 for d in names}, "summary": "dry run, fake review",
+    return json.dumps({"veto": True, "overallScore": 9.6, "dimensions": {d: 9.6 for d in names}, "summary": "dry run, fake review",
                        "findings": [{"dimension": names[i % len(names)], "verdict": "not_checkable", "article_quote": q,
                                      "source_id": None, "source_quote": None, "note": "dry run"} for i, q in enumerate(qs)]})
 

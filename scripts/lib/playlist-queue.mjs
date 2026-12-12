@@ -460,14 +460,17 @@ function writeJsonAtomic(file, value) {
 }
 
 /**
- * Records the pick: bumps attempts and writes today's marker, each file atomically. An existing state file that is malformed or
- * unreadable throws PlaylistStateError before anything is written, so other videos' attempt counts are never overwritten.
+ * Records the pick: bumps attempts and writes today's marker, each file atomically.
+ * Default (the weekly job's path): an existing state file that is malformed reads as {} exactly as before (same tolerance and outputs).
+ * `strict` (the targeted --video-id path the orchestrator uses): a malformed or unreadable existing state file throws
+ * PlaylistStateError before anything is written, so other videos' attempt counts are never overwritten.
  */
-export function recordPick(workspaceRoot, videoId, today) {
+export function recordPick(workspaceRoot, videoId, today, { strict = false } = {}) {
   const attemptsFile = path.join(workspaceRoot, "playlist-attempts.json");
   const markerFile = path.join(workspaceRoot, "playlist-picked.json");
-  const attempts = readStateStrict(attemptsFile);
-  readStateStrict(markerFile); // checked first too: a bad marker file stops the pick before the attempts file changes
+  const read = strict ? readStateStrict : readState;
+  const attempts = read(attemptsFile);
+  if (strict) read(markerFile); // a bad marker file stops the pick before the attempts file changes
   attempts[videoId] = (attempts[videoId] || 0) + 1;
   mkdirSync(workspaceRoot, { recursive: true });
   writeJsonAtomic(attemptsFile, attempts);

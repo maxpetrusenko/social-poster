@@ -98,7 +98,7 @@ describe("pick-next-playlist-video --video-id run state", () => {
       expect(r.stdout).toBe("");
       expect(fs.readFileSync(file, "utf8")).toBe(bad);
       expect(fs.readdirSync(dir)).toEqual(["playlist-attempts.json"]);
-      expect(() => recordPick(dir, "KSRsR7eSu7A", "2026-12-11")).toThrow(PlaylistStateError);
+      expect(() => recordPick(dir, "KSRsR7eSu7A", "2026-12-11", { strict: true })).toThrow(PlaylistStateError);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -109,12 +109,27 @@ describe("pick-next-playlist-video --video-id run state", () => {
     try {
       const file = path.join(dir, "playlist-attempts.json");
       fs.writeFileSync(file, "[1,2]");
-      expect(() => recordPick(dir, "KSRsR7eSu7A", "2026-12-11")).toThrow(PlaylistStateError);
+      expect(() => recordPick(dir, "KSRsR7eSu7A", "2026-12-11", { strict: true })).toThrow(PlaylistStateError);
       expect(fs.readFileSync(file, "utf8")).toBe("[1,2]");
       fs.rmSync(file);
       fs.mkdirSync(file); // reading a directory fails with EISDIR, not ENOENT
-      expect(() => recordPick(dir, "KSRsR7eSu7A", "2026-12-11")).toThrow(PlaylistStateError);
+      expect(() => recordPick(dir, "KSRsR7eSu7A", "2026-12-11", { strict: true })).toThrow(PlaylistStateError);
       expect(fs.existsSync(path.join(dir, "playlist-picked.json"))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the default pick's old tolerance: a malformed state file reads as empty and is rewritten, no error", () => {
+    const dir = ws();
+    try {
+      fs.writeFileSync(path.join(dir, "playlist-attempts.json"), "{broken");
+      fs.writeFileSync(path.join(dir, "playlist-picked.json"), "[not an object");
+      expect(loadRunState(dir)).toEqual({ attempts: {}, marker: {} });
+      expect(recordPick(dir, "KSRsR7eSu7A", "2026-12-11")).toBe(1); // same as on main: no throw, count starts at 1
+      expect(JSON.parse(fs.readFileSync(path.join(dir, "playlist-attempts.json"), "utf8"))).toEqual({ KSRsR7eSu7A: 1 });
+      expect(JSON.parse(fs.readFileSync(path.join(dir, "playlist-picked.json"), "utf8"))).toEqual({ date: "2026-12-11", videoId: "KSRsR7eSu7A" });
+      expect(fs.readdirSync(dir).sort()).toEqual(["playlist-attempts.json", "playlist-picked.json"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

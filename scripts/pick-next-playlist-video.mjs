@@ -16,10 +16,11 @@ import {
   recordPick as recordPickUnchecked,
 } from "./lib/playlist-queue.mjs";
 
-// A malformed or unreadable run-state file stops the pick with exit 3 and a typed message; the file is left untouched.
-function recordPick(...a) {
+// On the targeted path a malformed or unreadable run-state file stops the pick with exit 3 and a typed message; the file is left untouched.
+// Only the targeted --video-id path is strict; the default pick keeps the old tolerance (the stricter default is an owner decision).
+function recordPick(workspaceRoot, videoId, today, opts) {
   try {
-    return recordPickUnchecked(...a);
+    return recordPickUnchecked(workspaceRoot, videoId, today, opts);
   } catch (err) {
     if (err instanceof PlaylistStateError) {
       console.error(`pick-next-playlist-video: ${err.message}`);
@@ -48,7 +49,7 @@ if (videoIdFlag >= 0) {
     console.error(`pick-next-playlist-video: --video-id must be 11 characters of [A-Za-z0-9_-], got ${JSON.stringify(wanted.slice(0, 20))}`);
     process.exit(2);
   }
-  const attempt = noRecord ? undefined : recordPick(workspaceRoot, wanted, today);
+  const attempt = noRecord ? undefined : recordPick(workspaceRoot, wanted, today, { strict: true });
   console.log(
     JSON.stringify({
       videoId: wanted,

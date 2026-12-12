@@ -49,7 +49,7 @@ if kind == "prepublish":
     findings = [
         {"dimension": keys[0], "verdict": "supported", "article_quote": sents[0], "source_id": "S1", "source_quote": s1, "note": "matches"},
         {"dimension": keys[1], "verdict": "supported", "article_quote": sents[1], "source_id": "S2", "source_quote": s2, "note": "matches"},
-        {"dimension": keys[3], "verdict": "not_checkable", "article_quote": sents[2], "source_id": None, "source_quote": None, "note": "no source"},
+        {"dimension": keys[3], "verdict": "supported", "article_quote": sents[2], "source_id": "S1", "source_quote": s1, "note": "matches"},
     ]
     if not (pp.get("fix_on_repair") and "YOUR PREVIOUS REPLY WAS REJECTED" in prompt):
         if pp.get("bad_article_quote"):
@@ -59,11 +59,13 @@ if kind == "prepublish":
         if pp.get("unknown_source"):
             findings[0]["source_id"] = "S99"
         if pp.get("supported_without_source"):
-            findings[2]["verdict"] = "supported"
+            findings[2]["source_id"], findings[2]["source_quote"] = None, None
         if pp.get("few"):
             findings = findings[:pp["few"]]
     reply = {"veto": pp.get("veto", False), "overallScore": pp.get("overall", min(dims.values()) if dims else 0), "dimensions": dims,
              "findings": findings, "summary": "fake review"}
+    if pp.get("weak"):  # a finding of another not-supported kind (partly_supported / not_checkable) for keys[3]; no source for not_checkable
+        findings[2].update(verdict=pp["weak"], **({} if pp["weak"] == "partly_supported" else {"source_id": None, "source_quote": None}))
     if pp.get("unsupported") and not (pp.get("fix_on_repair") and "YOUR PREVIOUS REPLY WAS REJECTED" in prompt):
         findings[2]["verdict"] = "unsupported"  # the finding is for keys[3]; dims and veto are as the plan sets them
     elif pp.get("unsupported"):
@@ -190,7 +192,7 @@ class PrepublishRecord(PrepublishCase):
         self.assertEqual(rec["gatedSources"]["linkedInArticle"], 2)
         self.assertEqual(len(rec["findings"]), 3)
         self.assertEqual([f["articleQuoteVerbatim"] for f in rec["findings"]], [True] * 3)
-        self.assertEqual([f["sourceQuoteVerbatimInSnapshot"] for f in rec["findings"]], [True, True, None])
+        self.assertEqual([f["sourceQuoteVerbatimInSnapshot"] for f in rec["findings"]], [True, True, True])
         ok, msg = exporter_prepublish_check(self.pkg, name, h)
         self.assertTrue(ok, msg)
         row = [r for r in self.rows("prepublish") if r["status"] == "ok"][-1]
@@ -368,6 +370,24 @@ class PrepublishRecord(PrepublishCase):
         self.pp(unsupported=True, veto=True, dims={"no_unsupported_claims": 4.0}, overall=4.0)
         self.run_full()
         self.assertEqual((self.rec()["status"], self.rec()["dimensions"]["no_unsupported_claims"]), ("vetoed", 4.0))
+
+    def test_a_not_supported_finding_of_another_kind_on_a_passing_dimension_without_the_veto_is_inconsistent(self):
+        for kind in ("partly_supported", "not_checkable"):
+            self.pp(weak=kind)
+            self.assertEqual(self.make_v().run()["status"], "failed", kind)
+            self.assertIn("prepublish_reply_inconsistent", self.rows("prepublish")[-1]["reason"], kind)
+            self.assertFalse(os.path.exists(self.rec_path()), kind)
+            self.assertTrue(any("is %s, not supported" % kind in c["prompt"] for c in self.pp_calls() if "REJECTED" in c["prompt"]), kind)
+
+    def test_a_not_supported_finding_with_a_lower_score_or_the_veto_is_consistent(self):
+        self.pp(weak="not_checkable", dims={"no_unsupported_claims": 9.0}, overall=9.0)
+        self.run_full()
+        self.assertEqual(self.rec()["dimensions"]["no_unsupported_claims"], 9.0)
+
+    def test_a_not_supported_finding_with_the_veto_is_consistent(self):
+        self.pp(weak="partly_supported", veto=True)
+        self.run_full()
+        self.assertEqual(self.rec()["status"], "vetoed")
 
     def test_an_unsupported_finding_with_a_low_score_but_no_veto_is_rejected(self):
         self.pp(unsupported=True, dims={"no_unsupported_claims": 4.0}, overall=4.0)
