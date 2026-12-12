@@ -625,7 +625,7 @@ def prepublish_validator(jh, md, sources, pkg, min_findings=PREPUBLISH_MIN_FINDI
                     if not s_ok:
                         unverified.append(("finding %d source %s source_quote" % (i, sid), sq))
             if sid == evidence.TRANSCRIPT_ID and f.get("verdict") in ("supported", "partly_supported") and a_ok and \
-                    not evidence.video_attributed(evidence.article_paragraph(md, aq), video_names):
+                    not evidence.video_attributed(evidence.attribution_context(md, aq), video_names):
                 unattributed.append((TRANSCRIPT_UNATTRIBUTED, "finding %d cites the video transcript as support for a sentence whose paragraph "
                                      "does not attribute the claim to the video" % i))
             el = f.get("evidence_lines")
@@ -711,6 +711,8 @@ def _sources_block(jh, pkg, md, sources, table_chars=0, shrink_sids=()):
     def cited_line(s):
         text = texts[s["id"]]
         body = research.prompt_safe(text, size[s["id"]]) if text is not None else "(snapshot unreadable)"
+        if text is not None and len(re.sub(r"\s+", " ", text).strip()) > size[s["id"]]:
+            body += " [...lead only]"
         return "[%s] %s | %s | EXCERPT: %s" % (research.prompt_safe(s["id"], 12), research.prompt_safe(s["url"], 300),
                                               research.prompt_safe(s.get("title"), 160), body)
 

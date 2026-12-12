@@ -632,8 +632,9 @@ def references(finding, ids):
 
 
 def triggered(finding, entries):
-    """-> [entries] of the finding's sentence for which the table shows gated lines, when the finding is not `supported`."""
-    if finding.get("verdict") == "supported":
+    """-> [entries] of the finding's sentence for which the table shows gated lines, when the finding says unsupported or not_checkable.
+    A partly_supported finding that cites a source is not a claim of absence."""
+    if finding.get("verdict") not in ("unsupported", "not_checkable"):
         return []
     return [e for e in _entries_for(finding.get("article_quote"), entries) if e.get("shown", True) and e.get("strong_gated")]
 
@@ -684,8 +685,11 @@ def conflict_text(c):
 
 # ---------------------------------------------------------------- video attribution (a TRANSCRIPT citation)
 
-VIDEO_ATTRIBUTION = re.compile(r"\b(video|youtube|youtuber|transcript|presenter|narrator|vlogger|channel|the host|the creator|video essay)\b|"
-                               r"youtube\.com/|youtu\.be/", re.I)
+VIDEO_ATTRIBUTION = re.compile(r"\b(video|youtube|youtuber|transcript|presenter|narrator|vlogger|channel|host|creator|thesis|speaker|clip|talk|"
+                               r"episode|interview|podcast|video essay)\b|youtube\.com/|youtu\.be/", re.I)
+# He says / she argues / they claim ...: a pronoun attribution counts only when the sentence before it carries a noun attribution
+# or a metadata name, which already passes the sentence pair; the form is listed so the rule is explicit and testable.
+PRONOUN_SPEECH = re.compile(r"\b(he|she|they|it)\s+(says|said|argues|argued|claims|claimed|asserts|asserted|contends|suggests|notes)\b", re.I)
 
 
 def video_meta_names(pkg):
@@ -708,21 +712,36 @@ def video_meta_names(pkg):
     return out
 
 
-def article_paragraph(md, quote):
-    """The article line (markdown) whose visible words contain the quote, or ''."""
+def attribution_context(md, quote):
+    """-> (cited sentences, the sentence directly before them in the same article line or ''): the sentences of the article line whose
+    visible words overlap the quote. Attribution often sits one sentence earlier; two sentences back does not count."""
     q = fold(visible(quote or ""))
     if not q:
-        return ""
+        return [], ""
     for line in md.replace("\r\n", "\n").split("\n"):
-        if q in fold(visible(line)):
-            return line
-    return ""
+        sents = [x for x in re.split(r"(?<=[.!?])\s+(?=[A-Z\"\u201c(\[*])", line.strip()) if x.strip()]
+        if line.lstrip().startswith("#"):
+            continue
+        hit = [k for k, x in enumerate(sents) if q in fold(visible(x)) or (len(fold(visible(x))) >= 20 and fold(visible(x)) in q)]
+        if not hit:
+            continue
+        return [sents[k] for k in hit], (sents[hit[0] - 1] if hit[0] > 0 else "")
+    return [], ""
 
 
-def video_attributed(paragraph, names):
-    """True when the paragraph carries a video attribution: a word from the fixed list (video, YouTube, transcript, presenter, channel...),
-    a link to the video, or the channel, author or title from metadata.json."""
-    if VIDEO_ATTRIBUTION.search(paragraph):
+def video_attributed(context, names):
+    """True when the cited sentence or the one directly before it names the video: a word from the fixed list (video, YouTube, thesis,
+    speaker, clip, talk, episode, interview, presenter, host...), a link to the video, or the channel, author or title from metadata.json.
+    Pronoun speech ("he says") passes only on top of such a noun or name in the previous sentence."""
+    cited, prev = context
+
+    def noun(text):
+        if not text:
+            return False
+        if VIDEO_ATTRIBUTION.search(re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)):
+            return True
+        f = fold(visible(text))
+        return any(fold(n) and fold(n) in f for n in names)
+    if any(noun(c) for c in cited) or noun(prev):
         return True
-    f = fold(visible(paragraph))
-    return any(fold(n) and fold(n) in f for n in names)
+    return False

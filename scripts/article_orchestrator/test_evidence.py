@@ -265,11 +265,53 @@ class ContradictionCheck(CaseFixture):
         q = sentence_with("risk", "There is a sharper strategic vulnerability")
         self.assertEqual(evidence.conflicts([self.finding(WRONG_FIVE_PHASE, q)], self.entries), [])
 
+    def test_a_partly_supported_finding_is_never_a_conflict(self):
+        f = self.finding(WRONG_128, self.q128(), verdict="partly_supported", source_id=self.s["m5"])
+        self.assertEqual(evidence.conflicts([f], self.entries), [])
+        self.assertEqual(len(evidence.conflicts([dict(f, verdict="not_checkable")], self.entries)), 1)
+
     def test_the_audit_names_a_repaired_finding(self):
         f = self.finding(WRONG_128, self.q128(), verdict="supported")
         full = [e["_full"] for e in self.entries if "128gb" in [x["term"] for x in e["facts"]]]
         self.assertEqual(evidence.audit([f], self.entries, set(full)), ["conflict_repaired"])
         self.assertEqual(evidence.audit([f], self.entries, set()), ["no_conflict"])
+
+
+class VideoAttribution(unittest.TestCase):
+    CLAIM = "Apple will lose 40 percent of its margin by next year if nothing changes."
+
+    def ctx(self, *sents):
+        md = "# T\n\n### S\n\n" + " ".join(sents) + "\n"
+        return evidence.attribution_context(md, self.CLAIM)
+
+    def ok(self, *sents, names=()):
+        return evidence.video_attributed(self.ctx(*sents), list(names))
+
+    def test_a_video_mentioned_in_an_earlier_sentence_does_not_count(self):
+        self.assertFalse(self.ok("I watched a video about cooking last night.", "The pasta was fine.", self.CLAIM))
+        self.assertFalse(self.ok("The video opens with a long preamble.", "Something else happened.", "Nothing more was said.", self.CLAIM))
+
+    def test_attribution_two_sentences_back_fails_and_one_back_passes(self):
+        self.assertFalse(self.ok("A video makes the argument.", "It is long.", self.CLAIM))
+        self.assertTrue(self.ok("A video makes the argument.", self.CLAIM))
+
+    def test_the_phrasings_of_attribution_pass(self):
+        for first in ("In his thesis, the author lays out a plan.", "The speaker has a view.", "The clip is blunt.", "Per the talk, margins are thin.",
+                      "The episode covers the deal.", "The interview was candid.", "The host disagrees.", "The presenter is bullish."):
+            self.assertTrue(self.ok(first, self.CLAIM), first)
+
+    def test_pronoun_speech_passes_only_after_a_noun_or_a_name(self):
+        sent = "He says Apple will lose 40 percent of its margin by next year if nothing changes."
+        md = "# T\n\n### S\n\nThe presenter is bullish. " + sent + "\n"
+        self.assertTrue(evidence.video_attributed(evidence.attribution_context(md, sent), []))
+        md = "# T\n\n### S\n\nMargins are discussed widely. " + sent + "\n"
+        self.assertFalse(evidence.video_attributed(evidence.attribution_context(md, sent), []))
+        self.assertTrue(evidence.PRONOUN_SPEECH.search(sent))
+
+    def test_a_metadata_name_and_a_video_link_pass(self):
+        self.assertTrue(self.ok("Tech Margins Weekly argues the case.", self.CLAIM, names=["Tech Margins Weekly"]))
+        self.assertTrue(self.ok("[One thesis](https://www.youtube.com/watch?v=abc12345678) argues the case.", self.CLAIM))
+        self.assertFalse(self.ok("Another outlet argues the case.", self.CLAIM, names=["Tech Margins Weekly"]))
 
 
 class RenderAndDrops(CaseFixture):
@@ -586,6 +628,8 @@ class SourcesBlockBudget(CaseFixture):
         line = lambda blk, sid: [l for l in blk.split("\n") if l.startswith("[%s] " % sid)][0]
         self.assertEqual(line(shrunk, self.s["futurum"]), line(a, self.s["futurum"]))  # not in shrink_sids: untouched
         self.assertLess(len(line(shrunk, self.s["m5"])), len(line(a, self.s["m5"])))
+        self.assertTrue(line(shrunk, self.s["m5"]).endswith("[...lead only]"))  # the reviewer can see the excerpt is cut
+        self.assertNotIn("lead only", line(a, self.s["futurum"]))
 
 
 if __name__ == "__main__":
