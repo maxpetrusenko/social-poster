@@ -43,6 +43,18 @@ def scores_json(score=2, quotes=None, n=6):
     return json.dumps({"criteria": {i: {"score": score, "quotes": list(q)} for i in IDS}})
 
 
+class QuoteLinkUrlTests(unittest.TestCase):
+    T = "See the [report](https://a.com/real-path?x=1) for details. Latency fell from 400ms to 120ms after the change."
+
+    def test_a_quoted_link_must_keep_its_full_url(self):
+        self.assertTrue(jh.quote_in_text("See the [report](https://a.com/real-path?x=1) for details.", self.T))
+        self.assertFalse(jh.quote_in_text("See the [report](https://a.com/FAKE?x=999) for details.", self.T))
+        self.assertFalse(jh.quote_in_text("See the [report](https://b.com/real-path?x=1) for details.", self.T))
+        self.assertFalse(jh.verify_quote("See the [report](https://a.com/FAKE?x=999) for details.", self.T))
+        # the format-stripped article carries only the host: the host form still matches there
+        self.assertTrue(jh.quote_in_text("See the report [source: a.com] for details.", jh.strip_format(self.T)))
+
+
 class RubricTests(unittest.TestCase):
     def test_rubric_v2_shape_and_hash(self):
         cats = RUBRIC["categories"]

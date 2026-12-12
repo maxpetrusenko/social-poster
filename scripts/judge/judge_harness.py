@@ -216,9 +216,18 @@ def norm_for_quote(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _quote_urls_in_text(quote: str, text: str) -> bool:
+    """A markdown link written out in a quote must name a URL the text links to, path and query included (the stripped form only
+    keeps the host). Text without any markdown link (the format-stripped article) carries no URL to compare, so only the host is checked."""
+    have = {m.group(2) for m in _QUOTE_LINK.finditer(text)}
+    if not have:
+        return True
+    return all(m.group(2) in have for m in _QUOTE_LINK.finditer(quote))
+
+
 def quote_in_text(quote: str, text: str) -> bool:
     q = norm_for_quote(quote).strip(" .…")
-    return bool(q) and q in norm_for_quote(text)
+    return bool(q) and q in norm_for_quote(text) and _quote_urls_in_text(quote, text)
 
 
 def verify_quote(quote: Any, text: str) -> bool:
@@ -226,7 +235,7 @@ def verify_quote(quote: Any, text: str) -> bool:
     if not isinstance(quote, str):
         return False
     q = norm_for_quote(quote).strip(" .…")
-    return len(q) >= MIN_QUOTE_CHARS and q in norm_for_quote(text)
+    return len(q) >= MIN_QUOTE_CHARS and q in norm_for_quote(text) and _quote_urls_in_text(quote, text)
 
 
 def extract_json(text: str) -> Optional[Any]:

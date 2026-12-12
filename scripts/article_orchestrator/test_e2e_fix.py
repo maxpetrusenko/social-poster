@@ -467,6 +467,40 @@ class RoundWithVerify(VerifyHelpers, RoundCase):
         self.assertIn("reused", row["usage_reason"])
         self.assertEqual(len([c for c in self.calls() if c["name"] == "hermes_deepseek" and c["kind"] == "rubric"]), 2)  # before + after only
 
+    def test_an_unknown_writer_family_is_recorded_as_not_independent(self):
+        # no write_v1 row and no judge config writer_family: the writer is unknown, whatever judge_blocks_publish says
+        self.assertEqual(self.make_v().run()["status"], "ok")
+        ind = self.record()["independence"]
+        self.assertFalse(ind["verifierIndependent"])
+        self.assertEqual(ind["independenceReason"], "writer_family_unknown")
+
+    def test_a_dry_run_rubric_after_is_not_reused_by_a_real_run(self):
+        self.seed_writer("gemini")
+        self.assertEqual(self.make_v().run()["status"], "ok")
+        p = os.path.join(self.pkg, "evals", "rubric-r1-after.json")
+        obj = json.load(open(p))
+        h = obj["article_hash"]
+        ctx = mock.Mock(pkg=self.pkg)
+        ctx.path = lambda rel: os.path.join(self.pkg, rel)
+        ctx.runner = mock.Mock(dry_run=False)
+        self.assertIsNotNone(verify.reusable_after(ctx, h, set()))
+        obj["dryRun"] = True
+        with open(p, "w") as fh:
+            json.dump(obj, fh)
+        self.assertIsNone(verify.reusable_after(ctx, h, set()))
+        ctx.runner = mock.Mock(dry_run=True)
+        self.assertIsNotNone(verify.reusable_after(ctx, h, set()))
+
+    def test_records_written_in_a_dry_run_carry_the_marker(self):
+        ctx = mock.Mock()
+        ctx.path = lambda rel: os.path.join(self.pkg, rel)
+        ctx.runner = mock.Mock(dry_run=True)
+        rounds._jwrite(ctx, "evals/x.json", {"a": 1})
+        self.assertTrue(json.load(open(os.path.join(self.pkg, "evals", "x.json")))["dryRun"])
+        ctx.runner = mock.Mock(dry_run=False)
+        rounds._jwrite(ctx, "evals/y.json", {"a": 1})
+        self.assertNotIn("dryRun", json.load(open(os.path.join(self.pkg, "evals", "y.json"))))
+
     def test_a_text_the_judge_did_not_score_is_scored_again_by_an_eligible_verifier(self):
         self.seed_writer("gemini")
         self.assertEqual(self.make_v().run()["status"], "ok")
@@ -836,6 +870,42 @@ class PreviewStage(TmpCase):
         self.assertIn("preview_dir_is_shadow_copy", log_rows(self.pkg)[-1]["reason"])
         self.assertTrue(os.path.isfile(stamp))  # and the stamp is left in place
 
+    def test_live_and_shadow_are_mutually_exclusive_before_any_stage(self):
+        cli = os.path.join(SCRIPTS, "run-article-orchestrator.py")
+        for argv in (["--live", "--shadow"], ["--shadow"]):
+            res = subprocess.run([sys.executable, cli, "--article-id", "x1"] + argv, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2, argv)
+            self.assertIn("shadow_preview_needs_shadow_root", res.stderr)
+        self.assertEqual(runner.main(["--article-id", "x1", "--live", "--shadow"]), 2)
+        with self.assertRaises(runner.GraphError):  # the same rule at the Runner, for any other caller
+            runner.Runner(self.pkg, shadow=False, shadow_preview=True)
+
+    def test_a_package_local_output_inside_a_forbidden_root_is_refused(self):
+        self.package()
+        with mock.patch.dict(os.environ, {"ARTICLE_FORBIDDEN_SITE_ROOTS": self.root}):
+            r = runner.Runner(self.pkg, shadow=True, only="preview", shadow_preview=True)
+            self.assertEqual(r.run()["status"], "failed")
+        self.assertIn("preview_site_root_refused", log_rows(self.pkg)[-1]["reason"])
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "preview-site")))
+
+    def test_resume_without_shadow_does_not_accept_the_shadow_preview(self):
+        self.package()
+        self.assertEqual(runner.Runner(self.pkg, shadow=True, only="preview", shadow_preview=True).run()["status"], "ok")
+        shadow_info = json.load(open(os.path.join(self.pkg, "evals", "preview.json")))
+        self.assertFalse(shadow_info["publishable"])
+        normal = runner.Runner(self.pkg, shadow=True, only="preview", resume=True)
+        self.assertNotEqual(normal.input_hash("preview"), runner.Runner(self.pkg, shadow=True, only="preview", shadow_preview=True).input_hash("preview"))
+        self.assertNotEqual(normal.input_hash("preview"), runner.Runner(self.pkg, shadow=True, only="preview", site_root=os.path.join(self.root, "s")).input_hash("preview"))
+        summary, calls = self.argv_seen(normal)
+        self.assertEqual(calls, [])  # not skipped as done: it ran again and stopped on the shadow stamp, typed
+        self.assertEqual(summary["status"], "failed", summary)
+        self.assertIn("preview_dir_is_shadow_copy", log_rows(self.pkg)[-1]["reason"])
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "evals", "preview.json")))  # the shadow record is gone, not kept as this run's
+        other = runner.Runner(self.pkg, shadow=True, only="preview", resume=True, site_root=os.path.join(self.root, "s"))
+        summary, calls = self.argv_seen(other)
+        self.assertEqual(len(calls), 1)  # a different site root is a different result: the exporter ran and judged it itself
+        self.assertEqual(summary["status"], "complete_not_publishable", summary)
+
     def test_a_missing_package_gate_result_is_also_a_typed_refusal(self):
         self.package()
         os.remove(os.path.join(self.pkg, "evals", "gate-pass.json"))
@@ -847,6 +917,41 @@ class PreviewStage(TmpCase):
         res = subprocess.run([sys.executable, os.path.join(SCRIPTS, "run-article-orchestrator.py"), "--help"], capture_output=True, text=True)
         self.assertIn("--shadow ", res.stdout.replace("\n", " ") + " ")
         self.assertFalse(runner.Runner(self.pkg, dry_run=True, shadow=True).shadow_preview)
+
+
+class ShadowRootGuard(TmpCase):
+    def refused(self, root, **kw):
+        with self.assertRaises(ValueError, msg=root):
+            runner.resolve_package("a1", root, **kw)
+
+    def test_a_shadow_root_in_the_checkout_or_the_live_site_root_is_refused(self):
+        for root in (os.path.join(REPO, "scripts"), REPO, os.path.join(REPO, "data", "article-workspace", "articles"),
+                     bodies.LIVE_SITE_ROOT, os.path.join(bodies.LIVE_SITE_ROOT, "public"), os.path.dirname(REPO)):
+            self.refused(root)
+        self.assertTrue(runner.resolve_package("a1", os.path.join(self.root, "shadow")).startswith(os.path.realpath(self.root)))
+
+    def test_a_case_alias_of_the_live_workspace_and_a_configured_root_are_refused(self):
+        live = os.path.join(self.root, "Live", "articles")
+        os.makedirs(live)
+        alias = os.path.join(self.root, "LIVE", "articles")
+        if os.path.exists(alias):  # case-insensitive file system
+            self.refused(alias, live=live)
+        other = os.path.join(self.root, "protected")
+        os.makedirs(other)
+        runner.resolve_package("a1", other)
+        with mock.patch.dict(os.environ, {"ARTICLE_FORBIDDEN_SITE_ROOTS": other}):
+            self.refused(other)
+            self.refused(os.path.join(other, "inner"))
+
+
+class GraphRegateCycle(unittest.TestCase):
+    def test_a_regate_cycle_in_a_custom_graph_is_a_typed_error(self):
+        st = lambda **kw: dict({"kind": "code", "timeout_s": 5, "needs": []}, **kw)
+        for g in ({"a": st(regate="a")}, {"a": st(regate=["b"]), "b": st(regate="c"), "c": st(regate="a")}):
+            with self.assertRaises(runner.GraphError) as cm:
+                runner.validate_graph({"stages": g})
+            self.assertIn("regate cycle", str(cm.exception))
+        runner.validate_graph({"stages": {"a": st(regate="b"), "b": st()}})
 
 
 class EntryPaths(TmpCase):
@@ -1063,6 +1168,38 @@ class TitleRecord(VerifyHelpers, RoundCase):
         g = self.record()["titleGate"]
         self.assertEqual(g["candidateCount"], 10)
         self.assertNotIn(h1, [c["title"] for c in g["candidates"]])
+
+    def test_empty_candidates_and_a_missing_first_draft_fail_typed(self):
+        put_file(os.path.join(self.pkg, "brief.yaml"), self.brief_of([""] * 5 + ["   "] * 3 + ["Real %d" % i for i in range(4)]))
+        self.assertEqual(self.make_v().run()["status"], "failed")
+        self.assertIn("title_candidates_below_10", self.rows("title_gate")[-1]["reason"])
+        put_file(os.path.join(self.pkg, "brief.yaml"), self.BRIEF)
+        r = self.make_v(only="title_gate", resume=True)
+        os.remove(os.path.join(self.pkg, "article-v1.md"))
+        self.assertEqual(r.run()["status"], "failed")
+        self.assertIn("title_lock_unverifiable", self.rows("title_gate")[-1]["reason"])
+        self.assertFalse(os.path.exists(os.path.join(self.pkg, "evals", "title-v2.json")))
+
+    def test_the_title_record_says_when_the_writer_family_is_unknown_and_follows_the_brief(self):
+        self.assertEqual(self.make_v().run()["status"], "ok")
+        rec = self.record()
+        self.assertTrue(rec["scorerIndependent"])
+        self.assertIsNone(rec["independenceReason"])
+        # a hand edit of the brief changes the stage's input hash: the record is not reused
+        r = self.make_v(only="title_gate", resume=True)
+        before = r.input_hash("title_gate")
+        put_file(os.path.join(self.pkg, "brief.yaml"), self.BRIEF + "# edited\n")
+        self.assertNotEqual(r.input_hash("title_gate"), before)
+        # with the original writer unknown (no write_v1 row) the record is not independent
+        log = os.path.join(self.pkg, "evals", "stage-log.jsonl")
+        rows = [json.loads(l) for l in open(log)]
+        with open(log, "w") as fh:
+            fh.writelines(json.dumps(x) + "\n" for x in rows if x.get("stage") not in ("write_v1", "gate_fix"))
+        put_file(os.path.join(self.pkg, "brief.yaml"), self.BRIEF)
+        self.assertEqual(self.make_v(only="title_gate").run()["status"], "ok")
+        rec = self.record()
+        self.assertFalse(rec["scorerIndependent"])
+        self.assertEqual(rec["independenceReason"], "writer_family_unknown")
 
     def test_brief_candidate_parser(self):
         self.assertEqual(len(verify.brief_title_candidates(self.BRIEF)), 10)

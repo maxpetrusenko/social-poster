@@ -420,10 +420,14 @@ def configured_forbidden_roots(runner=None):
     return [os.path.expanduser(x) for x in out]
 
 
-def forbidden_site_roots(runner):
-    floor = [runner.repo_root, os.environ.get("ARTICLE_WORKSPACE_DIR") or os.path.join(runner.repo_root, "data", "article-workspace"),
+def forbidden_roots(repo_root, runner=None):
+    floor = [repo_root, os.environ.get("ARTICLE_WORKSPACE_DIR") or os.path.join(repo_root, "data", "article-workspace"),
              os.path.expanduser("~/Desktop/Projects/social-poster"), LIVE_SITE_ROOT, os.environ.get("SITE_ROOT")]
     return [f for f in floor + configured_forbidden_roots(runner) if f]
+
+
+def forbidden_site_roots(runner):
+    return forbidden_roots(runner.repo_root, runner)
 
 
 def preview_site_root(ctx):
@@ -436,7 +440,7 @@ def preview_site_root(ctx):
         site, mode = os.path.abspath(os.path.expanduser(r.site_root)), "configured"
     else:
         site, mode = ctx.path("preview-site"), "package_local"
-    if mode == "configured" and (r.shadow or r.shadow_preview) and any(_inside(site, f) for f in forbidden_site_roots(r)):
+    if (r.shadow or r.shadow_preview) and any(_inside(site, f) for f in forbidden_site_roots(r)):  # package-local output included
         return None, "site_root_inside_checkout"
     return site, mode
 
@@ -461,6 +465,10 @@ def preview(ctx):
     if site is None:
         return {"ok": False, "reason": "preview_site_root_refused: " + mode}
     shadow = bool(ctx.runner.shadow_preview)
+    try:
+        os.remove(ctx.path("evals/preview.json"))  # an earlier (possibly shadow) record never stands for this run
+    except OSError:
+        pass
     version = {}
     try:
         with open(ctx.path("version.json")) as fh:

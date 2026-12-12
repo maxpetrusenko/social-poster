@@ -202,3 +202,13 @@ A stage id with a function in `bodies.py` (`REAL` table) runs it. A `"cmd": [...
 ## Version pin (`bodies.owns_version_json`)
 
 `revise` and the article ranking treat `version.json` as the orchestrator's own only when `writtenBy` is `article_orchestrator`, its `slug` is the package directory name, `articleHash` is the sha256 of the `articleFile` it names, and the package's `evals/stage-log.jsonl` holds an ok `write_v1` row followed by an ok `package_gate` row whose `extra.version_sha256` is the hash of that `version.json` and whose `article_hash` is the same `articleHash` (the `write_v1` hash must be one of the package's article texts or `gate_fix` snapshots). A copied version file or log, or an edited article, fails and keeps the pin. The log is a local file: this stops accidents and copies, not forgery.
+
+## Second-review rules
+
+- `--shadow` (allow-low-rating preview) needs `--shadow-root` (or `--dry-run`) and is refused with `--live`, in the CLI and in `Runner` (`shadow_preview_needs_shadow_root`). The forbidden-root check also covers the package-local `preview-site`, and `resolve_package` applies it (plus `preview_policy.json`) to the shadow package root.
+- The `preview` input hash includes `--shadow` and `--site-root`, and `title_gate` hashes `brief.yaml`: a resumed normal run never takes a shadow preview as its own, and `evals/preview.json` is removed when the preview stage starts.
+- `verifierIndependent` and `scorerIndependent` are false with `independenceReason: writer_family_unknown` when the original writer family is not in this package's stage log (and no judge config `writer_family`).
+- `title_gate` fails with `title_lock_unverifiable` when `article-v1.md` is missing; empty title candidates never count.
+- Records written in a dry run carry `dryRun: true`; a real run does not reuse them (`rubric-rN-after`, judge round).
+- A `regate` cycle in a custom graph is a `GraphError`.
+- A quote that writes out a markdown link must name a URL the text links to (path included).

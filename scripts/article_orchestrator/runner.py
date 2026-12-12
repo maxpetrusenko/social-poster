@@ -134,6 +134,14 @@ def validate_graph(graph, roles=None):
         mr = s.get("max_runs", GATE_FIX_CAP)
         if not isinstance(mr, int) or mr < 1 or mr > GATE_FIX_CAP:
             raise GraphError("stage %s: max_runs must be 1..%d" % (sid, GATE_FIX_CAP))
+    # regate chains: a stage that (through other stages) regates itself would recurse for ever
+    def regate_walk(sid, path):
+        for g in _regates(stages[sid]):
+            if g in path:
+                raise GraphError("graph has a regate cycle: %s" % " -> ".join(path + [g]))
+            regate_walk(g, path + [g])
+    for sid in stages:
+        regate_walk(sid, [sid])
     # cycle check (Kahn)
     indeg = {sid: len(s.get("needs", [])) for sid, s in stages.items()}
     queue = [sid for sid, n in indeg.items() if n == 0]
@@ -222,6 +230,10 @@ class Runner(object):
                  clock=None, video_id=None, site_root=None, tools_config=None):
         if video_id is not None and not (isinstance(video_id, str) and VIDEO_ID_RE.match(video_id)):
             raise GraphError("video id %r must match %s" % (str(video_id)[:20], VIDEO_ID_RE.pattern))
+        if shadow_preview and not shadow:
+            # a shadow preview skips the exporter's rating checks: it can only ever run in a shadow package, never a live one
+            raise GraphError("shadow_preview_needs_shadow_root: --shadow (allow-low-rating preview) requires --shadow-root; it cannot "
+                             "run on the live article workspace")
         self.video_id = video_id  # None = the picker's default (next video of the playlist)
         self.site_root = site_root  # None = the preview builds into <package>/preview-site
         self.tools_config = tools_config
@@ -634,6 +646,15 @@ class Runner(object):
             parts["hero"] = hero.hero_binding(self.pkg)
         if sid in (GATE_STAGE, "package_gate", HERO_GATE_STAGE):
             parts["article"] = self.article_hash()
+        if s.get("body", sid) == "preview":
+            # a shadow (--allow-low-rating) preview is another result than a normal one, and a preview built into another site root too
+            parts["preview_mode"] = {"shadow_preview": bool(self.shadow_preview), "site_root": os.path.abspath(self.site_root) if self.site_root else None}
+        if s.get("body", sid) == "title_gate":
+            try:
+                with open(os.path.join(self.pkg, "brief.yaml"), "rb") as fh:
+                    parts["brief"] = hashlib.sha256(fh.read()).hexdigest()  # the candidates the record scored
+            except OSError:
+                parts["brief"] = None
         if s.get("body", sid) in rounds.JUDGE_STAGE_BASES:
             # a judge result belongs to the exact pre-revision and revised texts: another article must not resume it
             parts["judge_texts"] = rounds.judge_text_hashes(self.pkg, sid, s)
@@ -942,7 +963,7 @@ def live_root(repo_root=REPO):
 
 
 def _inside(path, root):
-    return path == root or path.startswith(root + os.sep)
+    return bodies._inside(path, root)  # real paths, inode, and case-insensitive where the file system is
 
 
 def resolve_package(article_id, root, live=None, shadow=True):
@@ -966,11 +987,14 @@ def resolve_package(article_id, root, live=None, shadow=True):
     real_root = os.path.realpath(root)
     if _inside(real_root, live) or _inside(live, real_root):
         raise ValueError("shadow root %s equals, contains or sits inside the live workspace %s" % (real_root, live))
+    for f in bodies.forbidden_roots(REPO):  # this checkout, the workspace, the social-poster checkout, the live site root, config additions
+        if _inside(real_root, f) or _inside(f, real_root):
+            raise ValueError("shadow root %s equals, contains or sits inside the protected root %s" % (real_root, f))
     pkg = os.path.join(real_root, article_id)
     if os.path.islink(pkg):
         raise ValueError("package dir %s is a symlink" % pkg)
     real_pkg = os.path.realpath(pkg)
-    if real_pkg == real_root or not _inside(real_pkg, real_root) or _inside(real_pkg, live):
+    if real_pkg == real_root or not _inside(real_pkg, real_root) or _inside(real_pkg, live) or any(_inside(real_pkg, f) for f in bodies.forbidden_roots(REPO)):
         raise ValueError("package path %s is not strictly inside the shadow root or reaches the live workspace" % real_pkg)
     return real_pkg
 
@@ -1003,6 +1027,10 @@ def main(argv=None):
     shadow_root = a.shadow_root
     if a.dry_run and not shadow_root:
         shadow_root = tempfile.mkdtemp(prefix="orch-dry-")
+    if a.shadow_preview and (a.live or not shadow_root):
+        print("refusing: shadow_preview_needs_shadow_root: --shadow needs --shadow-root (or --dry-run) and cannot be combined with --live",
+              file=sys.stderr)
+        return 2
     if a.live and (shadow_root or a.dry_run):
         print("refusing: --live cannot be combined with --shadow-root or --dry-run", file=sys.stderr)
         return 2

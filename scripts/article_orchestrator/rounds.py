@@ -203,6 +203,8 @@ def _jload(ctx, rel, default=None):
 
 
 def _jwrite(ctx, rel, obj):
+    if getattr(ctx.runner, "dry_run", False) is True and isinstance(obj, dict):
+        obj = dict(obj, dryRun=True)  # marked, so a real run never reuses a fake result
     bodies.write(ctx, rel, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
 
 

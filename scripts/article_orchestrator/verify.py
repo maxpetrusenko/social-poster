@@ -63,6 +63,14 @@ def feedback_families(ctx):
     return fams
 
 
+def _independent(r, route, excluded):
+    """False when the family that wrote the text is not known (a package written outside this run's stage log and no judge config
+    writer_family): independence cannot be shown then, whatever judge_blocks_publish says. Otherwise the route is not an excluded family."""
+    if r.original_writer_family()[1] == "unknown":
+        return False
+    return bool(r.dry_run or route["family"] not in excluded)
+
+
 def excluded_families(ctx):
     """Families the verifier may not be: every one that wrote or revised this text, and every one that gave feedback on it."""
     return set(ctx.runner.author_families()) | feedback_families(ctx)
@@ -125,7 +133,7 @@ def judge_findings(ctx, h):
     if not recs:
         return ["judge round: no record"], None
     rec = _report(ctx, os.path.relpath(recs[-1], ctx.pkg)) or {}
-    if rec.get("article_hash") != h:
+    if rec.get("article_hash") != h or (rec.get("dryRun") and not ctx.runner.dry_run):
         return ["judge round: the record is not bound to the final text"], rec
     return list(rec.get("worse_or_incomplete") or []), rec
 
@@ -138,6 +146,8 @@ def reusable_after(ctx, h, excluded):
     for p in reversed(files):
         obj = _report(ctx, os.path.relpath(p, ctx.pkg))
         if not isinstance(obj, dict) or obj.get("no_verdict") or obj.get("article_hash") != h or obj.get("total10") is None:
+            continue
+        if obj.get("dryRun") and not ctx.runner.dry_run:  # a dry run's fake result never stands for a real one
             continue
         judge = obj.get("judge") or {}
         if judge.get("family") and judge["family"] not in excluded:
@@ -249,7 +259,8 @@ def verify_score(ctx):
                    "categories": score.get("categories"), "status": score.get("status")},
         "independence": {"writerFamily": r.original_writer_family()[0], "authorFamilies": sorted(r.author_families()),
                          "feedbackFamilies": sorted(feedback_families(ctx)), "verifierFamily": route["family"],
-                         "verifierIndependent": bool(r.dry_run or route["family"] not in excluded)},
+                         "verifierIndependent": _independent(r, route, excluded),
+                         "independenceReason": "writer_family_unknown" if r.original_writer_family()[1] == "unknown" else None},
         "judgeRound": {"round": (round_rec or {}).get("round"), "pairwise": ((round_rec or {}).get("pairwise") or {}).get("detail")},
         "createdAt": model_call.now_iso(),
     }
@@ -366,10 +377,12 @@ def title_record(ctx):
     if not title or not subtitle:
         return {"ok": False, "reason": "title_record_no_h1_or_h3: the article has no `# title` and `### subtitle`"}
     first = bodies.read(ctx, "article-v1.md")
-    lock_held = (rounds.title_of(first) == title) if first else None  # the lock is the H1; feedback may still revise the subtitle
+    if not first:
+        return {"ok": False, "reason": "title_lock_unverifiable: no article-v1.md to compare the H1 with"}
+    lock_held = rounds.title_of(first) == title  # the lock is the H1; feedback may still revise the subtitle
     if lock_held is False:
         return {"ok": False, "reason": "title_changed_after_lock: the H1 differs from article-v1.md"}
-    subtitle_revised = bool(first) and subtitle_of(first) != subtitle
+    subtitle_revised = subtitle_of(first) != subtitle
     cands = brief_title_candidates(bodies.read(ctx, "brief.yaml"))
     listed = len(cands)
     cands = distinct_alternatives(cands, title)  # ten identical lines, or the chosen title again, are not ten alternatives
@@ -402,7 +415,7 @@ def title_record(ctx):
         raise VerifierOutage("no verifier route gave valid title scores: " + rounds._failure_text(skipped)[:300])
     rows = [{"title": t, "subtitle": st, "titleScore": scores[i][0], "subtitleScore": scores[i][1]} for i, (t, st) in enumerate(cands)]
     sel = {"title": title, "subtitle": subtitle, "titleScore": scores[len(cands)][0], "subtitleScore": scores[len(cands)][1]}
-    checks = [{"id": "title_lock_held", "ok": lock_held is not False, "detail": ("H1 equals article-v1.md; subtitle %s" % ("revised by the feedback round" if subtitle_revised else "unchanged")) if lock_held else "no article-v1.md to compare"},
+    checks = [{"id": "title_lock_held", "ok": lock_held, "detail": "H1 equals article-v1.md; subtitle %s" % ("revised by the feedback round" if subtitle_revised else "unchanged")},
               {"id": "candidates_at_least_10", "ok": len(rows) >= TITLE_MIN_CANDIDATES, "detail": "%d distinct candidates besides the article title (%d listed)" % (len(rows), listed)},
               {"id": "all_pairs_scored", "ok": True, "detail": "%d pairs" % len(items)},
               {"id": "bound_to_article_hash", "ok": True, "detail": h}]
@@ -412,7 +425,8 @@ def title_record(ctx):
            "titleGate": {"candidateCount": len(rows), "candidates": rows, "selected": sel, "chosenTitleScore": sel["titleScore"],
                          "chosenSubtitleScore": sel["subtitleScore"], "minimumScore": TITLE_MIN_SCORE, "meetsMinimum": meets,
                          "scale": "clickability, 1 to 10, scored by a verifier route", "titleLocked": True, "subtitleRevised": subtitle_revised, "checks": checks},
-           "scorer": route, "scorerIndependent": bool(r.dry_run or route["family"] not in excluded),
+           "scorer": route, "scorerIndependent": _independent(r, route, excluded),
+           "independenceReason": "writer_family_unknown" if r.original_writer_family()[1] == "unknown" else None,
            "source": "brief.yaml title_candidates plus the article's own title and subtitle",
            "note": "The title is locked after strategy_brief; the candidates are the brief's, not new ones.", "createdAt": model_call.now_iso()}
     rounds._jwrite(ctx, rel, rec)
