@@ -301,6 +301,23 @@ def brief_title_candidates(brief_text):
     return out
 
 
+def normalise_title(t):
+    """Comparison key for a title: case-folded, whitespace collapsed, quotes and trailing punctuation dropped."""
+    t = re.sub(r"\s+", " ", str(t or "")).strip().casefold()
+    return t.strip(" \t\"'`\u201c\u201d\u2018\u2019").rstrip(" .!?:;,\u2026\u2013\u2014-").strip(" \"'`\u201c\u201d\u2018\u2019")
+
+
+def distinct_alternatives(cands, h1):
+    """The brief's candidates with repeats (same normalised title) and the article's own H1 taken out, first occurrence kept. Nothing is added."""
+    seen, out = {normalise_title(h1)}, []
+    for t, st in cands:
+        k = normalise_title(t)
+        if k and k not in seen:
+            seen.add(k)
+            out.append((t, st))
+    return out
+
+
 def title_score_prompt(items):
     lines = "\n".join("%d. TITLE: %s | SUBTITLE: %s" % (i, t, st) for i, (t, st) in enumerate(items))
     hooks = "\n".join("- " + h for h in _REFERENCE_HOOKS)
@@ -354,8 +371,11 @@ def title_record(ctx):
         return {"ok": False, "reason": "title_changed_after_lock: the H1 differs from article-v1.md"}
     subtitle_revised = bool(first) and subtitle_of(first) != subtitle
     cands = brief_title_candidates(bodies.read(ctx, "brief.yaml"))
+    listed = len(cands)
+    cands = distinct_alternatives(cands, title)  # ten identical lines, or the chosen title again, are not ten alternatives
     if len(cands) < TITLE_MIN_CANDIDATES:
-        return {"ok": False, "reason": "title_candidates_below_%d: brief.yaml holds %d" % (TITLE_MIN_CANDIDATES, len(cands))}
+        return {"ok": False, "reason": "title_candidates_below_%d: brief.yaml lists %d, %d distinct besides the article's own title" % (
+            TITLE_MIN_CANDIDATES, listed, len(cands))}
     rel = "evals/title-v%d.json" % ver
     rounds._remove(ctx, rel)
     items = list(cands) + [(title, subtitle)]
@@ -383,7 +403,7 @@ def title_record(ctx):
     rows = [{"title": t, "subtitle": st, "titleScore": scores[i][0], "subtitleScore": scores[i][1]} for i, (t, st) in enumerate(cands)]
     sel = {"title": title, "subtitle": subtitle, "titleScore": scores[len(cands)][0], "subtitleScore": scores[len(cands)][1]}
     checks = [{"id": "title_lock_held", "ok": lock_held is not False, "detail": ("H1 equals article-v1.md; subtitle %s" % ("revised by the feedback round" if subtitle_revised else "unchanged")) if lock_held else "no article-v1.md to compare"},
-              {"id": "candidates_at_least_10", "ok": len(rows) >= TITLE_MIN_CANDIDATES, "detail": "%d candidates" % len(rows)},
+              {"id": "candidates_at_least_10", "ok": len(rows) >= TITLE_MIN_CANDIDATES, "detail": "%d distinct candidates besides the article title (%d listed)" % (len(rows), listed)},
               {"id": "all_pairs_scored", "ok": True, "detail": "%d pairs" % len(items)},
               {"id": "bound_to_article_hash", "ok": True, "detail": h}]
     meets = sel["titleScore"] >= TITLE_MIN_SCORE and sel["subtitleScore"] >= TITLE_MIN_SCORE
