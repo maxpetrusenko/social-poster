@@ -214,7 +214,8 @@ class StageCtx(object):
         deadline = self.deadline if until is None else min(self.deadline, until)
         res = model_call.call_role(r.roles, role, prompt, deadline, on_attempt=on_attempt,
                                    only=eff_only, exclude=self.exclude, skip_families=skip,
-                                   fake=r.dry_run, fake_text=fake_text, after_fallback=self.after_fallback)
+                                   fake=r.dry_run, fake_text=fake_text, after_fallback=self.after_fallback,
+                                   gateway_ctx=self)
         need = int(self.stage.get("min_chars", 0) or 0)
         if need and len((res.text or "").strip()) < need:
             raise model_call.Malformed("output has %d chars, stage %s needs at least %d"

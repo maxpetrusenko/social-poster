@@ -196,7 +196,6 @@ class GatewayRetry(TmpCase):
                  ("gateway_draining", 1, "Error: Gateway draining: update_paused"),
                  ("gateway_starting", 1, "Error: Gateway starting: deadline"),
                  ("gateway_starting", 1, "Error: Gateway absent: not_ready"),
-                 ("gateway_not_sent", 1, "Gateway disconnected before the request was sent; nothing was sent."),
                  ("connection_refused", 1, "Error: [Errno 61] Connection refused to hermes gateway"),
                  ("connection_refused", 1, "connect ECONNREFUSED 127.0.0.1:8642"),
                  ("connection_reset", 1, "Error: gateway connection reset by peer"),
@@ -217,6 +216,13 @@ class GatewayRetry(TmpCase):
         self.assertIsNone(model_call.gateway_transport_reason(1, "Error: rate limited"))
         self.assertIsNone(model_call.gateway_transport_reason(1, "x " * 400 + REAL_ERR))
         self.assertIsNone(model_call.gateway_transport_reason(1, "Error: request timed out"))
+        # NOT_SENT is raised per RPC, so it can appear while the turn already runs: a retry could bill the turn twice
+        self.assertIsNone(model_call.gateway_transport_reason(
+            1, "Error: Gateway disconnected before the request was sent; nothing was sent."))
+        # anchored: the same words in the middle of a line are not a signature
+        for text in ("note: Error: Gateway draining: not_ready", "the model wrote Gateway inaccessible: incomplete_control_response",
+                     "warn Gateway starting: deadline"):
+            self.assertIsNone(model_call.gateway_transport_reason(1, text), text)
         # deliberately not retried: auth/config faults, operator states, crashes on start, unknown outcome
         for text in ("Error: Gateway inaccessible: authorization", "Error: Gateway inaccessible: profile_mismatch",
                      "Error: Gateway inaccessible: unsafe_control_permissions", "Error: Gateway conflict: not_ready",
@@ -224,7 +230,7 @@ class GatewayRetry(TmpCase):
                      "Gateway disconnected; turn outcome is unknown. Resume the printed session ID",
                      "Gateway connection failed; no local fallback"):
             self.assertIsNone(model_call.gateway_transport_reason(1, text), text)
-        self.assertEqual(len(model_call.GATEWAY_TRANSPORT_PATTERNS), 7)  # one test case above per table entry
+        self.assertEqual(len(model_call.GATEWAY_TRANSPORT_PATTERNS), 6)  # one test case above per table entry
 
     def test_draining_signature_is_retried_end_to_end(self):
         self.fake_hermes(1, stderr="Error: Gateway draining: not_ready")
@@ -253,6 +259,48 @@ class GatewayRetry(TmpCase):
         self.assertEqual(calls, ["hermes_a", "claude_c"])  # the paid hermes route was not called; the non-hermes route was
         self.assertEqual(res.provider, "claude_c")
         self.assertIn("skipped: hermes gateway unreachable", skipped[1]["reason"])
+
+    def test_not_sent_text_is_a_normal_failure_not_a_retry(self):
+        self.fake_hermes(99, stderr="Error: Gateway disconnected before the request was sent; nothing was sent.")
+        ex, rows = self.call()
+        self.assertNotIsInstance(ex, (model_call.GatewayTransport, model_call.GatewayUnreachable))
+        self.assertEqual(self.calls(), 1)
+        self.assertEqual(self.sleeps, [])
+
+    def ctx_call(self, ctx):
+        rows = []
+        try:
+            res = model_call.call_role(hermes_roles(), "writer", "prompt", time.monotonic() + 1000, on_attempt=rows.append,
+                                       gateway_ctx=ctx)
+        except model_call.ModelError as ex:
+            model_call.note_gateway_down(ctx, ex, {"name": "h"})
+            return ex, rows
+        return res, rows
+
+    def test_a_down_route_waits_once_per_stage_then_probes_with_one_attempt(self):
+        ctx = mock.Mock(gateway_down_by=None)
+        self.fake_hermes(99)
+        ex, _ = self.ctx_call(ctx)
+        self.assertEqual(self.sleeps, [20, 60])
+        self.assertEqual(ctx.gateway_down_by, "h")
+        for _i in range(3):  # later calls (rubric runs, judge attempts): one attempt each, no waits
+            ex, rows = self.ctx_call(ctx)
+            self.assertEqual(ex.reason, "hermes_gateway_unreachable_after_1_attempts")
+            self.assertIn("probe after a known outage", str(ex))
+            self.assertEqual(len(rows), 1)
+        self.assertEqual(self.sleeps, [20, 60])  # total mocked sleep: the first call's waits only
+        self.assertEqual(self.calls(), 3 + 3)
+
+    def test_a_successful_probe_clears_the_marker_so_other_hermes_routes_run_again(self):
+        ctx = mock.Mock(gateway_down_by="h")
+        other = {"name": "hermes_b", "kind": "exec", "cmd": ["hermes"]}
+        self.assertTrue(model_call.skip_for_gateway(ctx, other))
+        self.fake_hermes(0)
+        res, rows = self.ctx_call(ctx)
+        self.assertEqual(res.text, "fine")
+        self.assertEqual(self.sleeps, [])
+        self.assertIsNone(ctx.gateway_down_by)
+        self.assertFalse(model_call.skip_for_gateway(ctx, other))
 
     def test_quota_text_stays_quota(self):
         self.fake_hermes(99, stderr="Usage Limit Reached, resets in 4 days")

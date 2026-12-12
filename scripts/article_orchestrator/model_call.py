@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 
 try:
@@ -161,16 +162,17 @@ GATEWAY_CONTEXT = r"(?:\bgateway\b|127\.0\.0\.1|\blocalhost\b|\[::1\])"
 #   Gateway could not start: <startup report>     Gateway disconnected; turn outcome is unknown ...
 #   Gateway disconnected before the request was sent; nothing was sent.   Gateway connection failed; no local fallback
 # Retried: draining and starting/absent (the gateway is exiting, restarting or not up yet; seen: `Gateway draining: not_ready`),
-# `Gateway inaccessible` only with the transient reasons incomplete_control_response (seen) and control_timeout, and the
-# "nothing was sent" disconnect. Left out on purpose: inaccessible with any other reason (profile_mismatch, authorization,
+# `Gateway inaccessible` only with the transient reasons incomplete_control_response (seen) and control_timeout.
+# Left out on purpose: the "nothing was sent" disconnect (NOT_SENT is raised per RPC, so a follow-up RPC can print it while the
+# turn is already running and a retry could bill the turn twice); inaccessible with any other reason (profile_mismatch, authorization,
 # unsafe_* and invalid_* are configuration or auth faults), conflict and incompatible (need an operator or an update),
 # `could not start` (the daemon crashed on startup: not transient), `outcome is unknown` (the request may have been
 # processed), `connection failed; no local fallback` (also raised for OSErrors after the request was sent).
 GATEWAY_TRANSPORT_PATTERNS = (
-    ("gateway_inaccessible", re.compile(r"\bGateway inaccessible: (?:incomplete_control_response|control_timeout)\b", re.I)),
-    ("gateway_draining", re.compile(r"\bGateway draining: ", re.I)),
-    ("gateway_starting", re.compile(r"\bGateway (?:starting|absent): ", re.I)),
-    ("gateway_not_sent", re.compile(r"\bGateway disconnected before the request was sent; nothing was sent\b", re.I)),
+    # anchored to the start of a stderr line (the CLI prints `Error: Gateway <state>: <reason>`), so quoted text mid-line never matches
+    ("gateway_inaccessible", re.compile(r"^(?:Error: )?Gateway inaccessible: (?:incomplete_control_response|control_timeout)\b", re.I)),
+    ("gateway_draining", re.compile(r"^(?:Error: )?Gateway draining: ", re.I)),
+    ("gateway_starting", re.compile(r"^(?:Error: )?Gateway (?:starting|absent): ", re.I)),
     ("connection_refused", re.compile(GATEWAY_CONTEXT + r".*(?:\bconnection refused\b|\bECONNREFUSED\b)|"
                                       r"(?:\bconnection refused\b|\bECONNREFUSED\b).*" + GATEWAY_CONTEXT, re.I)),
     ("connection_reset", re.compile(GATEWAY_CONTEXT + r".*(?:\bconnection reset\b|\bECONNRESET\b)|"
@@ -190,7 +192,23 @@ def is_hermes(provider):
 def note_gateway_down(ctx, ex, p):
     """Record on the stage context that provider p's call failed because the Hermes gateway stayed unreachable."""
     if isinstance(ex, GatewayUnreachable):
-        ctx.gateway_down_by = p["name"]
+        with _GATEWAY_MARK:
+            ctx.gateway_down_by = p["name"]
+
+
+_GATEWAY_MARK = threading.Lock()  # guards only the read-modify-write of a stage context's marker; the state is per context
+
+
+def clear_gateway_down(ctx):
+    """A Hermes call of this stage succeeded: the gateway is back, other Hermes routes may run again."""
+    with _GATEWAY_MARK:
+        if isinstance(getattr(ctx, "gateway_down_by", None), str):
+            ctx.gateway_down_by = None
+
+
+def is_gateway_probe(ctx, p):
+    """The route p already ended hermes_gateway_unreachable_* in this stage: its next call is one probe, no waits."""
+    return is_hermes(p) and getattr(ctx, "gateway_down_by", None) == p["name"]
 
 
 def skip_for_gateway(ctx, p):
@@ -523,28 +541,29 @@ def run_exec(provider, prompt, timeout, env, cwd, patterns):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_exec_retrying(provider, prompt, deadline, env, cwd, patterns, record=None):
+def run_exec_retrying(provider, prompt, deadline, env, cwd, patterns, record=None, probe=False):
     """run_exec, plus a bounded retry of Hermes gateway transport failures only.
 
     deadline is a time.monotonic() value. After a transport failure it waits GATEWAY_RETRY_WAITS[n] and tries again, at
     most len(GATEWAY_RETRY_WAITS) more times, and never waits past the deadline: when the remaining budget is not larger
     than the wait it fails now. record(ex, attempt, wait_s) is called before each wait and record(None, next_attempt, 0) after it. Every other outcome, including
-    a model timeout, is exactly run_exec's."""
+    a model timeout, is exactly run_exec's. probe=True (the route already found the gateway down earlier in this stage):
+    exactly one attempt, no waits."""
     attempt = 0
     while True:
         attempt += 1
         try:
             return run_exec(provider, prompt, deadline - time.monotonic(), env, cwd, patterns)
         except GatewayTransport as ex:
-            waits = GATEWAY_RETRY_WAITS
+            waits = () if probe else GATEWAY_RETRY_WAITS
             wait = waits[attempt - 1] if attempt <= len(waits) else None
             if wait is None or deadline - time.monotonic() <= wait + GATEWAY_MIN_ATTEMPT_S:
-                why = "retries exhausted" if wait is None else "stage deadline leaves no room for the %ss wait plus a %ss attempt" % (wait, GATEWAY_MIN_ATTEMPT_S)
+                why = ("probe after a known outage in this stage" if probe else "retries exhausted") if wait is None else "stage deadline leaves no room for the %ss wait plus a %ss attempt" % (wait, GATEWAY_MIN_ATTEMPT_S)
                 raise GatewayUnreachable("hermes gateway unreachable after %d attempt(s), %s; last: %s" % (attempt, why, ex),
                                          provider["name"], ex.stderr, ex.exit_code, attempts=attempt,
                                          extra={"gateway_retry": {"attempt": attempt, "reason": "gateway_transport",
                                                                   "pattern": getattr(ex, "pattern", None), "wait_s": 0,
-                                                                  "gave_up": why}})
+                                                                  "gave_up": why, "probe": bool(probe) or None}})
             if record:
                 record(ex, attempt, wait)
             _sleep(wait)
@@ -566,7 +585,7 @@ def now_iso(ts=None):
 
 
 def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude=(), skip_families=(),
-              fake=False, fake_text=None, cwd=None, patterns=None, after_fallback=False, providers=None):
+              fake=False, fake_text=None, cwd=None, patterns=None, after_fallback=False, providers=None, gateway_ctx=None):
     """Call the first working provider of a role. deadline is a time.monotonic() value.
 
     on_attempt(dict) gets one dict per provider attempt: provider, model, family, billing, start, end, seconds,
@@ -627,7 +646,10 @@ def call_role(roles, role, prompt, deadline, on_attempt=None, only=None, exclude
                     text, usage, ureason, rc, err, reported = run_claude_cli(p, prompt, remaining, env, cwd, patterns)
                 elif p["kind"] == "exec":
                     text, usage, ureason, rc, err, reported = run_exec_retrying(p, prompt, deadline, env, cwd, patterns,
-                                                                                record=record_retry)
+                                                                                record=record_retry,
+                                                                                probe=gateway_ctx is not None and is_gateway_probe(gateway_ctx, p))
+                    if gateway_ctx is not None and is_hermes(p):
+                        clear_gateway_down(gateway_ctx)
                 else:
                     raise ProviderFailed("unknown provider kind %s" % p.get("kind"), p["name"])
                 if reported is not None:
