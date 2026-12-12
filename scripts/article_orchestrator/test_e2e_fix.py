@@ -296,7 +296,7 @@ class VideoIdTests(TmpCase):
 
     def test_the_picker_script_validates_the_id_itself(self):
         script = os.path.join(SCRIPTS, "pick-next-playlist-video.mjs")
-        ok = subprocess.run(["node", script, "--video-id", "KSRsR7eSu7A"], capture_output=True, text=True)
+        ok = subprocess.run(["node", script, "--no-record", "--video-id", "KSRsR7eSu7A"], capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertEqual(json.loads(ok.stdout)["videoId"], "KSRsR7eSu7A")
         for bad in ("bad;id", "short", ""):

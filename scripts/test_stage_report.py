@@ -385,6 +385,21 @@ class ResumeAndActiveTime(unittest.TestCase):
         self.assertEqual(by["write_v1"]["token_source"], "stage_log")
         self.assertEqual(sr.report_from_stage_log("/tmp/x", self.rows())["totals"]["input_tokens"], 950)
 
+    def test_the_prepublish_review_is_its_own_row_after_the_title_gate_with_its_tokens(self):
+        def row(stage, start, end, **kw):
+            d = {"stage": stage, "status": "ok", "start": "2026-12-11T10:%s.000Z" % start, "end": "2026-12-11T10:%s.000Z" % end}
+            d.update(kw)
+            return d
+        rows = [row("title_gate", "00:00", "00:20", provider="v", model="m", usage={"input": 900, "output": 40}),
+                row("prepublish", "00:20", "01:10", provider="v", model="m", usage={"input": 21000, "output": 1800, "cache_read": None}),
+                row("package_gate", "01:10", "01:12")]
+        rep = sr.report_from_stage_log("/tmp/x", rows)
+        self.assertEqual([r["id"] for r in rep["stages"]], ["title_gate", "prepublish", "package_gate"])
+        pp = rep["stages"][1]
+        self.assertEqual((pp["wall_s"], pp["input_tokens"], pp["output_tokens"], pp["api_calls"], pp["model"]), (50.0, 21000, 1800, 1, "m"))
+        self.assertEqual(rep["totals"]["input_tokens"], 21900)
+        self.assertIn("prepublish", sr.render_markdown(rep))
+
     def test_markdown_names_active_and_elapsed(self):
         md = sr.render_markdown(sr.report_from_stage_log("/tmp/x", self.rows()))
         self.assertIn("Active ", md)

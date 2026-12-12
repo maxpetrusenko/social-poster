@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 // is about 6x the slowest file, headroom for a loaded CI runner.
 const ROOT = path.resolve(__dirname, "../../..");
 const run = promisify(execFile);
-const FILES = ["test_orchestrator", "test_hero", "test_rounds", "test_intake", "test_research", "test_research_web", "test_research_fix2", "test_e2e_fix"];
+const FILES = ["test_orchestrator", "test_hero", "test_rounds", "test_intake", "test_research", "test_research_web", "test_research_fix2", "test_e2e_fix", "test_prepublish", "test_followups"];
 const LIMIT_MS = 120_000;
 
 // One Python suite at a time (plain `it`, run in order): nine concurrent suites with subprocesses starved the other vitest files on a

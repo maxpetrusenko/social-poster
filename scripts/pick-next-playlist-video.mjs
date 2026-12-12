@@ -24,7 +24,9 @@ const priorityPath = process.env.PLAYLIST_PRIORITY_FILE || path.join(workspaceRo
 const playlistUrl = process.env.YOUTUBE_MEDIUM_PLAYLIST_URL || DEFAULT_PLAYLIST_URL;
 
 // --video-id ID: run this video instead of the playlist's next one. The id is checked against the strict YouTube id pattern
-// before anything else happens; no playlist fetch, no run-state change. Exit 2 on a bad id.
+// before anything else happens; no playlist fetch. Exit 2 on a bad id. The pick is recorded in the same run state the default
+// pick uses (recordPick: attempts count and today's marker), so the weekly job cannot pick this video again for the same
+// attempt budget; with --no-record (the orchestrator's --shadow mode) nothing is written and the output says so.
 const videoIdFlag = args.indexOf("--video-id");
 if (videoIdFlag >= 0) {
   const wanted = args[videoIdFlag + 1] ?? "";
@@ -32,7 +34,18 @@ if (videoIdFlag >= 0) {
     console.error(`pick-next-playlist-video: --video-id must be 11 characters of [A-Za-z0-9_-], got ${JSON.stringify(wanted.slice(0, 20))}`);
     process.exit(2);
   }
-  console.log(JSON.stringify({ videoId: wanted, title: "", reason: "requested with --video-id", requested: true, alreadyPicked: false }));
+  const attempt = noRecord ? undefined : recordPick(workspaceRoot, wanted, today);
+  console.log(
+    JSON.stringify({
+      videoId: wanted,
+      title: "",
+      reason: "requested with --video-id",
+      requested: true,
+      alreadyPicked: false,
+      recorded: !noRecord,
+      attempt,
+    }),
+  );
   process.exit(0);
 }
 

@@ -90,9 +90,11 @@ def owns_version_json(pkg_dir):
         with open(os.path.join(pkg_dir, "evals", "stage-log.jsonl")) as fh:
             for line in fh:
                 try:
-                    rows.append(json.loads(line))
+                    row = json.loads(line)
                 except ValueError:
-                    pass
+                    continue
+                if not (isinstance(row, dict) and row.get("dry_run")):  # a dry run's fake rows never stand for a real write or gate
+                    rows.append(row)
         slug, art_name, art_hash = ver.get("slug"), ver.get("articleFile"), ver.get("articleHash")
         if not sha or slug != os.path.basename(os.path.realpath(pkg_dir)) or not isinstance(art_name, str) \
                 or not ARTICLE_RE.match(art_name) or not art_hash or _file_sha(os.path.join(pkg_dir, art_name)) != art_hash:
@@ -420,9 +422,39 @@ def configured_forbidden_roots(runner=None):
     return [os.path.expanduser(x) for x in out]
 
 
-def forbidden_roots(repo_root, runner=None):
+LIVE_RELATIVE_ROOTS = ("Desktop/Projects/social-poster", "Desktop/Projects/social-poster/data/article-workspace",
+                       "Desktop/Projects/maxpetrusenko.com/nextjs")  # the live checkout, live article workspace and live site, under a home directory
+
+
+def home_dirs():
+    """The running user's home directory as the environment gives it (HOME) and as the password database gives it, so a changed
+    HOME cannot move the floor. Distinct, in that order."""
+    out = [os.path.expanduser("~")]
+    try:
+        import pwd
+        out.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        pass
+    seen = []
+    for h in out:
+        if h and h != "~" and h not in seen:
+            seen.append(h)
+    return seen
+
+
+def live_roots(homes=None):
+    """The live roots of the host the code runs on: LIVE_SITE_ROOT (the exporter's own default, one host's absolute path) and the
+    live checkout, live article workspace and live site under each home directory. On the Mac mini (home /Users/maxsmacmini) the
+    floor names that host's paths without any config."""
+    out = [LIVE_SITE_ROOT]
+    for h in (home_dirs() if homes is None else homes):
+        out += [os.path.join(h, rel) for rel in LIVE_RELATIVE_ROOTS]
+    return out
+
+
+def forbidden_roots(repo_root, runner=None, homes=None):
     floor = [repo_root, os.environ.get("ARTICLE_WORKSPACE_DIR") or os.path.join(repo_root, "data", "article-workspace"),
-             os.path.expanduser("~/Desktop/Projects/social-poster"), LIVE_SITE_ROOT, os.environ.get("SITE_ROOT")]
+             os.environ.get("SITE_ROOT")] + live_roots(homes)
     return [f for f in floor + configured_forbidden_roots(runner) if f]
 
 
@@ -513,6 +545,11 @@ def preview(ctx):
 def title_gate(ctx):
     from . import verify as verify_mod
     return verify_mod.title_record(ctx)
+
+
+def prepublish(ctx):
+    from . import verify as verify_mod
+    return verify_mod.prepublish_record(ctx)
 
 
 def verify_score(ctx):
@@ -756,7 +793,7 @@ def hero_gate(ctx):
     return res
 
 
-REAL = {"preflight": preflight, "verify_score": verify_score, "title_gate": title_gate, "pick": pick, "intake": intake, "research": research, "research_gate": research_gate,
+REAL = {"preflight": preflight, "verify_score": verify_score, "title_gate": title_gate, "prepublish": prepublish, "pick": pick, "intake": intake, "research": research, "research_gate": research_gate,
         "pre_review_gate": pre_review_gate, "package_gate": package_gate, "preview": preview,
         "write_v1": write_v1, "strategy_brief": strategy_brief, "gate_fix": gate_fix, "hero_brief": hero_brief,
         "hero_image": hero_image, "hero_gate": hero_gate}
