@@ -571,6 +571,11 @@ def _row_interval(r):
     sec = r.get("seconds")
     if isinstance(sec, (int, float)) and not isinstance(sec, bool) and sec > hi - lo:
         lo = hi - float(sec)
+    ex = r.get("extra")
+    gr = ex.get("gateway_retry") if isinstance(ex, dict) else None
+    wait = gr.get("wait_s") if isinstance(gr, dict) else None
+    if isinstance(wait, (int, float)) and not isinstance(wait, bool) and wait > 0:
+        hi += float(wait)  # the orchestrator slept this long before its next attempt; the row's own start/end/seconds stay true
     return lo, hi
 
 
@@ -631,7 +636,7 @@ def report_from_stage_log(pkg_dir, log_rows):
                "status": (g[-1] if g else g_all[-1]).get("status"),
                "api_calls": len([1 for r, _ in with_usage if r.get("provider")]) or None, "api_calls_parent": None,
                "token_source": "stage_log" if sources <= {"row"} else "stage_log_extra",
-               "partial": bool(with_usage) and len([1 for r, _ in with_usage if r.get("provider")]) < len([r for r in g if r.get("provider")]),
+               "partial": bool(with_usage) and len([1 for r, _ in with_usage if r.get("provider")]) < len([r for r in g if r.get("provider") and r.get("reason") != "gateway_transport"]),
                "notes": []}
         for key, out in USAGE_KEYS:
             vals = [u.get(key) for _, u in with_usage if u.get(key) is not None]

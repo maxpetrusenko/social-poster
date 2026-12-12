@@ -129,6 +129,20 @@ class GatewayRetry(TmpCase):
         self.assertEqual(self.sleeps, [])
         self.assertEqual(len(rows), 1)
 
+    def test_transport_text_on_stdout_only_is_not_transport(self):
+        self.fake_hermes(99, stderr="Error: something else", stdout=REAL_ERR)
+        ex, rows = self.call()
+        self.assertNotIsInstance(ex, (model_call.GatewayTransport, model_call.GatewayUnreachable))
+        self.assertEqual(self.calls(), 1)
+
+    def test_retry_needs_budget_for_the_wait_plus_a_minimum_attempt(self):
+        self.fake_hermes(99)
+        with mock.patch.object(model_call, "GATEWAY_RETRY_WAITS", (60, 60)):
+            ex, rows = self.call(deadline_s=60.5)  # 0.5 s would be left after the wait
+        self.assertEqual(ex.reason, "hermes_gateway_unreachable_after_1_attempts")
+        self.assertEqual(self.calls(), 1)
+        self.assertEqual(self.sleeps, [])
+
     def test_empty_reply_and_non_hermes_exec_are_not_retried(self):
         roles = hermes_roles()
         roles["providers"]["h"]["cmd"] = ["sh", "-c", "echo 1 >> %s; echo '%s' >&2; exit 1" % (self.count, REAL_ERR)]
@@ -177,21 +191,26 @@ class GatewayRetry(TmpCase):
     def test_each_pattern_classifies(self):
         cases = [("gateway_inaccessible", 1, REAL_ERR),
                  ("gateway_inaccessible", 1, "Error: Gateway inaccessible: socket closed"),
-                 ("connection_refused", 1, "Error: [Errno 61] Connection refused"),
+                 ("connection_refused", 1, "Error: [Errno 61] Connection refused to hermes gateway"),
                  ("connection_refused", 1, "connect ECONNREFUSED 127.0.0.1:8642"),
-                 ("connection_reset", 1, "Error: Connection reset by peer"),
-                 ("connection_reset", 1, "read ECONNRESET"),
+                 ("connection_reset", 1, "Error: gateway connection reset by peer"),
+                 ("connection_reset", 1, "read ECONNRESET localhost:8642"),
                  ("gateway_unreachable", 1, "hermes gateway is unreachable"),
                  ("gateway_unreachable", 2, "gateway not running")]
         for name, rc, text in cases:
             with self.subTest(text=text):
-                self.assertEqual(model_call.gateway_transport_reason(rc, text, ""), name)
-        self.assertEqual(model_call.gateway_transport_reason(1, "", REAL_ERR), "gateway_inaccessible")  # short stdout
+                self.assertEqual(model_call.gateway_transport_reason(rc, text), name)
+        # stdout is never scanned
+        self.assertEqual(model_call.gateway_transport_reason.__code__.co_argcount, 2)
+        # a provider-side refusal or reset is not a gateway drop
+        for text in ("Error: Connection reset by peer", "Error: [Errno 61] Connection refused", "read ECONNRESET",
+                     "openai: connection reset while streaming from api.deepseek.com"):
+            self.assertIsNone(model_call.gateway_transport_reason(1, text), text)
         # not transport: exit 0, unrelated text, a long stdout (an article), a long line
-        self.assertIsNone(model_call.gateway_transport_reason(0, REAL_ERR, ""))
-        self.assertIsNone(model_call.gateway_transport_reason(1, "Error: rate limited", ""))
-        self.assertIsNone(model_call.gateway_transport_reason(1, "", "x " * 400 + REAL_ERR))
-        self.assertIsNone(model_call.gateway_transport_reason(1, "Error: request timed out", ""))
+        self.assertIsNone(model_call.gateway_transport_reason(0, REAL_ERR))
+        self.assertIsNone(model_call.gateway_transport_reason(1, "Error: rate limited"))
+        self.assertIsNone(model_call.gateway_transport_reason(1, "x " * 400 + REAL_ERR))
+        self.assertIsNone(model_call.gateway_transport_reason(1, "Error: request timed out"))
         self.assertEqual(len(model_call.GATEWAY_TRANSPORT_PATTERNS), 4)  # one test case above per table entry
 
     def test_quota_text_stays_quota(self):
@@ -230,6 +249,32 @@ class GatewayRetry(TmpCase):
         self.assertEqual((st["input_tokens"], st["output_tokens"]), (11, 5))  # the failed attempts add no tokens
         self.assertEqual(rep["totals"]["input_tokens"], 11)
         self.assertEqual(st["api_calls"], 1)
+        self.assertFalse(st["partial"])  # two drops then success: tokens are complete
+
+    def test_partial_stays_true_for_a_real_partial_stage_and_wall_s_includes_the_waits(self):
+        def row(att, t0, t1, status, reason, usage, wait=None, provider="h"):
+            return {"stage": "s", "attempt": att, "start": "2026-12-12T03:00:%06.3fZ" % t0 if False else _ts(t0),
+                    "end": _ts(t1), "seconds": t1 - t0, "status": status, "provider": provider, "reason": reason,
+                    "usage": usage, "extra": {"gateway_retry": {"attempt": att, "wait_s": wait}} if wait else None}
+
+        def _ts(sec):
+            return "2026-12-12T03:%02d:%06.3fZ" % (int(sec // 60), sec % 60)
+        u = {"input": 1, "output": 1, "cache_read": None, "cache_creation": None}
+        # real partial: a provider row without usage that is not a gateway retry
+        rep = stage_report.report_from_stage_log(self.pkg, [row(1, 0, 1, "failed", "ProviderFailed", None),
+                                                            row(2, 1, 2, "ok", None, u)])
+        self.assertTrue(rep["stages"][0]["partial"])
+        # 2 drops, waits of 20 and 60 s between rows, then success: wall_s covers the waits, rows keep honest seconds
+        rows = [row(1, 0, 1, "failed", "gateway_transport", None, wait=20),
+                row(2, 21, 22, "failed", "gateway_transport", None, wait=60),
+                row(3, 82, 84, "ok", None, u)]
+        rep = stage_report.report_from_stage_log(self.pkg, rows)
+        st = rep["stages"][0]
+        self.assertEqual(st["wall_s"], 84.0)
+        self.assertFalse(st["partial"])
+        self.assertEqual([r["seconds"] for r in rows], [1, 1, 2])
+        rows_no_wait = [dict(r, extra=None) for r in rows]
+        self.assertEqual(stage_report.report_from_stage_log(self.pkg, rows_no_wait)["stages"][0]["wall_s"], 4.0)
 
     def test_stage_fails_with_the_clear_reason(self):
         summary = self.stage_run(99)

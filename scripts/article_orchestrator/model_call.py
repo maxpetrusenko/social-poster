@@ -153,13 +153,19 @@ def classify(stderr="", stdout="", structured="", patterns=None):
 # non-zero AND a line of stderr (or of a short stdout) matches. Seen on the mini 2026-12-11 (proof run 5, the gateway
 # process restarted mid-run): exit 1, stderr `Error: Gateway inaccessible: incomplete_control_response`.
 # Anything else (model timeout, empty reply, schema failure, other exits) is not transport and is never retried.
+# A refused or reset connection counts only on a line that also names the gateway or its local address: a reset by an
+# upstream model provider is not a gateway drop.
+GATEWAY_CONTEXT = r"(?:\bgateway\b|127\.0\.0\.1|\blocalhost\b|\[::1\])"
 GATEWAY_TRANSPORT_PATTERNS = (
     ("gateway_inaccessible", re.compile(r"\bGateway inaccessible\b", re.I)),
-    ("connection_refused", re.compile(r"\bconnection refused\b|\bECONNREFUSED\b", re.I)),
-    ("connection_reset", re.compile(r"\bconnection reset\b|\bECONNRESET\b", re.I)),
+    ("connection_refused", re.compile(GATEWAY_CONTEXT + r".*(?:\bconnection refused\b|\bECONNREFUSED\b)|"
+                                      r"(?:\bconnection refused\b|\bECONNREFUSED\b).*" + GATEWAY_CONTEXT, re.I)),
+    ("connection_reset", re.compile(GATEWAY_CONTEXT + r".*(?:\bconnection reset\b|\bECONNRESET\b)|"
+                                    r"(?:\bconnection reset\b|\bECONNRESET\b).*" + GATEWAY_CONTEXT, re.I)),
     ("gateway_unreachable", re.compile(r"\bgateway\b.{0,40}\b(?:unreachable|not reachable|unavailable|not running)\b", re.I)),
 )
 GATEWAY_RETRY_WAITS = (20, 60)  # seconds before retry 1 and retry 2: at most 3 attempts in all
+GATEWAY_MIN_ATTEMPT_S = 10  # a retry needs this much budget left after its wait, or the call fails now
 _sleep = time.sleep  # tests replace this and the waits so they never sleep
 
 
@@ -168,13 +174,11 @@ def is_hermes(provider):
     return provider.get("kind") == "exec" and bool(cmd) and os.path.basename(str(cmd[0])) == "hermes"
 
 
-def gateway_transport_reason(rc, stderr="", stdout=""):
-    """Name of the matching transport pattern, or None. rc 0 is never transport."""
+def gateway_transport_reason(rc, stderr=""):
+    """Name of the matching transport pattern, or None. rc 0 is never transport. stderr only, never stdout."""
     if rc in (0, None):
         return None
     lines = [l.strip() for l in (stderr or "").splitlines()]
-    if stdout and len(stdout.strip()) <= SHORT_STDOUT:
-        lines += [l.strip() for l in stdout.splitlines()]
     for name, rx in GATEWAY_TRANSPORT_PATTERNS:
         if any(l and len(l) <= 400 and rx.search(l) for l in lines):
             return name
@@ -472,7 +476,7 @@ def run_exec(provider, prompt, timeout, env, cwd, patterns):
         if rc != 0:
             fail = _fail(provider, rc, out, err, patterns)
             if is_hermes(provider) and type(fail) is ProviderFailed:  # quota and auth keep their own handling
-                which = gateway_transport_reason(rc, err, out)
+                which = gateway_transport_reason(rc, err)
                 if which:
                     fail = GatewayTransport(str(fail), provider["name"], err, rc)
                     fail.pattern = which
@@ -508,8 +512,8 @@ def run_exec_retrying(provider, prompt, deadline, env, cwd, patterns, record=Non
         except GatewayTransport as ex:
             waits = GATEWAY_RETRY_WAITS
             wait = waits[attempt - 1] if attempt <= len(waits) else None
-            if wait is None or deadline - time.monotonic() <= wait:
-                why = "retries exhausted" if wait is None else "stage deadline leaves no room for the %ss wait" % wait
+            if wait is None or deadline - time.monotonic() <= wait + GATEWAY_MIN_ATTEMPT_S:
+                why = "retries exhausted" if wait is None else "stage deadline leaves no room for the %ss wait plus a %ss attempt" % (wait, GATEWAY_MIN_ATTEMPT_S)
                 raise GatewayUnreachable("hermes gateway unreachable after %d attempt(s), %s; last: %s" % (attempt, why, ex),
                                          provider["name"], ex.stderr, ex.exit_code, attempts=attempt,
                                          extra={"gateway_retry": {"attempt": attempt, "reason": "gateway_transport",
