@@ -5,7 +5,7 @@ set -euo pipefail
 host="${1:-mini}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 ssh "$host" 'mkdir -p ~/.hermes/config'
-for f in x-post-rules.json x-post-gate-vectors.json; do
+for f in x-post-rules.json x-post-gate-vectors.json x-post-gate-trace-vectors.json; do
   scp -q "$here/config/$f" "$host:.hermes/config/$f"
   local_sum="$(shasum -a 256 "$here/config/$f" | cut -d' ' -f1)"
   remote_sum="$(ssh "$host" "shasum -a 256 ~/.hermes/config/$f" | cut -d' ' -f1)"
