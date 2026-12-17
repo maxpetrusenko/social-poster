@@ -3,7 +3,11 @@ import "server-only";
 import { callWritingModel } from "@/lib/writing-model";
 import { X_POSTING_SKILL_INSTRUCTIONS } from "@/lib/x-posting-skill";
 import { findNoAiSlopIssues } from "@/lib/writing/no-ai-slop";
-import { calculateTextSimilarity } from "@/lib/x-liked-autopost-similarity";
+import {
+  calculateTextSimilarity,
+  calculateWordContainment,
+  findSharedNgrams,
+} from "@/lib/x-liked-autopost-similarity";
 import { 
   getMaxContextForSource, 
   getMaxVoiceExamples, 
@@ -16,6 +20,9 @@ const DEFAULT_MODEL = process.env.OPENAI_SOCIAL_POST_MODEL || "gpt-4.1-mini";
 const MAX_ATTEMPTS = 3;
 const X_SAFE_CHAR_LIMIT = 1200;
 const X_LONG_POST_LIMIT = Number(process.env.X_LIKES_AUTOPUBLISH_LONG_POST_LIMIT) || 2500;
+export const MAX_JACCARD_SIMILARITY = 0.38;
+export const MAX_WORD_CONTAINMENT = 0.42;
+export const VERBATIM_NGRAM_WORDS = 5;
 // Long mode is the default for long sources; can be explicitly disabled
 const ALLOW_LONG_POSTS = process.env.X_LIKES_AUTOPUBLISH_ALLOW_LONG_POSTS !== "false";
 // Bug fix #1: Long mode applies with media too (no separate X_MEDIA_SAFE_CHAR_LIMIT)
@@ -290,7 +297,13 @@ export function buildXLikedAutopostWriterPrompt(input: {
   previousRejection?: string | null;
 }) {
   const retryInstruction = input.previousRejection
-    ? `\nPrevious draft failed: ${input.previousRejection}\nRewrite the draft to satisfy that issue while preserving the source's concrete point.\n`
+    ? [
+        "",
+        `Previous draft failed: ${input.previousRejection}`,
+        "Rewrite the draft to satisfy that issue while preserving the source's concrete point.",
+        "If rejected for similarity, word containment, or verbatim phrases, replace every flagged phrase with completely fresh wording, different sentence structure, and Max's own framing. Do not keep any 5+ word span from the source.",
+        "",
+      ].join("\n")
     : "";
   const maxContextSection = input.maxContext && input.maxContext.length > 0
     ? `\n${formatMaxContextForPrompt(input.maxContext)}\n`
@@ -348,10 +361,10 @@ Rules for this draft:
 - Keep lists as lists when the source uses list format. Do not convert structured lists into prose unless the source is prose.
 - Preserve ALL numbers, named actors, mechanisms, and concrete details exactly as they appear in the source. Numbers must match exactly.
 - Preserve the full length when needed to cover all points. Do not summarize or compress.
-- Do NOT reproduce the original's exact wording or layout. Reframe sentences, vary vocabulary, restructure paragraphs while keeping all meaning.
+- Do NOT reproduce the original's exact wording or layout. Preserve the core meaning and insight, but genuinely change the wording, sentence structure, and framing (never copy any 5+ word phrase verbatim from the source, and do not just synonym-swap the author's sentences).
 - No em-dashes (—). Use commas, periods, or conjunctions instead.
 - No subject flips: if the source says "X does Y", do not flip to "Y happens because of X" unless the source already uses that structure.
-- For personal stories: preserve all specific timeframes, events, and outcomes, but reframe experiences to avoid claiming the author's completed work or personal ownership as Max's own.
+- For personal stories and first-person anecdotes (e.g., "I went to a tech meetup today..."): extract the underlying insight or observation in Max's own framing instead of claiming or retelling the author's exact personal story as Max's own. Preserve specific timeframes, events, and outcomes only as context without claiming the author's completed work or personal ownership.
 - Fix #5: Never first-person-claim others' reviews, demos, or completed work. If the author shows "agents I keep connected" or their own demo/video, do NOT reframe as "I keep connected" or claim it as Max's. Attribute properly or return SKIP.
 - Fix #4: Third-party work we can't reproduce (author shows their own demo/video/app): Return "SKIP: third-party demo/work - credit original author" UNLESS it's a comparison/opinion post with no proprietary detail (e.g., "X is better than Y" takes are OK as standalone).
 - First-person framing rule: Never claim experiences, ownership, or completed work as Max's own ("I built", "I shipped", "my code", "agents I use") when we can't prove it. Reframe to what happened / what was done. For build claims in longer posts, add a short varied "so what's next" angle. For very short one-liners (< 100 chars), neutral first-person observation is OK without a "what's next" line.
@@ -766,16 +779,33 @@ export function getXLikedAutopostContentRejection(input: {
     return `writer exceeded source length (${content.length} vs ${input.sourceText.length} source chars, max ${Math.round(minAllowedLength)})`;
   }
   
-  // Fix #4: Enforce max similarity threshold (0.70) - too similar means not enough rewriting
+  // Anti-clone guards: require genuine rewording (Jaccard, containment, and 5+ word verbatim n-grams)
   const similarity = calculateTextSimilarity(content, input.sourceText);
-  if (similarity > 0.70) {
-    return `writer draft too similar to source (${(similarity * 100).toFixed(0)}% similarity, max 70%)`;
+  const containment = calculateWordContainment(content, input.sourceText);
+  const sharedNgrams = findSharedNgrams(content, input.sourceText, VERBATIM_NGRAM_WORDS);
+
+  const overlapReasons: string[] = [];
+  if (similarity > MAX_JACCARD_SIMILARITY) {
+    overlapReasons.push(
+      `${(similarity * 100).toFixed(0)}% Jaccard similarity (max ${Math.round(MAX_JACCARD_SIMILARITY * 100)}%)`
+    );
   }
-  
-  // Fix #3: Skip low-value near-copies - short one-liners near-identical to source
-  // (e.g., 66-char MatthewBerman passkeys post). SKIP instead of publishing.
-  if (content.length < 120 && similarity > 0.85) {
-    return "SKIP: low-value near-copy (short one-liner near-identical to source)";
+  if (containment > MAX_WORD_CONTAINMENT) {
+    overlapReasons.push(
+      `${(containment * 100).toFixed(0)}% word containment (max ${Math.round(MAX_WORD_CONTAINMENT * 100)}%)`
+    );
+  }
+  if (sharedNgrams.length > 0) {
+    const quoted = sharedNgrams
+      .slice(0, 8)
+      .map((phrase) => `"${phrase}"`)
+      .join(", ");
+    overlapReasons.push(
+      `verbatim ${VERBATIM_NGRAM_WORDS}+ word phrase(s) copied from source: ${quoted}`
+    );
+  }
+  if (overlapReasons.length > 0) {
+    return `writer draft too similar to source (${overlapReasons.join("; ")})`;
   }
 
   return null;

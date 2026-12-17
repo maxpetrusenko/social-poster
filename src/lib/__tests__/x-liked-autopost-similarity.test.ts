@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { calculateTextSimilarity, shouldIncludeSourceLink } from "../x-liked-autopost-similarity";
+import {
+  calculateTextSimilarity,
+  calculateWordContainment,
+  findSharedNgrams,
+  shouldIncludeSourceLink,
+} from "../x-liked-autopost-similarity";
 
 describe("X liked autopost similarity", () => {
   describe("calculateTextSimilarity", () => {
@@ -121,6 +126,74 @@ junior employees build mastery through struggle but ai eliminates that path.`;
 
       // Significantly shortened/rewritten - should include link
       expect(shouldIncludeSourceLink(repost, source)).toBe(true);
+    });
+  });
+
+  describe("calculateWordContainment", () => {
+    it("returns 1.0 when draft words are a subset of source words", () => {
+      const source = "I went to a Tech Meetup today and met developers, designers, and marketers.";
+      const subsetDraft = "met developers designers and marketers today";
+      expect(calculateWordContainment(subsetDraft, source)).toBe(1.0);
+    });
+
+    it("measures ~79.2% containment on the Dec 15 Noah Reeves clone", () => {
+      const noahSource = [
+        "I went to a Tech Meetup today and was shocked at how far behind the average tech worker is.",
+        "I met developers, designers, and marketers.",
+        "I was telling them about my agent orchestration setup and how I manage swarms of agents and nobody else was doing that.",
+        "One guy was still using VS Code and coding with one or two sessions at a time.",
+        "I talked about my job hunting pipeline and how I can apply to 75-100 jobs per week and spend no more than 5 hours per week and they were asking how I did that.",
+        "Nobody had a Hermes agent.",
+        "Just wtf is going on here??",
+      ].join("\n\n");
+
+      const dec15Clone = [
+        "went to a tech meetup today and was honestly shocked at how behind the average tech worker is.",
+        "I met developers, designers, and marketers.",
+        "I brought up my agent orchestration setup and how I run swarms of agents. nobody else was doing anything like it.",
+        "one guy was still on VS Code, running one or two coding sessions at a time.",
+        "I explained my job hunting pipeline, 75-100 applications a week in no more than 5 hours, and they wanted to know how it was possible.",
+        "nobody had a Hermes agent.",
+        "what is going on here?",
+      ].join("\n\n");
+
+      const containment = calculateWordContainment(dec15Clone, noahSource);
+      expect(containment).toBeGreaterThan(0.75);
+      expect(containment).toBeLessThan(0.85);
+    });
+
+    it("handles empty strings", () => {
+      expect(calculateWordContainment("", "anything")).toBe(0.0);
+      expect(calculateWordContainment("anything", "")).toBe(0.0);
+      expect(calculateWordContainment("", "")).toBe(1.0);
+    });
+  });
+
+  describe("findSharedNgrams", () => {
+    it("catches verbatim 5+ word clauses inside otherwise different text", () => {
+      const source = "Yesterday at an Austin event, nobody had a Hermes agent running locally.";
+      const draft = "Most builders still work manually because nobody had a Hermes agent configured yet.";
+      expect(findSharedNgrams(draft, source, 5)).toEqual(["nobody had a hermes agent"]);
+    });
+
+    it("coalesces longer verbatim spans into a single maximal phrase", () => {
+      const source = "I met developers, designers, and marketers at the venue.";
+      const draft = "At the room, I met developers, designers, and marketers talking about AI.";
+      expect(findSharedNgrams(draft, source, 5)).toEqual([
+        "i met developers designers and marketers",
+      ]);
+    });
+
+    it("allows 4-word overlaps when n=5", () => {
+      const source = "The quick brown fox jumps over the lazy dog.";
+      const draft = "A quick brown fox jumps cleanly across a fence.";
+      expect(findSharedNgrams(draft, source, 5)).toEqual([]);
+    });
+
+    it("ignores punctuation, case, and URLs", () => {
+      const source = "Check https://example.com/a — Nobody had a Hermes agent!";
+      const draft = "Honest take: nobody had a hermes agent. https://other.test/b";
+      expect(findSharedNgrams(draft, source, 5)).toEqual(["nobody had a hermes agent"]);
     });
   });
 });

@@ -116,7 +116,7 @@ describe("X liked autopost writer", () => {
     expect(
       getXLikedAutopostContentRejection({
         ...base,
-        content: "IBM's 0.7nm research reports 40% SRAM scaling, density improvements.",
+        content: "IBM's sub-nanometer 0.7nm node pushes 40% tighter SRAM layout for next-gen silicon.",
       })
     ).toBeNull();
   });
@@ -317,17 +317,15 @@ describe("X liked autopost writer", () => {
     expect(
       getXLikedAutopostContentRejection({
         content: [
-          "hermes agent pro tip:",
+          "stop passively reading long guides.",
           "",
-          "don't just read the article.",
-          "",
-          "paste the whole thing into Hermes and ask it to build the setup from it:",
+          "drop the full text straight into Hermes and have it scaffold your workspace automatically:",
           "",
           "SOUL.md",
-          "your profiles",
-          "an overnight /goal",
+          "custom profiles",
+          "overnight /goal loops",
           "",
-          "articles are becoming playbooks agents can turn into working systems.",
+          "good technical writing now doubles as executable specs for your local stack.",
         ].join("\n"),
         sourceText,
         hasMedia: false,
@@ -337,11 +335,10 @@ describe("X liked autopost writer", () => {
   });
 
   it("requires rewriting in own words (not near-verbatim)", () => {
-    // Must rewrite while preserving meaning of ALL points
-    // This test just confirms no verbatim blocking - actual rewriting happens in writer prompt
+    // Must genuinely rewrite while preserving meaning
     expect(
       getXLikedAutopostContentRejection({
-        content: "ai made the answer key instantly available to everyone now.",
+        content: "open access to instant solutions wiped out the old edge overnight.",
         sourceText: "AI just made the answer key free.\n\nEveryone has it instantly now.",
         hasMedia: false,
         sourceUrl: "https://x.com/source/status/123",
@@ -379,7 +376,7 @@ describe("X liked autopost writer", () => {
     expect(
       getXLikedAutopostContentRejection({
         content: [
-          "study with 2,691 people: AI saves 7.5 seconds, not 55.7 seconds.",
+          "across 2,691 workers, real time saved was only 7.5 seconds versus the 55.7 seconds people predicted.",
           "",
           "https://arxiv.org/abs/2605.22687",
         ].join("\n"),
@@ -454,13 +451,13 @@ describe("X liked autopost writer", () => {
     expect(
       getXLikedAutopostContentRejection({
         content: [
-          "AI just made the answer key free.",
+          "having the answer key costs nothing now.",
           "",
-          "The commodity is knowing the old answer faster.",
+          "speed at memorizing solved problems turned into a commodity overnight.",
           "",
-          "We need a new training for the questions with no answer key yet.",
+          "schools and teams need new training built around open questions with zero guide.",
           "",
-          "The future belongs to people willing to stand in the new land first.",
+          "upside goes to whoever explores new land before maps exist.",
         ].join("\n"),
         sourceText,
         hasMedia: false,
@@ -514,7 +511,7 @@ describe("X liked autopost writer", () => {
         output: [
           {
             type: "message",
-            content: [{ text: JSON.stringify({ content: "IBM's 0.7nm chip research shows SRAM scaling improvements for AI workloads." }) }],
+            content: [{ text: JSON.stringify({ content: "new 0.7nm chip architecture pushes SRAM scaling 40% further on heavy inference clusters." }) }],
           },
         ],
       },
@@ -717,8 +714,8 @@ describe("Bug fixes from production runs (2026-10-22)", () => {
     });
 
     it("allows proper nouns, acronyms, and first-word capitalization", () => {
-      // Fix #4: Use rewritten content to pass similarity check
-      const validText = "deepseek failed so we used OpenAI and GPT via LiteLLM to recover. NASA approved it.";
+      // Fix #4: Use genuinely rewritten content to pass anti-clone similarity guards
+      const validText = "OpenAI and GPT kept jobs moving after our LiteLLM fallback tripped, and NASA signed off.";
       const sourceText = "deepseek crashed so we switched to openai and gpt through litellm for recovery operations. nasa gave approval.";
       expect(
         getXLikedAutopostContentRejection({
@@ -759,9 +756,9 @@ describe("Bug fixes from production runs (2026-10-22)", () => {
     });
 
     it("allows drafts where all numbers exist in source", () => {
-      // Fix #4: Use more reworded content to pass similarity check
+      // Fix #4: Use genuinely reworded content to pass anti-clone guards
       const source = "keys were 66 and 237 characters long in the test run that we executed";
-      const draft = "test showed keys at 66 chars and 237 chars respectively";
+      const draft = "benchmark logs printed tiny integers like 66 and 237 instead of real entropy";
       expect(
         getXLikedAutopostContentRejection({
           content: draft,
@@ -1239,7 +1236,7 @@ describe("Liked-post voice: Max reacts instead of narrating the author", () => {
   });
 
   it("approves a first-person reaction with no attribution", () => {
-    const reaction = "this is one of the wildest opus 5.5 demos i have seen. i want to rebuild it today.";
+    const reaction = "wild Opus 5.5 workflow, i want to rebuild a local copy tonight and see how far it scales.";
 
     expect(
       getXLikedAutopostNarrationRejection({
@@ -1307,5 +1304,155 @@ describe("Liked-post voice: Max reacts instead of narrating the author", () => {
     expect(prompt).toContain("leaks a pronoun that points at the author");
     expect(prompt).toContain("quote card / reply shape");
     expect(prompt).not.toContain("Near-verbatim is acceptable");
+  });
+});
+
+describe("Anti-clone rewrite guards (Dec 15 Noah Reeves regression)", () => {
+  const noahSource = [
+    "I went to a Tech Meetup today and was shocked at how far behind the average tech worker is.",
+    "I met developers, designers, and marketers.",
+    "I was telling them about my agent orchestration setup and how I manage swarms of agents and nobody else was doing that.",
+    "One guy was still using VS Code and coding with one or two sessions at a time.",
+    "I talked about my job hunting pipeline and how I can apply to 75-100 jobs per week and spend no more than 5 hours per week and they were asking how I did that.",
+    "Nobody had a Hermes agent.",
+    "Just wtf is going on here??",
+  ].join("\n\n");
+
+  const dec15Clone = [
+    "went to a tech meetup today and was honestly shocked at how behind the average tech worker is.",
+    "I met developers, designers, and marketers.",
+    "I brought up my agent orchestration setup and how I run swarms of agents. nobody else was doing anything like it.",
+    "one guy was still on VS Code, running one or two coding sessions at a time.",
+    "I explained my job hunting pipeline, 75-100 applications a week in no more than 5 hours, and they wanted to know how it was possible.",
+    "nobody had a Hermes agent.",
+    "what is going on here?",
+  ].join("\n\n");
+
+  const freshMaxRewrite = [
+    "most of the industry is still miles behind what happens on AI twitter every day.",
+    "",
+    "step outside the bubble and engineers, product folks, and growth people are mostly poking at single editor tabs manually.",
+    "",
+    "parallel worker fleets, automated outreach hitting 75-100 roles in under 5 hours, and always-on local Hermes setups still sound like sci-fi in normal rooms.",
+    "",
+    "the adoption gap is way wider than timelines make it look.",
+  ].join("\n");
+
+  it("Test Case A (regression): rejects Noah Reeves Dec 12 vs Max Dec 15 clone on Jaccard, containment, and 5-gram", () => {
+    const rejection = getXLikedAutopostContentRejection({
+      content: dec15Clone,
+      sourceText: noahSource,
+      hasMedia: false,
+      sourceUrl: "https://x.com/noahreeveshq/status/2131897936615469196",
+      authorHandle: "@noahreeveshq",
+    });
+
+    expect(rejection).not.toBeNull();
+    expect(rejection).toContain("too similar to source");
+    expect(rejection).toContain("Jaccard similarity");
+    expect(rejection).toContain("word containment");
+    expect(rejection).toContain("verbatim 5+ word phrase(s)");
+    expect(rejection).toContain("i met developers designers and marketers");
+    expect(rejection).toContain('"nobody had a hermes agent"');
+  });
+
+  it("Test Case B (positive): passes a meaning-preserved, genuinely reworded observation in Max's voice", () => {
+    const rejection = getXLikedAutopostContentRejection({
+      content: freshMaxRewrite,
+      sourceText: noahSource,
+      hasMedia: false,
+      sourceUrl: "https://x.com/noahreeveshq/status/2131897936615469196",
+      authorHandle: "@noahreeveshq",
+    });
+
+    expect(rejection).toBeNull();
+  });
+
+  it("Test Case C: rejects a 5-word verbatim clause inside an otherwise completely different post", () => {
+    const draftWith5Gram = [
+      "step outside the AI twitter bubble and mainstream teams still work almost completely by hand.",
+      "in a room full of senior engineers, nobody had a Hermes agent running overnight tasks yet.",
+      "the distribution curve for autonomous tooling is still super early.",
+    ].join("\n\n");
+
+    const rejection = getXLikedAutopostContentRejection({
+      content: draftWith5Gram,
+      sourceText: noahSource,
+      hasMedia: false,
+      sourceUrl: "https://x.com/noahreeveshq/status/2131897936615469196",
+      authorHandle: "@noahreeveshq",
+    });
+
+    expect(rejection).not.toBeNull();
+    expect(rejection).toContain("verbatim 5+ word phrase(s)");
+    expect(rejection).toContain('"nobody had a hermes agent"');
+  });
+
+  it("Test Case D: feeds exact flagged verbatim phrases into the retry prompt and succeeds on fresh rewrite", async () => {
+    vi.mocked(callOpenAIResponses).mockReset();
+    vi.mocked(resolveWritingRuntimes).mockResolvedValue([
+      {
+        protocol: "openai_responses" as const,
+        provider: "openai" as const,
+        apiKey: "test-key",
+        model: "test-model",
+        source: "env",
+      },
+    ]);
+
+    vi.mocked(callOpenAIResponses)
+      .mockResolvedValueOnce({
+        data: {
+          output: [
+            {
+              type: "message",
+              content: [{ text: JSON.stringify({ content: dec15Clone }) }],
+            },
+          ],
+        },
+        trace: { url: "writer-attempt-1" },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          output: [
+            {
+              type: "message",
+              content: [{ text: JSON.stringify({ content: freshMaxRewrite }) }],
+            },
+          ],
+        },
+        trace: { url: "writer-attempt-2" },
+      } as never);
+
+    const result = await draftXLikedAutopostContent({
+      workspaceId: "workspace-1",
+      authorHandle: "@noahreeveshq",
+      sourceUrl: "https://x.com/noahreeveshq/status/2131897936615469196",
+      sourceText: noahSource,
+      hasMedia: false,
+      mediaType: null,
+    });
+
+    expect(vi.mocked(callOpenAIResponses)).toHaveBeenCalledTimes(2);
+    const secondCall = vi.mocked(callOpenAIResponses).mock.calls[1]?.[0];
+    const retryPrompt = String((secondCall?.body as { input?: string } | undefined)?.input ?? "");
+    expect(retryPrompt).toContain("Previous draft failed:");
+    expect(retryPrompt).toContain("i met developers designers and marketers");
+    expect(retryPrompt).toContain('"nobody had a hermes agent"');
+    expect(retryPrompt).toContain("replace every flagged phrase with completely fresh wording");
+    expect(result.content).toContain("adoption gap");
+  });
+
+  it("Test Case E: writer prompt instructs genuine rewording and anecdote reframing", () => {
+    const prompt = buildXLikedAutopostWriterPrompt({
+      authorHandle: "@noahreeveshq",
+      sourceUrl: "https://x.com/noahreeveshq/status/2131897936615469196",
+      sourceText: noahSource,
+      hasMedia: false,
+      mediaType: null,
+    });
+
+    expect(prompt).toContain("never copy any 5+ word phrase verbatim");
+    expect(prompt).toContain("extract the underlying insight or observation in Max's own framing");
   });
 });
