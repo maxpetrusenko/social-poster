@@ -10,9 +10,11 @@ import {
 } from "@/lib/pipeline/status";
 import {
   normalizePostPublishMetadata,
+  normalizeQuoteStatusUrl,
   resolveInstagramContentType,
   resolvePlatformMediaUrls,
   resolvePlatformOverride,
+  resolvePlatformQuoteUrl,
 } from "@/lib/post-publish-metadata";
 import { and, asc, eq, lte } from "drizzle-orm";
 
@@ -125,8 +127,19 @@ async function publishScheduledPost(post: ScheduledPost) {
     const content = (override.caption || post.content).trim();
     const platformMediaUrls = resolveScheduledPostMediaUrls(post, platform);
     const platformMediaUrl = platformMediaUrls[0] ?? undefined;
+    const rawQuoteUrl = resolvePlatformQuoteUrl(publishMetadata, platform);
+    let quoteUrl: string | undefined;
+    let validationError: string | null = content ? null : "Scheduled post content is empty.";
 
-    const execution: PublishExecutionSummary = content
+    if (!validationError) {
+      try {
+        quoteUrl = normalizeQuoteStatusUrl(rawQuoteUrl);
+      } catch (error) {
+        validationError = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    const execution: PublishExecutionSummary = !validationError
       ? await publishPlatformTargets([
           {
             platform,
@@ -145,6 +158,7 @@ async function publishScheduledPost(post: ScheduledPost) {
             platformFormat: override.format,
             threadLongPosts: override.format?.trim().toLowerCase() === "thread",
             firstComment: override.firstComment,
+            ...(quoteUrl ? { quoteUrl } : {}),
             collaborators: override.collaborators,
           },
         ])
@@ -156,7 +170,7 @@ async function publishScheduledPost(post: ScheduledPost) {
               accountId: platform.accountId,
               success: false,
               classification: "validation_error" as const,
-              error: "Scheduled post content is empty.",
+              error: validationError,
               postUrl: undefined,
               postId: undefined,
             },
@@ -165,7 +179,7 @@ async function publishScheduledPost(post: ScheduledPost) {
           errors: [
             {
               platform: platform.type,
-              error: "Scheduled post content is empty.",
+              error: validationError,
               classification: "validation_error" as const,
             },
           ],

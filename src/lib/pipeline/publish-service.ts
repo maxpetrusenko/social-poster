@@ -1,7 +1,11 @@
 import { platforms } from "@/db/schema";
 import { db } from "@/db";
 import { readStoredConnectionConfig } from "@/lib/connection-config";
-import type { InstagramPublishContentType } from "@/lib/post-publish-metadata";
+import {
+  applyQuoteUrl,
+  normalizeQuoteStatusUrl,
+  type InstagramPublishContentType,
+} from "@/lib/post-publish-metadata";
 import {
   getCapabilityFailureReason,
   getPlatformCapabilities,
@@ -126,19 +130,45 @@ export async function publishPlatformTargets(
       continue;
     }
 
+    let normalizedQuoteUrl: string | undefined;
+    try {
+      normalizedQuoteUrl = normalizeQuoteStatusUrl(target.quoteUrl);
+    } catch (error) {
+      outcomes.push(
+        createValidationFailure(
+          target,
+          error instanceof Error ? error.message : String(error)
+        )
+      );
+      continue;
+    }
+    const normalizedTarget =
+      normalizedQuoteUrl !== undefined
+        ? { ...target, quoteUrl: normalizedQuoteUrl }
+        : target.quoteUrl !== undefined
+          ? stripQuoteUrl(target)
+          : target;
+
     // Gate the account that will really publish: a direct target redirected to Bird runs as the Bird platform.
-    const xRoute = isXPlatform(target.platform) ? await resolveXRoute(target.platform) : null;
+    const xRoute = isXPlatform(normalizedTarget.platform)
+      ? await resolveXRoute(normalizedTarget.platform)
+      : null;
     if (xRoute) {
+      const effectiveText = normalizedQuoteUrl
+        ? applyQuoteUrl(normalizedTarget.content, normalizedQuoteUrl)
+        : normalizedTarget.content;
       // The executing account, plus the requested one when Bird stands in for it (its direct fallback can still publish there).
-      const gated = xRoute.execution.id === target.platform.id ? [xRoute.execution] : [xRoute.execution, target.platform];
+      const gated = xRoute.execution.id === normalizedTarget.platform.id
+        ? [xRoute.execution]
+        : [xRoute.execution, normalizedTarget.platform];
       let blocked: string | null = null;
       for (const platform of gated) {
         const gate = await guardXOriginalForPublish({
-          text: target.content,
-          media: hasMedia(target),
-          postId: target.postId,
+          text: effectiveText,
+          media: hasMedia(normalizedTarget),
+          postId: normalizedTarget.postId,
           platform,
-          scheduledAt: target.scheduledAt,
+          scheduledAt: normalizedTarget.scheduledAt,
         });
         if (!gate.ok) {
           blocked = gate.error;
@@ -146,13 +176,13 @@ export async function publishPlatformTargets(
         }
       }
       if (blocked) {
-        outcomes.push(createValidationFailure(target, blocked));
+        outcomes.push(createValidationFailure(normalizedTarget, blocked));
         continue;
       }
     }
 
-    const outcome = await publishSingleTarget(target, xRoute);
-    await syncConnectionStatus(target.platform, outcome);
+    const outcome = await publishSingleTarget(normalizedTarget, xRoute);
+    await syncConnectionStatus(normalizedTarget.platform, outcome);
 
     outcomes.push(outcome);
   }
@@ -224,7 +254,7 @@ async function publishSingleTarget(
   }
 
   if (xRoute && shouldPublishViaNativeProvider(target.platform)) {
-    return publishViaNativeProvider(target);
+    return publishViaNativeProvider(withAppliedQuoteUrl(target));
   }
 
   if (shouldPublishViaNativeProvider(target.platform)) {
@@ -333,7 +363,7 @@ async function publishViaBirdWithDirectFallback(
   }
 
   const directResult = await publishViaNativeProvider({
-    ...fallbackTarget,
+    ...withAppliedQuoteUrl(fallbackTarget),
     platform: directFallback,
   });
 
@@ -372,6 +402,22 @@ function stripMedia(target: PublishPlatformInput): PublishPlatformInput {
   delete next.mediaUrl;
   delete next.mediaUrls;
   delete next.mediaType;
+  return next;
+}
+
+function stripQuoteUrl(target: PublishPlatformInput): PublishPlatformInput {
+  const next = { ...target };
+  delete next.quoteUrl;
+  return next;
+}
+
+function withAppliedQuoteUrl(target: PublishPlatformInput): PublishPlatformInput {
+  if (!target.quoteUrl) return target;
+  const next = {
+    ...target,
+    content: applyQuoteUrl(target.content, target.quoteUrl),
+  };
+  delete next.quoteUrl;
   return next;
 }
 

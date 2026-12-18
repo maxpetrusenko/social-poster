@@ -6,7 +6,10 @@ import {
   requireApiWorkspaceEditor,
   requireApiWorkspaceManagerRead,
 } from "@/lib/api-authorization";
-import { readStringArray } from "@/lib/post-publish-metadata";
+import {
+  readStringArray,
+  validateQuoteUrlOverrides,
+} from "@/lib/post-publish-metadata";
 import { guardXSchedule, platformCaptionOverrides } from "@/lib/x-post-gate/publish-guard";
 import crypto from "node:crypto";
 
@@ -102,6 +105,7 @@ export async function POST(
       platformIds,
       mediaUrl,
       mediaUrls,
+      quoteUrl,
       platformOverrides,
       previewSpecs,
       mediaUrlByPlatformId,
@@ -126,6 +130,12 @@ export async function POST(
         { error: "Content or media is required" },
         { status: 400 }
       );
+    }
+
+    const hasQuoteUrlField = Object.prototype.hasOwnProperty.call(body, "quoteUrl");
+    const quoteValidation = validateQuoteUrlOverrides({ quoteUrl, platformOverrides });
+    if (!quoteValidation.ok) {
+      return NextResponse.json({ error: quoteValidation.error }, { status: 400 });
     }
 
     const post = await db.query.posts.findFirst({
@@ -210,7 +220,7 @@ export async function POST(
         text: normalizedContent,
         platformIds: normalizedPlatformIds,
         postId: id,
-        textByPlatformId: platformCaptionOverrides(platformOverrides),
+        textByPlatformId: platformCaptionOverrides(quoteValidation.platformOverrides),
       });
       if (!slot.ok) {
         return NextResponse.json({ error: slot.error, code: "x_post_gate" }, { status: 422 });
@@ -227,7 +237,9 @@ export async function POST(
         sourceUrl: sourceUrl || null,
         profileId: normalizedProfileId,
         metadata: buildPostMetadata(post.metadata, {
-          platformOverrides,
+          hasQuoteUrlField,
+          quoteUrl: quoteValidation.quoteUrl,
+          platformOverrides: quoteValidation.platformOverrides,
           previewSpecs,
           mediaUrls: normalizedMediaUrlsValue,
           mediaUrlsByPlatformId: mediaUrlsByPlatformId ?? mediaUrlByPlatformId,
@@ -285,6 +297,8 @@ function sanitizeRecord(value: unknown): Record<string, unknown> {
 function buildPostMetadata(
   existingMetadata: unknown,
   input: {
+    hasQuoteUrlField: boolean;
+    quoteUrl?: string;
     platformOverrides: unknown;
     previewSpecs: unknown;
     mediaUrls: string[];
@@ -302,6 +316,14 @@ function buildPostMetadata(
     mediaUrlsByPlatformId: normalizeStringArrayMap(input.mediaUrlsByPlatformId),
     mediaUrlsByPlatformType: normalizeStringArrayMap(input.mediaUrlsByPlatformType),
   };
+
+  if (input.hasQuoteUrlField) {
+    if (input.quoteUrl) {
+      metadata.quoteUrl = input.quoteUrl;
+    } else {
+      delete metadata.quoteUrl;
+    }
+  }
 
   const normalizedSourceEvidenceId =
     typeof input.sourceEvidenceId === "string" && input.sourceEvidenceId.trim()
