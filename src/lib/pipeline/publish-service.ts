@@ -33,6 +33,7 @@ export type PublishPlatformInput = {
   instagramContentType?: InstagramPublishContentType;
   platformFormat?: string;
   firstComment?: string;
+  quoteUrl?: string;
   collaborators?: string[];
   threadLongPosts?: boolean;
   /** SMM post id; lets the X post gate ignore the post's own rows. */
@@ -252,6 +253,8 @@ async function publishViaBirdWithDirectFallback(
   target: PublishPlatformInput,
   birdPlatform: PlatformRow
 ): Promise<PublishResult> {
+  const quoteUrlField =
+    target.quoteUrl !== undefined ? { quoteUrl: target.quoteUrl } : {};
   const birdResult = await publishToBird({
     gateChecked: true,
     platform: birdPlatform,
@@ -260,9 +263,10 @@ async function publishViaBirdWithDirectFallback(
     mediaUrls: target.mediaUrls,
     threadLongPosts: target.threadLongPosts,
     firstComment: target.firstComment,
+    ...quoteUrlField,
   });
 
-  if (birdResult.success) {
+  if (birdResult.success || birdResult.classification === "validation_error") {
     return birdResult;
   }
 
@@ -281,6 +285,7 @@ async function publishViaBirdWithDirectFallback(
       content: fallbackTarget.content,
       threadLongPosts: fallbackTarget.threadLongPosts,
       firstComment: fallbackTarget.firstComment,
+      ...quoteUrlField,
     });
 
     if (textOnlyBirdResult.success) {

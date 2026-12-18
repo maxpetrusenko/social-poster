@@ -25,7 +25,7 @@ const BIRD_PACKAGE = "@steipete/bird";
 
 type PlatformRow = typeof platforms.$inferSelect;
 
-type BirdPublishTarget = {
+export type BirdPublishTarget = {
   platform: PlatformRow;
   content: string;
   mediaUrl?: string;
@@ -33,9 +33,87 @@ type BirdPublishTarget = {
   threadLongPosts?: boolean;
   /** Reply to the posted tweet from the same account. Failure never fails the main post. */
   firstComment?: string;
+  /** Optional X/Twitter status URL to quote-post by appending it to the first tweet part. */
+  quoteUrl?: string;
   /** Set by callers that already ran the X post gate (publishPlatformTargets). Direct callers leave it unset. */
   gateChecked?: boolean;
 };
+
+type ParsedQuoteStatusUrl = {
+  normalizedUrl: string;
+  statusId: string;
+};
+
+const QUOTE_URL_ERROR =
+  "Invalid quoteUrl: expected https://x.com/<user>/status/<id> or https://twitter.com/<user>/status/<id>.";
+
+function parseQuoteStatusUrl(url: string): ParsedQuoteStatusUrl {
+  const trimmed = url.trim();
+  if (/\s/.test(trimmed)) {
+    throw new Error(QUOTE_URL_ERROR);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(QUOTE_URL_ERROR);
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^(?:www|mobile)\./, "");
+  const pathMatch = parsed.pathname.match(
+    /^\/(?:(i\/web)|([A-Za-z0-9_]+))\/status\/([1-9]\d*)\/?$/
+  );
+
+  if (
+    parsed.protocol !== "https:" ||
+    (host !== "x.com" && host !== "twitter.com") ||
+    parsed.port !== "" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    !pathMatch
+  ) {
+    throw new Error(QUOTE_URL_ERROR);
+  }
+
+  const actor = pathMatch[1] ? "i/web" : pathMatch[2];
+  const statusId = pathMatch[3];
+  return {
+    normalizedUrl: `https://${host}/${actor}/status/${statusId}`,
+    statusId,
+  };
+}
+
+/**
+ * Validates and normalizes an X or Twitter status URL for quote-posting.
+ * Strips query parameters, fragments, and trailing slashes; throws on invalid URLs.
+ */
+export function normalizeQuoteStatusUrl(url?: string): string | undefined {
+  const trimmed = url?.trim();
+  if (!trimmed) return undefined;
+  return parseQuoteStatusUrl(trimmed).normalizedUrl;
+}
+
+/**
+ * Appends a normalized quote status URL to the first tweet part unless it
+ * already contains a status URL with the same status ID.
+ */
+export function applyQuoteUrl(content: string, quoteUrl?: string): string {
+  const trimmed = quoteUrl?.trim();
+  if (!trimmed) return content;
+
+  const { normalizedUrl, statusId } = parseQuoteStatusUrl(trimmed);
+  const existingStatusPattern = new RegExp(
+    `https?:\\/\\/(?:(?:www|mobile)\\.)?(?:x\\.com|twitter\\.com)\\/(?:i\\/web|[A-Za-z0-9_]+)\\/status\\/${statusId}(?=$|[^0-9])`,
+    "i"
+  );
+  if (existingStatusPattern.test(content)) {
+    return content;
+  }
+
+  const base = content.trimEnd();
+  return base ? `${base}\n${normalizedUrl}` : normalizedUrl;
+}
 
 export function resolveBirdCredentials(
   platform: Pick<PlatformRow, "config" | "provider" | "type">
@@ -175,31 +253,55 @@ async function downloadBirdMedia(url: string) {
   };
 }
 
+function createBirdValidationError(
+  target: Pick<BirdPublishTarget, "platform">,
+  error: string
+): PublishResult {
+  const normalizedPlatform =
+    target.platform.type === "x" ? "twitter" : target.platform.type;
+  return {
+    platform: normalizedPlatform,
+    provider: "bird",
+    accountId: target.platform.accountId,
+    success: false,
+    classification: "validation_error",
+    error,
+  };
+}
+
 export async function publishToBird(
   target: BirdPublishTarget
 ): Promise<PublishResult> {
-  if (!target.gateChecked && gateMode() !== "off") {
+  let normalizedQuoteUrl: string | undefined;
+  try {
+    normalizedQuoteUrl = normalizeQuoteStatusUrl(target.quoteUrl);
+  } catch (error) {
+    return createBirdValidationError(
+      target,
+      error instanceof Error ? error.message : String(error)
+    );
+  }
+
+  const normalizedTarget: BirdPublishTarget = {
+    ...target,
+    quoteUrl: normalizedQuoteUrl,
+  };
+
+  if (!normalizedTarget.gateChecked && gateMode() !== "off") {
     // Lazy: publish-guard pulls in the SQLite client, which pure helpers in this file must not load.
     const { guardXOriginalForPublish } = await import("@/lib/x-post-gate/publish-guard");
     const gate = await guardXOriginalForPublish({
-      text: target.content,
-      media: resolveBirdMediaUrls(target).length > 0,
-      platform: target.platform,
+      text: normalizedTarget.content,
+      media: resolveBirdMediaUrls(normalizedTarget).length > 0,
+      platform: normalizedTarget.platform,
     });
     if (!gate.ok) {
-      return {
-        platform: target.platform.type === "x" ? "twitter" : target.platform.type,
-        provider: "bird",
-        accountId: target.platform.accountId,
-        success: false,
-        classification: "validation_error",
-        error: gate.error,
-      };
+      return createBirdValidationError(normalizedTarget, gate.error);
     }
   }
-  const credentials = resolveBirdCredentials(target.platform);
+  const credentials = resolveBirdCredentials(normalizedTarget.platform);
 
-  const result = await publishToBirdWithCredentials(target, credentials);
+  const result = await publishToBirdWithCredentials(normalizedTarget, credentials);
   if (shouldRetryBirdWithInstalledSession(credentials, result.error)) {
     const installedSessionCredentials = {
       ...credentials,
@@ -207,7 +309,7 @@ export async function publishToBird(
       ct0: null,
     };
     const retryResult = await publishToBirdWithCredentials(
-      target,
+      normalizedTarget,
       installedSessionCredentials
     );
     if (retryResult.success) {
@@ -242,14 +344,10 @@ async function publishToBirdWithCredentials(
     target.platform.type === "x" ? "twitter" : target.platform.type;
 
   if (!["twitter", "x"].includes(target.platform.type)) {
-    return {
-      platform: normalizedPlatform,
-      provider: "bird",
-      accountId: target.platform.accountId,
-      success: false,
-      classification: "validation_error",
-      error: "Bird publishing is only supported for X/Twitter right now.",
-    };
+    return createBirdValidationError(
+      target,
+      "Bird publishing is only supported for X/Twitter right now."
+    );
   }
 
   const threadParts = resolveBirdThreadParts(
@@ -257,6 +355,9 @@ async function publishToBirdWithCredentials(
     credentials,
     target.threadLongPosts
   );
+  if (target.quoteUrl && threadParts.length > 0) {
+    threadParts[0] = applyQuoteUrl(threadParts[0], target.quoteUrl);
+  }
 
   let media: Array<Awaited<ReturnType<typeof downloadBirdMedia>>> = [];
 
