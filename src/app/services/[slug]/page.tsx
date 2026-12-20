@@ -46,6 +46,9 @@ export default async function ServicePageRoute({ params }: Props) {
           </p>
           <h1 className="mt-4 text-4xl md:text-5xl font-bold leading-[1.1]">{page.h1}</h1>
           <p className="mt-5 text-lg text-[var(--muted)] leading-relaxed">{page.intro}</p>
+          <p className="mt-3 text-base leading-relaxed" data-seo="answer-first">
+            It is for {page.audience}. Next step: join the waitlist below.
+          </p>
           <div className="mt-8 max-w-md">
             <p className="mb-3 text-sm font-semibold">Join the waitlist</p>
             <WaitlistForm source={`services-${page.slug}`} />

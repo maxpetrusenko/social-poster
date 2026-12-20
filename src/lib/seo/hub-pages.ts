@@ -6,7 +6,7 @@
  */
 import { BUYER_PAGES } from "@/lib/seo/buyer-pages";
 
-export const HUB_PAGES_LASTMOD = "2026-12-02";
+export const HUB_PAGES_LASTMOD = "2026-12-20";
 
 export type ServicePage = {
   slug: string;
@@ -15,6 +15,8 @@ export type ServicePage = {
   description: string;
   h1: string;
   intro: string;
+  /** Who the service is for, one short phrase, drawn from the /for buyer pages. */
+  audience: string;
   points: { heading: string; body: string }[];
   /** /for buyer page slugs this service connects to. */
   buyerSlugs: string[];
@@ -37,6 +39,8 @@ export const SERVICE_PAGES: ServicePage[] = [
     h1: "AI social media post drafting",
     intro:
       "SMM Agent handles AI social media post drafting: it turns your notes, releases and articles into first drafts in your brand voice.",
+    audience:
+      "founders and small teams that have notes, releases or articles but no time to write posts from scratch",
     points: [
       { heading: "Start from your material", body: "Feed it changelogs, notes or articles instead of a blank page." },
       { heading: "Brand voice per account", body: "Each connected brand keeps its own tone, so drafts do not blur together." },
@@ -53,6 +57,8 @@ export const SERVICE_PAGES: ServicePage[] = [
     h1: "Cross-platform social media posting",
     intro:
       "SMM Agent does cross-platform social media posting by adapting one idea to each connected platform, including X and LinkedIn, instead of pasting it unchanged.",
+    audience:
+      "creators and agencies that post the same idea to several platforms",
     points: [
       { heading: "One idea, many formats", body: "Length, tone and structure change per platform." },
       { heading: "Review each version", body: "Look at every platform version before it is scheduled." },
@@ -69,6 +75,8 @@ export const SERVICE_PAGES: ServicePage[] = [
     h1: "Social media post scheduling",
     intro:
       "SMM Agent handles social media post scheduling: posts go out at the time slots you set, across the platforms you connect.",
+    audience:
+      "agencies and small teams that manage posts across several connected accounts",
     points: [
       { heading: "Slots you control", body: "Pick when posts go out for each account." },
       { heading: "Works with approvals", body: "With approvals on, only drafts a person approved enter the schedule." },
@@ -85,6 +93,8 @@ export const SERVICE_PAGES: ServicePage[] = [
     h1: "Social media approval workflow",
     intro:
       "SMM Agent gives you a social media approval workflow: when approvals are on, drafts wait in a review queue until a person approves them.",
+    audience:
+      "agencies and small teams that need a person to sign off before anything publishes",
     points: [
       { heading: "Review queue", body: "Pending drafts sit in one list for approve, edit or reject." },
       { heading: "Human sign-off", body: "Publishing follows your approval mode, so you decide how much is automatic." },
