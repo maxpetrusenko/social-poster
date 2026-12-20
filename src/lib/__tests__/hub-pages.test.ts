@@ -21,6 +21,9 @@ describe("seo_h007 hub pages", () => {
       s.buyerSlugs.forEach((slug) => expect(all.has(slug)).toBe(true));
     }
   });
+  it("gives every service page an audience for its answer-first line", () => {
+    for (const p of SERVICE_PAGES) expect(p.audience.length).toBeGreaterThan(10);
+  });
   it("reports h007 as a site flag", () => {
     expect(variantMetaContent("/services")).toMatch(/h007=s/);
   });
