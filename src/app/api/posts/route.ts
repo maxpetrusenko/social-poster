@@ -3,7 +3,10 @@ import { platforms, posts, postTargets, profiles } from "@/db/schema";
 import { NextRequest, NextResponse } from "next/server";
 import { requireApiWorkspaceEditor } from "@/lib/api-authorization";
 import { recordTenantAuditEvent } from "@/lib/audit";
-import { readStringArray } from "@/lib/post-publish-metadata";
+import {
+  readStringArray,
+  validateQuoteUrlOverrides,
+} from "@/lib/post-publish-metadata";
 import { guardXSchedule, platformCaptionOverrides } from "@/lib/x-post-gate/publish-guard";
 import crypto from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
@@ -27,6 +30,7 @@ export async function POST(request: NextRequest) {
       platformIds,
       mediaUrl,
       mediaUrls,
+      quoteUrl,
       platformOverrides,
       previewSpecs,
       mediaUrlByPlatformId,
@@ -52,6 +56,11 @@ export async function POST(request: NextRequest) {
         { error: "Content or media is required" },
         { status: 400 }
       );
+    }
+
+    const quoteValidation = validateQuoteUrlOverrides({ quoteUrl, platformOverrides });
+    if (!quoteValidation.ok) {
+      return NextResponse.json({ error: quoteValidation.error }, { status: 400 });
     }
 
     const postId = crypto.randomUUID();
@@ -129,7 +138,7 @@ export async function POST(request: NextRequest) {
         scheduledAt: nextScheduledAt,
         text: normalizedContent,
         platformIds: normalizedPlatformIds,
-        textByPlatformId: platformCaptionOverrides(platformOverrides),
+        textByPlatformId: platformCaptionOverrides(quoteValidation.platformOverrides),
       });
       if (!slot.ok) {
         return NextResponse.json({ error: slot.error, code: "x_post_gate" }, { status: 422 });
@@ -151,7 +160,8 @@ export async function POST(request: NextRequest) {
       publishedAt: null,
       dedupKey: null,
       metadata: buildPostMetadata({
-        platformOverrides,
+        quoteUrl: quoteValidation.quoteUrl,
+        platformOverrides: quoteValidation.platformOverrides,
         previewSpecs,
         mediaUrls: normalizedMediaUrlsValue,
         mediaUrlsByPlatformId: mediaUrlsByPlatformId ?? mediaUrlByPlatformId,
@@ -214,6 +224,7 @@ function sanitizeRecord(value: unknown): Record<string, unknown> {
 }
 
 function buildPostMetadata(input: {
+  quoteUrl?: string;
   platformOverrides: unknown;
   previewSpecs: unknown;
   mediaUrls: string[];
@@ -229,6 +240,10 @@ function buildPostMetadata(input: {
     mediaUrlsByPlatformId: normalizeStringArrayMap(input.mediaUrlsByPlatformId),
     mediaUrlsByPlatformType: normalizeStringArrayMap(input.mediaUrlsByPlatformType),
   };
+
+  if (input.quoteUrl) {
+    metadata.quoteUrl = input.quoteUrl;
+  }
 
   const normalizedSourceEvidenceId =
     typeof input.sourceEvidenceId === "string" && input.sourceEvidenceId.trim()

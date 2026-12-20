@@ -18,9 +18,11 @@ import {
 } from "@/lib/pipeline/status";
 import {
   normalizePostPublishMetadata,
+  normalizeQuoteStatusUrl,
   resolveInstagramContentType,
   resolvePlatformMediaUrls,
   resolvePlatformOverride,
+  resolvePlatformQuoteUrl,
 } from "@/lib/post-publish-metadata";
 import { sendNotificationEmail } from "@/lib/notifications/send";
 import { trackUsage } from "@/lib/usage";
@@ -137,20 +139,39 @@ export async function POST(
       mediaUrlCount: platformMediaUrls.length,
     });
 
-    const result = await publishOneTarget({
-      platform,
-      postId: post.id,
-      scheduledAt: post.scheduledAt,
-      content: override.caption || post.content,
-      mediaUrl: platformMediaUrl,
-      mediaUrls: platformMediaUrls,
-      mediaType: getMediaType(post.contentType, platformMediaUrl ?? null),
-      instagramContentType,
-      platformFormat: override.format,
-      threadLongPosts: override.format?.trim().toLowerCase() === "thread",
-      firstComment: override.firstComment,
-      collaborators: override.collaborators,
-    });
+    const rawQuoteUrl = resolvePlatformQuoteUrl(publishMetadata, platform);
+    let quoteUrl: string | undefined;
+    let quoteUrlError: string | null = null;
+    try {
+      quoteUrl = normalizeQuoteStatusUrl(rawQuoteUrl);
+    } catch (error) {
+      quoteUrlError = error instanceof Error ? error.message : String(error);
+    }
+
+    const result: PublishResult = quoteUrlError
+      ? {
+          platform: platform.type,
+          provider: platform.provider === "bird" ? "bird" : platform.provider === "direct" ? "direct" : "late",
+          accountId: platform.accountId,
+          success: false,
+          classification: "validation_error",
+          error: quoteUrlError,
+        }
+      : await publishOneTarget({
+          platform,
+          postId: post.id,
+          scheduledAt: post.scheduledAt,
+          content: override.caption || post.content,
+          mediaUrl: platformMediaUrl,
+          mediaUrls: platformMediaUrls,
+          mediaType: getMediaType(post.contentType, platformMediaUrl ?? null),
+          instagramContentType,
+          platformFormat: override.format,
+          threadLongPosts: override.format?.trim().toLowerCase() === "thread",
+          firstComment: override.firstComment,
+          ...(quoteUrl ? { quoteUrl } : {}),
+          collaborators: override.collaborators,
+        });
     results.push(result);
 
     const stepEnd = new Date();
