@@ -24,6 +24,7 @@ const PUBLIC_PRODUCT_PATHS = [
   "/social-media-bot",
   "/for",
   "/services",
+  "/tools",
   "/sitemap.xml",
   "/robots.txt",
 ];
@@ -94,7 +95,8 @@ function isSeoPublicPath(pathname: string) {
     pathname.startsWith("/docs/") ||
     pathname.startsWith("/for/") ||
     pathname === "/services" ||
-    pathname.startsWith("/services/")
+    pathname.startsWith("/services/") ||
+    pathname.startsWith("/tools/")
   );
 }
 
