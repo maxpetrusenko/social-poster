@@ -2,6 +2,7 @@ import type { MetadataRoute } from "next";
 import { isSiteFlagOn } from "@/lib/seo-flags";
 import { BLOG_POSTS } from "@/lib/blog/posts";
 import { getPublishedDynamicBlogPosts } from "@/lib/blog/automation";
+import { TOOLS_LASTMOD } from "@/lib/seo/post-length";
 import { SERVICE_PAGES, HUB_PAGES_LASTMOD } from "@/lib/seo/hub-pages";
 import { BUYER_PAGES, BUYER_PAGES_LASTMOD } from "@/lib/seo/buyer-pages";
 import {
@@ -111,6 +112,18 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       ]
     : [];
 
+  // seo_h012: free post length checker (site flag; off = not listed, route 404s).
+  const toolPages: MetadataRoute.Sitemap = isSiteFlagOn("seo_h012")
+    ? [
+        {
+          url: urlFor("/tools/post-length-checker"),
+          lastModified: toLastModified(TOOLS_LASTMOD),
+          changeFrequency: "monthly" as const,
+          priority: 0.6,
+        },
+      ]
+    : [];
+
   return [
     {
       url: urlFor("/"),
@@ -127,6 +140,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     ...fixed,
     ...hubPages,
     ...buyerPages,
+    ...toolPages,
     ...legal,
     ...blogCategories,
     ...blogPosts,
