@@ -2,6 +2,7 @@ import type { MetadataRoute } from "next";
 import { isSiteFlagOn } from "@/lib/seo-flags";
 import { BLOG_POSTS } from "@/lib/blog/posts";
 import { getPublishedDynamicBlogPosts } from "@/lib/blog/automation";
+import { ENTITY_LASTMOD, ENTITY_PATHS } from "@/lib/seo/entity-pages";
 import { TOOLS_LASTMOD } from "@/lib/seo/post-length";
 import { SERVICE_PAGES, HUB_PAGES_LASTMOD } from "@/lib/seo/hub-pages";
 import { BUYER_PAGES, BUYER_PAGES_LASTMOD } from "@/lib/seo/buyer-pages";
@@ -124,6 +125,16 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       ]
     : [];
 
+  // seo_h020: facts, founder and help pages (site flag; off = not listed, routes 404).
+  const entityPages: MetadataRoute.Sitemap = isSiteFlagOn("seo_h020")
+    ? ENTITY_PATHS.map((route) => ({
+        url: urlFor(route),
+        lastModified: toLastModified(ENTITY_LASTMOD),
+        changeFrequency: "monthly" as const,
+        priority: 0.6,
+      }))
+    : [];
+
   return [
     {
       url: urlFor("/"),
@@ -141,6 +152,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     ...hubPages,
     ...buyerPages,
     ...toolPages,
+    ...entityPages,
     ...legal,
     ...blogCategories,
     ...blogPosts,
