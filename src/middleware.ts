@@ -25,6 +25,9 @@ const PUBLIC_PRODUCT_PATHS = [
   "/for",
   "/services",
   "/tools",
+  "/facts",
+  "/founder",
+  "/help",
   "/sitemap.xml",
   "/robots.txt",
 ];
@@ -86,7 +89,7 @@ function appHostRedirect(request: NextRequest) {
   return NextResponse.redirect(url);
 }
 
-const SEO_PUBLIC_PATHS = ["/", "/blog", "/social-media-bot", "/docs", "/privacy", "/terms"];
+const SEO_PUBLIC_PATHS = ["/", "/blog", "/social-media-bot", "/docs", "/privacy", "/terms", "/facts", "/founder", "/help"];
 
 function isSeoPublicPath(pathname: string) {
   return (

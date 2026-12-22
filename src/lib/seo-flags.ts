@@ -47,6 +47,7 @@ const SHORT: Record<SeoFlagKey, string> = {
   seo_h006: "h006",
   seo_h007: "h007",
   seo_h012: "h012",
+  seo_h020: "h020",
 };
 
 const CORE_PAGES = ["/social-media-bot", "/docs", "/blog"];

@@ -40,6 +40,12 @@ export async function LandingFooter({
           {isSiteFlagOn("seo_h012") && (
             <Link href="/tools/post-length-checker" className="hover:text-[var(--ink)] transition-colors">Free tools</Link>
           )}
+          {isSiteFlagOn("seo_h020") && (
+            <>
+              <Link href="/facts" className="hover:text-[var(--ink)] transition-colors">Facts</Link>
+              <Link href="/help" className="hover:text-[var(--ink)] transition-colors">Help</Link>
+            </>
+          )}
           <Link href="/blog" className="hover:text-[var(--ink)] transition-colors">Blog</Link>
           <Link href="/privacy" className="hover:text-[var(--ink)] transition-colors">Privacy Policy</Link>
           <Link href="/terms" className="hover:text-[var(--ink)] transition-colors">Terms of Service</Link>
