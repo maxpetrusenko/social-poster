@@ -17,3 +17,12 @@ describe("seo_h006 buyer pages", () => {
     expect(variantMetaContent("/for/x")).toMatch(/h006=s/);
   });
 });
+
+import { FOR_HUB_TITLE, FOR_HUB_WHO } from "@/lib/seo/buyer-pages";
+describe("/for hub", () => {
+  it("has a branded title <= 60 chars and a blurb for every buyer page", () => {
+    expect(FOR_HUB_TITLE.length).toBeLessThanOrEqual(60);
+    expect(FOR_HUB_TITLE.endsWith("SMM Agent")).toBe(true);
+    for (const p of BUYER_PAGES) expect(FOR_HUB_WHO[p.slug]).toBeTruthy();
+  });
+});
