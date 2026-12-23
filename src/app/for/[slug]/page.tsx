@@ -61,6 +61,11 @@ export default async function BuyerPageRoute({ params }: Props) {
             </p>
           )}
           <nav aria-label="Other use cases" className="mt-8 text-sm">
+            <p className="mb-2">
+              <Link href="/for" className="text-[var(--accent-tech)] hover:underline">
+                All SMM Agent use cases by team type
+              </Link>
+            </p>
             <ul className="space-y-2">
               {others.map((o) => (
                 <li key={o.slug}>

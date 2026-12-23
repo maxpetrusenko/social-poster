@@ -51,6 +51,11 @@ export default async function ServicesHubPage() {
           {showUseCases && (
             <>
               <h2 className="mt-12 text-2xl font-semibold">Who it is for</h2>
+              <p className="mt-3 text-sm">
+                <Link href="/for" className="text-[var(--accent-tech)] hover:underline">
+                  Browse all use cases by team type
+                </Link>
+              </p>
               <ul className="mt-5 space-y-2 text-sm">
                 {BUYER_PAGES.map((b) => (
                   <li key={b.slug}>

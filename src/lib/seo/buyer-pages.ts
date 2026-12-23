@@ -86,3 +86,21 @@ export const BUYER_PAGES: BuyerPage[] = [
 export function getBuyerPage(slug: string): BuyerPage | undefined {
   return BUYER_PAGES.find((p) => p.slug === slug);
 }
+
+/** seo_h006 / T04: the /for hub that links every buyer page. */
+export const FOR_HUB_TITLE = "SMM Agent Use Cases by Team Type | SMM Agent";
+export const FOR_HUB_DESCRIPTION =
+  "How agencies, founders, small teams and creators use SMM Agent for drafting, cross-platform posting, scheduling and approval. Pick the page that matches your team.";
+export const FOR_HUB_H1 = "SMM Agent for your kind of team";
+export const FOR_HUB_INTRO =
+  "SMM Agent is an AI social media agent that drafts posts, adapts them to each platform, schedules them and holds them for approval. Teams use it differently, so each page below covers one setup: who it is for, what the agent does for them, and how to join the waitlist.";
+export const FOR_HUB_WHO: Record<string, string> = {
+  "ai-social-media-manager-for-small-teams":
+    "For teams with no dedicated social hire. The agent drafts, schedules and queues posts so a teammate only reviews and approves.",
+  "social-media-automation-for-founders":
+    "For founders who would rather build. Drafts come from your own notes, changelogs and articles, and you approve before anything posts.",
+  "social-media-cross-posting-tool-for-creators":
+    "For creators who post one idea to several platforms. Each platform gets its own version to review before it is scheduled.",
+  "social-media-scheduler-for-agencies":
+    "For agencies running several client brands. Each client keeps its own voice and schedule, and drafts wait for sign-off.",
+};

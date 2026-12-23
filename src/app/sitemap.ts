@@ -92,12 +92,15 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 
   // seo_h006: buyer-intent landing pages (site flag; off = not listed, route 404s).
   const buyerPages: MetadataRoute.Sitemap = isSiteFlagOn("seo_h006")
-    ? BUYER_PAGES.map((page) => ({
+    ? [
+        { url: urlFor("/for"), lastModified: toLastModified(BUYER_PAGES_LASTMOD), changeFrequency: "monthly" as const, priority: 0.8 },
+        ...BUYER_PAGES.map((page) => ({
         url: urlFor(`/for/${page.slug}`),
         lastModified: toLastModified(BUYER_PAGES_LASTMOD),
         changeFrequency: "monthly" as const,
         priority: 0.7,
-      }))
+      })),
+      ]
     : [];
 
   // seo_h007: /services hub and one page per service (site flag; off = not listed, routes 404).
