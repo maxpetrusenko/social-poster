@@ -351,3 +351,5 @@ social-poster/
 - Cartesia Voice ID: 7270ea4d-a17a-4f21-a3da-03f2b128669d
 
 - [x] X self-reply (`platformOverrides.*.firstComment`) for Bird and direct X; platform rows now show `token_expired`/`disconnected` after observed auth failures
+
+- [x] seo_h024 (human-edit disclosure): experiment is disclosure-only. The note renders only on posts with `humanEditedBy` set in `src/lib/blog/posts.ts`, and only in the variant arm (50/50 by path hash). Set it ONLY after a person really edited the post and added first-hand detail. Auto-published and external posts never get it. Until posts are marked, both arms look the same, so do not read results as the effect of human editing.

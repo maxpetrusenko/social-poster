@@ -48,12 +48,16 @@ const SHORT: Record<SeoFlagKey, string> = {
   seo_h007: "h007",
   seo_h012: "h012",
   seo_h020: "h020",
+  seo_h024_human_edit: "h024",
 };
 
 const CORE_PAGES = ["/social-media-bot", "/docs", "/blog"];
 
 /** Paths where each page flag actually renders a treatment. Others report "none". */
 function isTreatedPath(key: SeoFlagKey, normalized: string): boolean {
+  if (key === "seo_h024_human_edit") {
+    return normalized.startsWith("/blog/") && !normalized.startsWith("/blog/category/");
+  }
   if (key === "seo_h022_internal_links") {
     return CORE_PAGES.includes(normalized) || (normalized.startsWith("/blog/") &&
         !normalized.startsWith("/blog/category/"))

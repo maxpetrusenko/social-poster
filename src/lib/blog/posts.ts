@@ -11,6 +11,8 @@ export type BlogPost = {
   imageAlt?: string | null;
   sources?: Array<{ title: string; url: string; publisher?: string }>;
   isMarkdown?: boolean;
+  /** seo_h024: set ONLY after a person really edited this post by hand. Never set automatically. */
+  humanEditedBy?: string;
 };
 
 const LEGACY_BLOG_POSTS: BlogPost[] = [
