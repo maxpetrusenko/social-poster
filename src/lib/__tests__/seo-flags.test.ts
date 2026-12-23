@@ -48,3 +48,15 @@ describe("seo flags", () => {
     expect(variantMap("/social-media-bot").h003).toMatch(/variant|control/);
   });
 });
+
+describe("seo_h024 human edit", () => {
+  it("only treats blog posts and splits both arms", () => {
+    expect(variantMap("/").h024).toBe("none");
+    expect(variantMap("/blog/category/x").h024).toBe("none");
+    const arms = new Set(
+      Array.from({ length: 20 }, (_, i) => isVariant("seo_h024_human_edit", `/blog/p-${i}`))
+    );
+    expect(arms.size).toBe(2);
+    expect(isVariant("seo_h024_human_edit", "/")).toBe(false);
+  });
+});

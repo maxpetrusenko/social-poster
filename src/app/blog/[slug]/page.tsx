@@ -9,8 +9,9 @@ import { LandingNav } from "@/components/landing/nav";
 import { WaitlistForm } from "@/components/landing/waitlist-form";
 import { getSession } from "@/lib/auth";
 import { getCanonicalUrl, getPublicSiteBrandName, normalizeHost } from "@/lib/site-domains";
-import { SeoRelated } from "@/components/seo/seo-blocks";
+import { SeoEditorNote, SeoRelated } from "@/components/seo/seo-blocks";
 import { isVariant } from "@/lib/seo-flags";
+import { BRAND } from "@/lib/seo/entity-pages";
 import { BlogMarkdownRenderer } from "@/components/blog/markdown-renderer";
 
 type Props = { params: Promise<{ slug: string }> };
@@ -114,6 +115,10 @@ export default async function BlogPostPage({ params }: Props) {
               ))}
             </div>
           )}
+
+          {isVariant("seo_h024_human_edit", `/blog/${post.slug}`) ? (
+            <SeoEditorNote editor={BRAND.founder} contact={BRAND.contact} />
+          ) : null}
 
           <SeoRelated links={related} />
 

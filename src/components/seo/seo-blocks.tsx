@@ -36,3 +36,17 @@ export function SeoRelated({ links }: { links: SeoLink[] }) {
     </nav>
   );
 }
+
+/** seo_h024: plain-text human-edit disclosure under a blog post. */
+export function SeoEditorNote({ editor, contact }: { editor: string; contact: string }) {
+  return (
+    <aside
+      data-seo="editor-note"
+      className="mt-10 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-5 py-4 text-sm leading-6 text-[var(--ink-soft)]"
+    >
+      <strong className="font-semibold">How this was written: </strong>
+      Drafted with AI help, then edited by hand by {editor}, who builds SMM Agent. Found a mistake or something
+      that does not match your own experience? Email {contact}.
+    </aside>
+  );
+}
