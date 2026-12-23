@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   variantMap,
   fnv1a32,
@@ -58,5 +58,24 @@ describe("seo_h024 human edit", () => {
     );
     expect(arms.size).toBe(2);
     expect(isVariant("seo_h024_human_edit", "/")).toBe(false);
+  });
+});
+
+describe("seo_h024 kill switch", () => {
+  it("enabled:false makes isVariant false and variantMap none", async () => {
+    vi.resetModules();
+    const real = (await import("../../../seo-flags.json")).default;
+    vi.doMock("../../../seo-flags.json", () => ({
+      default: {
+        ...real,
+        flags: { ...real.flags, seo_h024_human_edit: { ...real.flags.seo_h024_human_edit, enabled: false } },
+      },
+    }));
+    const mod = await import("@/lib/seo-flags");
+    const paths = Array.from({ length: 20 }, (_, i) => `/blog/p-${i}`);
+    expect(paths.some((p) => mod.isVariant("seo_h024_human_edit", p))).toBe(false);
+    expect(mod.variantMap("/blog/p-1").h024).toBe("none");
+    vi.doUnmock("../../../seo-flags.json");
+    vi.resetModules();
   });
 });

@@ -116,8 +116,8 @@ export default async function BlogPostPage({ params }: Props) {
             </div>
           )}
 
-          {isVariant("seo_h024_human_edit", `/blog/${post.slug}`) ? (
-            <SeoEditorNote editor={BRAND.founder} contact={BRAND.contact} />
+          {post.humanEditedBy && isVariant("seo_h024_human_edit", `/blog/${post.slug}`) ? (
+            <SeoEditorNote editor={post.humanEditedBy} contact={BRAND.contact} />
           ) : null}
 
           <SeoRelated links={related} />

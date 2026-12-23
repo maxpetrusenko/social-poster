@@ -45,8 +45,8 @@ export function SeoEditorNote({ editor, contact }: { editor: string; contact: st
       className="mt-10 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-5 py-4 text-sm leading-6 text-[var(--ink-soft)]"
     >
       <strong className="font-semibold">How this was written: </strong>
-      Drafted with AI help, then edited by hand by {editor}, who builds SMM Agent. Found a mistake or something
-      that does not match your own experience? Email {contact}.
+      Reviewed and edited by hand by {editor}, who builds SMM Agent. Found a mistake or something that does not
+      match your own experience? Email {contact}.
     </aside>
   );
 }
