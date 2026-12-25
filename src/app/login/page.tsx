@@ -142,7 +142,7 @@ export default async function LoginPage({ searchParams }: LoginPageProps) {
 
         <p className="mt-6 text-center text-xs text-[#8a7e6e]">
           <a
-            href="https://www.maxpetrusenko.com/privacy-policy"
+            href="/privacy"
             className="underline hover:text-[#d2a35d] transition-colors"
             target="_blank"
             rel="noopener noreferrer"
