@@ -366,6 +366,171 @@
       ]
     },
     {
+      "id": "confidential_terms",
+      "type": "builtin_lint",
+      "name": "confidential_terms",
+      "kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "phases": [
+        "publish",
+        "schedule"
+      ],
+      "runtimes": [
+        "ts"
+      ],
+      "source": "xr_safety.py + Max 2026-12-07 (no Project Dawn, say \"our recorder\")"
+    },
+    {
+      "id": "confidential_plain_words",
+      "type": "builtin_lint",
+      "name": "confidential_plain_words",
+      "severity": "warn",
+      "kinds": [
+        "original",
+        "reply",
+        "quote"
+      ],
+      "phases": [
+        "publish",
+        "schedule"
+      ],
+      "runtimes": [
+        "ts"
+      ]
+    },
+    {
+      "id": "bq_result_first",
+      "type": "builtin_lint",
+      "name": "bq_result_first",
+      "severity": "warn",
+      "kinds": [
+        "original"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ],
+      "source": "bookmark-patterns"
+    },
+    {
+      "id": "bq_proof_before_claim",
+      "type": "builtin_lint",
+      "name": "bq_proof_before_claim",
+      "severity": "warn",
+      "kinds": [
+        "original"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ],
+      "source": "bookmark-patterns"
+    },
+    {
+      "id": "bq_concrete_artifact",
+      "type": "builtin_lint",
+      "name": "bq_concrete_artifact",
+      "severity": "warn",
+      "kinds": [
+        "original"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ],
+      "source": "bookmark-patterns"
+    },
+    {
+      "id": "bq_no_hashtags",
+      "type": "builtin_lint",
+      "name": "bq_no_hashtags",
+      "severity": "warn",
+      "kinds": [
+        "original"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ],
+      "source": "bookmark-patterns"
+    },
+    {
+      "id": "bq_no_hype",
+      "type": "builtin_lint",
+      "name": "bq_no_hype",
+      "severity": "warn",
+      "kinds": [
+        "original"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ],
+      "source": "bookmark-patterns"
+    },
+    {
+      "id": "bq_no_question_ending",
+      "type": "builtin_lint",
+      "name": "bq_no_question_ending",
+      "severity": "warn",
+      "kinds": [
+        "original"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ],
+      "source": "bookmark-patterns"
+    },
+    {
+      "id": "bq_launch_format",
+      "type": "builtin_lint",
+      "name": "bq_launch_format",
+      "severity": "warn",
+      "kinds": [
+        "original"
+      ],
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ],
+      "source": "bookmark-patterns"
+    },
+    {
+      "id": "quality_score",
+      "type": "builtin_lint",
+      "name": "quality_score",
+      "severity": "warn",
+      "kinds": [
+        "original"
+      ],
+      "floor": 60,
+      "phases": [
+        "publish"
+      ],
+      "runtimes": [
+        "ts"
+      ],
+      "source": "bookmark-patterns"
+    },
+    {
       "id": "quiet_hours",
       "type": "quiet_hours",
       "kinds": [

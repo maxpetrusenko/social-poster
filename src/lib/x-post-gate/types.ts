@@ -63,6 +63,13 @@ export type XHistoryEntry = {
   author?: string | null;
 };
 
+/** Per-rule telemetry for one gate run. `reason` is set for skipped rules. */
+export type XRuleEval = {
+  rule_id: string;
+  outcome: "pass" | "warn" | "block" | "skipped";
+  reason?: "runtime" | "kind" | "phase" | "lane" | "account" | "unknown_type" | "slot_approved" | "error";
+};
+
 export type XGateIssue = { rule_id: string; detail: string };
 
 export type XGateVerdict = {

@@ -67,7 +67,7 @@ describe("x-post-gate golden vectors (shared with the mini Python engine)", () =
 });
 
 const NOW = Date.parse("2026-12-07T19:00:00Z");
-const clean = "shipped the retry fix after two days of flaky deploys and the queue is calm again";
+const clean = "shipped the retry fix in `queue.ts` after 2 days of flaky deploys and the queue is calm again";
 const run = (input: Partial<XPostInput> & { text: string }, history: XHistoryEntry[] = []) =>
   evaluateXPost({ kind: "original", ...input }, { config, history, now: NOW });
 

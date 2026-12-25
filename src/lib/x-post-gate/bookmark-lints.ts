@@ -91,7 +91,7 @@ const BACKTICK = /`[^`\n]+`/;
 const QUOTED = /["“][^"”\n]{6,}["”]/;
 const FILENAME = /\b[\w-]+\.(?:md|json|py|ts|tsx|js|sh|rs|toml|yml|yaml|html)\b/i;
 const SLASH_CMD = /(?:^|\s)\/[a-z][\w-]{2,}\b/;
-const REPO_REF = /\b[a-z0-9][\w-]+\/[a-z0-9][\w.-]+\b/i;
+const IMPERATIVE = /^(?:if you (?:think|want|are|have)\b.*\b(?:try|use|ask|run)\b|(?:ask|tell|try|use|start|stop|send|run|read|give|get|here's)\b)/i;
 const PROOF_ANY = new RegExp(
   [NUMBER_UNIT.source, ANY_DIGIT.source, BACKTICK.source, FILENAME.source, "https?:\\/\\/\\S+"].join("|"),
   "i"
@@ -119,23 +119,31 @@ export function hasArtifact(text: string, media = false): boolean {
     QUOTED.test(text) ||
     FILENAME.test(text) ||
     SLASH_CMD.test(text) ||
-    REPO_REF.test(text.replace(/https?:\/\/\S+/g, " ")) ||
+    /\bgithub\.com\/[\w.-]+\/[\w.-]+/i.test(text) ||
     extractUrls(text).length > 0
   );
 }
 
+/** Replace each URL with same-length filler so digits and ":" inside links never count as proof or claim. */
+function maskUrls(text: string): string {
+  return text.replace(/https?:\/\/\S+/gi, (m) => "U".repeat(m.length));
+}
+
 /** True when the first claim word comes before any number, artifact or link (claim before proof). */
 function claimBeforeProof(text: string): boolean {
-  const claim = CLAIM_WORDS.exec(text);
+  const masked = maskUrls(text);
+  const claim = CLAIM_WORDS.exec(masked);
   if (!claim) return false;
-  const proof = PROOF_ANY.exec(text);
-  if (!proof) return true;
-  return claim.index < proof.index;
+  const indexes = [PROOF_ANY.exec(masked)?.index, /https?:\/\/\S+/i.exec(text)?.index].filter(
+    (i): i is number => typeof i === "number"
+  );
+  if (indexes.length === 0) return true;
+  return claim.index < Math.min(...indexes);
 }
 
 export function qualityChecks(input: Pick<XPostInput, "text" | "media" | "link">): QualityCheck[] {
   const text = input.text;
-  const head = firstLines(text, 2);
+  const head = maskUrls(firstLines(text, 2));
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
   const first = lines[0] ?? "";
   const urls = extractUrls(text);
@@ -147,14 +155,14 @@ export function qualityChecks(input: Pick<XPostInput, "text" | "media" | "link">
   add(
     "bq_result_first",
     resultFirst,
-    25,
+    22,
     "no number or concrete artifact in the first 2 lines; top builder bookmarks lead with the result (e.g. 47 listings removed, 59% more context, 200,000 ops/day)"
   );
 
   add(
     "bq_proof_before_claim",
     !claimBeforeProof(text),
-    15,
+    14,
     'an abstract claim word (how, here\'s, key, better, ":") comes before any number, artifact or link; show the proof first (vibeeval 46k likes: result line with counts, then "how")'
   );
 
@@ -201,12 +209,14 @@ export function qualityChecks(input: Pick<XPostInput, "text" | "media" | "link">
   add(
     "bq_launch_format",
     launchProblem === "",
-    6,
+    5,
     `${launchProblem || "launch format"} (vercel "Introducing eve" 7332 likes, poteto "introducing samwise" 6677, link last)`
   );
 
   // Bonus: contrast / reframe opener (39% of top quartile vs 24% of bottom).
-  add("bq_contrast_opener", CONTRAST.test(head), 10, "optional bonus: contrast or reframe in the first 2 lines (39% of top vs 24% of bottom)");
+  add("bq_contrast_opener", CONTRAST.test(head), 7, "optional bonus: contrast or reframe in the first 2 lines (39% of top vs 24% of bottom)");
+  // Bonus: imperative opener with a copy-pasteable action (17% of top quartile, 0% of bottom).
+  add("bq_imperative_opener", IMPERATIVE.test(first), 8, "optional bonus: imperative opener (ask, try, use, run; 17% of top vs 0% of bottom)");
   return out;
 }
 
