@@ -14,6 +14,7 @@ import type { FirstCommentOutcome, PublishResult } from "./publisher";
 import {
   buildBirdEnv,
   classifyBirdError,
+  parseExplicitThreadParts,
   resolveBirdCredentialsFromSource,
   shouldRetryBirdWithInstalledSession,
   splitBirdThreadContent,
@@ -131,7 +132,14 @@ export function resolveBirdThreadParts(
   threadLongPostsOverride?: boolean
 ) {
   const threadLongPosts = threadLongPostsOverride === true;
-  return threadLongPosts && content.length > credentials.tweetCharLimit
+  if (!threadLongPosts) {
+    return [content.trim()];
+  }
+  const explicitParts = parseExplicitThreadParts(content);
+  if (explicitParts && explicitParts.length >= 2) {
+    return explicitParts;
+  }
+  return content.length > credentials.tweetCharLimit
     ? splitBirdThreadContent(content, credentials.threadChunkLimit)
     : [content.trim()];
 }
