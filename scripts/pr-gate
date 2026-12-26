@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""Shared fail-closed PR gate CLI (stdlib + gh CLI + openssl for RS256 JWT).
+
+Subcommands: check | wait | approve | dismiss-stale | merge
+Exit codes:  0 = PASS / done, 1 = BLOCKED / BLOCKED_HIGH_RISK / error, 2 = PENDING.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+DEFAULT_MAX_LOGIN = "maxpetrusenko"
+DEFAULT_TELEMETRY = os.path.expanduser("~/.agent-fleet/state/pr-gate-telemetry.jsonl")
+CODERABBIT_LOGINS = frozenset({"coderabbitai", "coderabbitai[bot]"})
+
+SUMMARY_BLOCK_MARKERS = (
+    "failure_reason_start",
+    "rate limit",
+    "review skipped",
+    "review paused",
+    "review failed",
+    "timed out",
+    "temporarily unavailable",
+)
+SUMMARY_PENDING_MARKERS = ("review in progress",)
+
+MAJOR_CRITICAL_RE = re.compile(
+    r"(?:major-16\.svg|critical-16\.svg|\*\*major\*\*|\*\*critical\*\*)",
+    re.IGNORECASE,
+)
+CRITICAL_RE = re.compile(r"(?:critical-16\.svg|\*\*critical\*\*)", re.IGNORECASE)
+OVERRIDE_RE = re.compile(r"^\s*/override-gate\s+([0-9a-fA-F]{7,40})\s+(.+?)\s*$", re.MULTILINE)
+HIGH_RISK_APPROVE_RE = re.compile(
+    r"^\s*/approve-high-risk\s+([0-9a-fA-F]{7,40})(?:\s+(.*?))?\s*$", re.MULTILINE
+)
+WAIVE_RE = re.compile(r"^\s*/waive\s+(.+?)\s*$", re.DOTALL)
+VERIFY_BUG_SVG_RE = re.compile(r"bugs\.svg", re.IGNORECASE)
+VERIFY_BUG_TEXT_RE = re.compile(r"\bbugs?\s+found\b", re.IGNORECASE)
+VERIFY_BUG_NEG_RE = re.compile(r"(?:\bno|\b0)\s+$", re.IGNORECASE)
+SHA_MENTION_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
+
+AUTH_PATH_TERMS = (
+    "auth", "security", "secret", "credential", "rls", ".env",
+    "oauth", "jwt", "keychain", "doppler",
+)
+AUTH_DIFF_TERMS = (
+    "permissions:", "GITHUB_TOKEN", "DOPPLER_", "PRIVATE_KEY",
+    "API_KEY", "Safe Storage", "keyring",
+)
+PAYMENT_PATH_TERMS = (
+    "stripe", "payment", "billing", "checkout", "pricing",
+    "referral", "payout", "invoice",
+)
+INFRA_PATH_TERMS = (
+    ".github/workflows/", "Dockerfile", "docker-compose", "launchd/",
+    "ops/", "scripts/merge-gate", "scripts/pr-gate", ".coderabbit.yaml",
+    "deploy_mini.py", "netlify.toml", "wrangler.", "Caddyfile", "systemd/",
+)
+DESTRUCTIVE_DIFF_RE = re.compile(
+    r"(?:DROP\s+TABLE|DROP\s+COLUMN|TRUNCATE\s+|rm\s+-rf|reset\s+--hard|DELETE\s+FROM\s+)",
+    re.IGNORECASE,
+)
+MESSAGING_PATH_TERMS = (
+    "wa-agent/live/", "whatsapp", "telegram", "twilio", "resend",
+    "sendgrid", "x-publish/", "social-poster/", "api.telegram.org",
+)
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def is_coderabbit(login: str | None) -> bool:
+    return (login or "").lower() in CODERABBIT_LOGINS
+
+
+def is_test_path(path: str) -> bool:
+    p = path.lower().replace("\\", "/")
+    base = os.path.basename(p)
+    return (
+        p.startswith("tests/")
+        or "/tests/" in p
+        or "_test." in base
+        or ".test." in base
+        or base.startswith("test_")
+    )
+
+
+def run_cmd(args: list[str], env: dict[str, str] | None = None, timeout: int = 60) -> tuple[int, str, str]:
+    proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=timeout)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+class GitHubError(RuntimeError):
+    pass
+
+
+class GitHubClient:
+    """Thin wrapper around the `gh` CLI so tests can mock cleanly."""
+
+    def __init__(self, token: str | None = None):
+        self.token = token
+
+    def _env(self) -> dict[str, str] | None:
+        if not self.token:
+            return None
+        env = dict(os.environ)
+        env["GH_TOKEN"] = self.token
+        env.pop("GITHUB_TOKEN", None)
+        return env
+
+    def api(self, path: str, method: str = "GET", fields: dict[str, str] | None = None,
+            paginate: bool = False, slurp: bool = False) -> Any:
+        cmd = ["gh", "api"]
+        if method != "GET":
+            cmd += ["-X", method]
+        if paginate:
+            cmd.append("--paginate")
+        if slurp:
+            cmd.append("--slurp")
+        cmd.append(path)
+        for k, v in (fields or {}).items():
+            cmd += ["-f", f"{k}={v}"]
+        rc, out, err = run_cmd(cmd, env=self._env())
+        if rc != 0:
+            raise GitHubError(f"gh api {method} {path} failed ({rc}): {err.strip() or out.strip()}")
+        text = out.strip()
+        return json.loads(text) if text else {}
+
+    def api_list(self, path: str, key: str | None = None) -> list[dict[str, Any]]:
+        data = self.api(path, paginate=True, slurp=True)
+        if not isinstance(data, list):
+            return []
+        items: list[dict[str, Any]] = []
+        for page in data:
+            if key and isinstance(page, dict):
+                chunk = page.get(key)
+                if isinstance(chunk, list):
+                    items.extend(chunk)
+            elif isinstance(page, list):
+                items.extend(page)
+            elif isinstance(page, dict):
+                items.append(page)
+        return items
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+        for k, v in variables.items():
+            if v is None:
+                continue
+            flag = "-F" if isinstance(v, (int, bool)) else "-f"
+            cmd += [flag, f"{k}={str(v).lower() if isinstance(v, bool) else v}"]
+        rc, out, err = run_cmd(cmd, env=self._env())
+        if rc != 0:
+            raise GitHubError(f"gh api graphql failed ({rc}): {err.strip() or out.strip()}")
+        payload = json.loads(out)
+        if payload.get("errors"):
+            raise GitHubError(f"GraphQL errors: {payload['errors']}")
+        return payload.get("data") or {}
+
+
+def b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def mint_app_jwt(app_id: str, private_key_pem: str) -> str:
+    """Mint an RS256 GitHub App JWT using openssl (no third-party Python deps)."""
+    pem = private_key_pem.replace("\\n", "\n")
+    if "BEGIN" not in pem:
+        raise RuntimeError("PR_GATE_APP_PRIVATE_KEY does not look like a PEM private key")
+    now = int(time.time())
+    header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    claims = b64url(
+        json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(app_id)}, separators=(",", ":")).encode()
+    )
+    signing_input = f"{header}.{claims}".encode("ascii")
+    with tempfile.TemporaryDirectory() as td:
+        key_path = os.path.join(td, "app.pem")
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(pem)
+        proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", key_path],
+            input=signing_input,
+            capture_output=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"openssl RS256 signing failed: {proc.stderr.decode(errors='replace').strip()}")
+        sig = b64url(proc.stdout)
+    return f"{header}.{claims}.{sig}"
+
+
+def _http_json(url: str, token: str, method: str = "GET", body: dict[str, Any] | None = None) -> dict[str, Any]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "pr-gate",
+    }
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"GitHub App API {method} {url} failed ({exc.code}): {detail}") from exc
+
+
+def get_app_installation_token(repo: str) -> tuple[str, str]:
+    """Return (installation_token, approver_bot_login) from PR_GATE_APP_* env vars."""
+    app_id = os.environ.get("PR_GATE_APP_ID", "").strip()
+    priv_key = os.environ.get("PR_GATE_APP_PRIVATE_KEY", "").strip()
+    if not app_id or not priv_key:
+        raise RuntimeError("Missing PR_GATE_APP_ID or PR_GATE_APP_PRIVATE_KEY (refusing to self-approve)")
+    jwt_tok = mint_app_jwt(app_id, priv_key)
+    api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    app_info = _http_json(f"{api_base}/app", jwt_tok)
+    slug = app_info.get("slug") or os.environ.get("PR_GATE_APPROVER_SLUG", "").strip()
+    if not slug:
+        raise RuntimeError("Could not determine GitHub App slug")
+    inst = _http_json(f"{api_base}/repos/{repo}/installation", jwt_tok)
+    inst_id = inst.get("id")
+    if not inst_id:
+        raise RuntimeError(f"No GitHub App installation found for {repo}")
+    repo_name = repo.split("/", 1)[1]
+    tok_resp = _http_json(
+        f"{api_base}/app/installations/{inst_id}/access_tokens",
+        jwt_tok,
+        method="POST",
+        body={"repositories": [repo_name]},
+    )
+    token = tok_resp.get("token")
+    if not token:
+        raise RuntimeError("GitHub App access_tokens response omitted token")
+    return token, f"{slug}[bot]"
+
+
+def append_telemetry(path: str, records: list[dict[str, Any]]) -> None:
+    if not path or not records:
+        return
+    seen: set[tuple[Any, ...]] = set()
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    seen.add((obj.get("repo"), obj.get("pr"), obj.get("finding_id"), obj.get("outcome")))
+        except OSError:
+            pass
+    to_write = []
+    for rec in records:
+        key = (rec.get("repo"), rec.get("pr"), rec.get("finding_id"), rec.get("outcome"))
+        if key not in seen:
+            seen.add(key)
+            to_write.append(rec)
+    if not to_write:
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        for rec in to_write:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+
+
+def sha_matches(token: str, head_sha: str) -> bool:
+    return bool(token) and head_sha.lower().startswith(token.lower())
+
+
+def find_max_override(comments: list[dict[str, Any]], max_login: str, head_sha: str) -> tuple[str, str] | None:
+    for c in reversed(sorted(comments, key=lambda x: x.get("id") or 0)):
+        if ((c.get("user") or {}).get("login") or "").lower() != max_login.lower():
+            continue
+        match = OVERRIDE_RE.search(c.get("body") or "")
+        if match and sha_matches(match.group(1), head_sha):
+            return match.group(2).strip(), (c.get("user") or {}).get("login") or max_login
+    return None
+
+
+def find_max_high_risk_approval(
+    reviews: list[dict[str, Any]], comments: list[dict[str, Any]], max_login: str, head_sha: str
+) -> tuple[bool, str]:
+    max_reviews = [
+        r for r in sorted(reviews, key=lambda x: x.get("id") or 0)
+        if ((r.get("user") or {}).get("login") or "").lower() == max_login.lower()
+        and (r.get("commit_id") or "").lower() == head_sha.lower()
+        and (r.get("state") or "").upper() in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+    ]
+    if max_reviews and (max_reviews[-1].get("state") or "").upper() == "APPROVED":
+        return True, f"review by {max_login} on {head_sha[:7]}"
+    for c in reversed(sorted(comments, key=lambda x: x.get("id") or 0)):
+        if ((c.get("user") or {}).get("login") or "").lower() != max_login.lower():
+            continue
+        match = HIGH_RISK_APPROVE_RE.search(c.get("body") or "")
+        if match and sha_matches(match.group(1), head_sha):
+            return True, f"/approve-high-risk comment by {max_login} on {head_sha[:7]}"
+    return False, ""
+
+
+def detect_high_risk(files: list[dict[str, Any]]) -> dict[str, list[str]]:
+    reasons: dict[str, list[str]] = {}
+
+    def add(cat: str, detail: str) -> None:
+        reasons.setdefault(cat, [])
+        if detail not in reasons[cat]:
+            reasons[cat].append(detail)
+
+    for f in files:
+        path = f.get("filename") or ""
+        pl = path.lower().replace("\\", "/")
+        patch = f.get("patch") or ""
+        added = [line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")]
+        test_file = is_test_path(path)
+
+        if "drizzle/" in pl or "/migrations/" in pl or pl.startswith("migrations/") or pl.endswith(".sql"):
+            add("migrations", path)
+        if any(term in pl for term in AUTH_PATH_TERMS):
+            add("security_auth_creds", path)
+        elif any(term in line for line in added for term in AUTH_DIFF_TERMS):
+            add("security_auth_creds", f"{path} (diff)")
+        if any(term in pl for term in PAYMENT_PATH_TERMS):
+            add("payments", path)
+        if any(term in path for term in INFRA_PATH_TERMS):
+            add("infra_deploy_ci_gate", path)
+        if not test_file and any(DESTRUCTIVE_DIFF_RE.search(line) for line in added):
+            add("destructive_ops", f"{path} (diff)")
+        if any(term in pl for term in MESSAGING_PATH_TERMS) or (
+            not test_file and any("api.telegram.org" in line.lower() for line in added)
+        ):
+            add("real_people_messaging", path)
+    return reasons
+
+
+def latest_by_id(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    return max(items, key=lambda x: (x.get("id") or 0)) if items else None
+
+
+def check_ci_checks(
+    required_checks: list[str], check_runs: list[dict[str, Any]], statuses: list[dict[str, Any]]
+) -> tuple[list[str], list[str], list[dict[str, str]]]:
+    blocked, pending = [], []
+    details = []
+    for name in required_checks:
+        runs = [r for r in check_runs if r.get("name") == name]
+        if runs:
+            r = latest_by_id(runs) or {}
+            st = (r.get("status") or "").lower()
+            conc = (r.get("conclusion") or "").lower()
+            if st != "completed":
+                pending.append(f"CI check '{name}' is {st or 'pending'}")
+                details.append({"name": name, "state": "pending", "detail": f"{st}/{conc or '-'}"})
+            elif conc == "success":
+                details.append({"name": name, "state": "pass", "detail": "completed/success"})
+            else:
+                blocked.append(f"CI check '{name}' ended with conclusion '{conc or 'none'}'")
+                details.append({"name": name, "state": "blocked", "detail": f"{st}/{conc or '-'}"})
+            continue
+        sts = [s for s in statuses if s.get("context") == name]
+        if sts:
+            s = latest_by_id(sts) or {}
+            st = (s.get("state") or "").lower()
+            if st == "success":
+                details.append({"name": name, "state": "pass", "detail": "status/success"})
+            elif st == "pending":
+                pending.append(f"CI status '{name}' is pending")
+                details.append({"name": name, "state": "pending", "detail": "status/pending"})
+            else:
+                blocked.append(f"CI status '{name}' is '{st or 'unknown'}'")
+                details.append({"name": name, "state": "blocked", "detail": f"status/{st or 'unknown'}"})
+            continue
+        pending.append(f"CI check '{name}' not reported yet")
+        details.append({"name": name, "state": "pending", "detail": "missing"})
+    return blocked, pending, details
+
+
+def fetch_review_threads(gh: GitHubClient, repo: str, pr: int) -> list[dict[str, Any]]:
+    owner, name = repo.split("/", 1)
+    query = (
+        "query($owner: String!, $name: String!, $pr: Int!, $after: String) {"
+        " repository(owner: $owner, name: $name) {"
+        "  pullRequest(number: $pr) {"
+        "   reviewThreads(first: 100, after: $after) {"
+        "    pageInfo { hasNextPage endCursor }"
+        "    nodes { id isResolved comments(first: 20) {"
+        "     nodes { id author { login } body path line createdAt } } }"
+        "   }"
+        "  }"
+        " }"
+        "}"
+    )
+    threads: list[dict[str, Any]] = []
+    after: str | None = None
+    while True:
+        data = gh.graphql(query, {"owner": owner, "name": name, "pr": pr, "after": after})
+        rt = ((data.get("repository") or {}).get("pullRequest") or {}).get("reviewThreads") or {}
+        threads.extend(rt.get("nodes") or [])
+        pi = rt.get("pageInfo") or {}
+        if not pi.get("hasNextPage") or not pi.get("endCursor"):
+            break
+        after = pi["endCursor"]
+    return threads
+
+
+def evaluate_coderabbit(
+    head_sha: str,
+    check_runs: list[dict[str, Any]],
+    reviews: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    override: tuple[str, str] | None,
+) -> tuple[list[str], list[str], bool]:
+    """Return (blocked, pending, override_used)."""
+    cr_runs = [r for r in check_runs if (r.get("name") or "").lower() == "coderabbit"]
+    if not cr_runs:
+        cr_runs = [r for r in check_runs if (r.get("name") or "").lower().startswith("coderabbit")]
+    cr_run = latest_by_id(cr_runs)
+    cr_reviews = [
+        r for r in reviews
+        if is_coderabbit((r.get("user") or {}).get("login"))
+        and (r.get("commit_id") or "").lower() == head_sha.lower()
+    ]
+    cr_comments = [c for c in comments if is_coderabbit((c.get("user") or {}).get("login"))]
+    latest_cr_comment = latest_by_id(cr_comments)
+    comment_body = (latest_cr_comment.get("body") or "") if latest_cr_comment else ""
+    body_l = comment_body.lower()
+
+    block_marker = next((m for m in SUMMARY_BLOCK_MARKERS if m in body_l), None)
+    if block_marker:
+        if override:
+            return [], [], True
+        return [f"CodeRabbit summary reports '{block_marker}'"], [], False
+
+    if cr_run:
+        st = (cr_run.get("status") or "").lower()
+        conc = (cr_run.get("conclusion") or "").lower()
+        if st == "completed" and conc != "success":
+            if override:
+                return [], [], True
+            return [f"CodeRabbit check-run ended with conclusion '{conc or 'none'}'"], [], False
+        if st != "completed":
+            return [], [f"CodeRabbit check-run is {st or 'pending'}"], False
+    if any(m in body_l for m in SUMMARY_PENDING_MARKERS):
+        return [], ["CodeRabbit review in progress"], False
+    if not cr_run:
+        if override:
+            return [], [], True
+        return [], [f"CodeRabbit check-run not reported on {head_sha[:7]}"], False
+    if not cr_reviews:
+        if override:
+            return [], [], True
+        return [], [f"CodeRabbit check-run is green on {head_sha[:7]}, but no coderabbitai[bot] review exists for exact commit_id {head_sha[:7]}"], False
+    return [], [], False
+
+
+def summary_verify_has_bug(
+    comments: list[dict[str, Any]], head_sha: str, cr_reviews: list[dict[str, Any]]
+) -> bool:
+    cr_comments = [c for c in comments if is_coderabbit((c.get("user") or {}).get("login"))]
+    latest = latest_by_id(cr_comments)
+    if not latest:
+        return False
+    body = latest.get("body") or ""
+    has_bug = bool(VERIFY_BUG_SVG_RE.search(body))
+    if not has_bug:
+        for m in VERIFY_BUG_TEXT_RE.finditer(body):
+            prefix = body[max(0, m.start() - 10):m.start()]
+            if not VERIFY_BUG_NEG_RE.search(prefix):
+                has_bug = True
+                break
+    if not has_bug:
+        return False
+    # Check it is not superseded by a newer commit.
+    mentioned_shas = [m.lower() for m in SHA_MENTION_RE.findall(body)]
+    if any(sha_matches(s, head_sha) for s in mentioned_shas):
+        return True
+    rev_times = [r.get("submitted_at") or "" for r in cr_reviews if (r.get("commit_id") or "").lower() == head_sha.lower()]
+    comment_ts = latest.get("updated_at") or latest.get("created_at") or ""
+    if rev_times and comment_ts >= max(rev_times):
+        return True
+    return False
+
+
+def evaluate_pr(
+    gh: GitHubClient,
+    repo: str,
+    pr: int,
+    required_checks: list[str],
+    max_login: str = DEFAULT_MAX_LOGIN,
+    telemetry_file: str = DEFAULT_TELEMETRY,
+) -> dict[str, Any]:
+    pr_data = gh.api(f"repos/{repo}/pulls/{pr}")
+    head_sha = ((pr_data.get("head") or {}).get("sha") or "").strip()
+    base_ref = ((pr_data.get("base") or {}).get("ref") or "main").strip()
+    state = (pr_data.get("state") or "").upper()
+    draft = bool(pr_data.get("draft"))
+    labels = [((lbl.get("name") or "").lower()) for lbl in (pr_data.get("labels") or [])]
+
+    blocked: list[str] = []
+    pending: list[str] = []
+    telemetry: list[dict[str, Any]] = []
+
+    if state != "OPEN":
+        blocked.append(f"PR state is {state}, not OPEN")
+    if draft:
+        blocked.append("PR is a draft")
+    if "hold" in labels:
+        blocked.append("PR has 'hold' label")
+
+    enc_base = urllib.parse.quote(base_ref, safe="")
+    cmp_data = gh.api(f"repos/{repo}/compare/{enc_base}...{head_sha}")
+    behind_by = cmp_data.get("behind_by")
+    if not isinstance(behind_by, int):
+        blocked.append(f"Could not determine behind_by vs {base_ref}")
+    elif behind_by > 0:
+        blocked.append(f"Branch is behind {base_ref} by {behind_by} commit(s)")
+    if pr_data.get("mergeable") is False:
+        blocked.append("PR mergeable is false (merge conflict or blocked)")
+
+    check_runs = gh.api_list(f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100", key="check_runs")
+    statuses = gh.api_list(f"repos/{repo}/commits/{head_sha}/statuses?per_page=100")
+    ci_blocked, ci_pending, ci_details = check_ci_checks(required_checks, check_runs, statuses)
+    blocked.extend(ci_blocked)
+    pending.extend(ci_pending)
+
+    reviews = gh.api_list(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
+    comments = gh.api_list(f"repos/{repo}/issues/{pr}/comments?per_page=100")
+    override = find_max_override(comments, max_login, head_sha)
+    cr_blocked, cr_pending, override_used = evaluate_coderabbit(head_sha, check_runs, reviews, comments, override)
+    blocked.extend(cr_blocked)
+    pending.extend(cr_pending)
+    if override_used and override:
+        telemetry.append({
+            "ts": now_iso(), "repo": repo, "pr": pr, "head_sha": head_sha,
+            "finding_id": f"coderabbit-override-{head_sha[:7]}",
+            "path": "", "line": None, "severity": "override",
+            "outcome": "waived", "reason_or_commit": override[0], "actor": override[1],
+        })
+
+    cr_reviews = [r for r in reviews if is_coderabbit((r.get("user") or {}).get("login"))]
+    threads = fetch_review_threads(gh, repo, pr)
+    open_findings = 0
+    for th in threads:
+        nodes = ((th.get("comments") or {}).get("nodes") or [])
+        if not nodes:
+            continue
+        root = nodes[0]
+        if not is_coderabbit((root.get("author") or {}).get("login")):
+            continue
+        root_body = root.get("body") or ""
+        if not MAJOR_CRITICAL_RE.search(root_body):
+            continue
+        severity = "critical" if CRITICAL_RE.search(root_body) else "major"
+        waiver = None
+        for reply in nodes[1:]:
+            r_login = ((reply.get("author") or {}).get("login") or "")
+            if r_login.lower() != max_login.lower():
+                continue
+            m = WAIVE_RE.match(reply.get("body") or "")
+            if m and m.group(1).strip():
+                waiver = (m.group(1).strip(), r_login)
+                break
+        if waiver:
+            outcome, reason, actor = "waived", waiver[0], waiver[1]
+        elif th.get("isResolved"):
+            outcome, reason, actor = "fixed", head_sha[:7], "resolved"
+        else:
+            outcome, reason, actor = "open", head_sha[:7], "coderabbitai[bot]"
+            open_findings += 1
+            blocked.append(f"Unresolved {severity} finding {th.get('id')} at {root.get('path')}:{root.get('line')}")
+        telemetry.append({
+            "ts": now_iso(), "repo": repo, "pr": pr, "head_sha": head_sha,
+            "finding_id": th.get("id") or root.get("id"),
+            "path": root.get("path") or "", "line": root.get("line"),
+            "severity": severity, "outcome": outcome,
+            "reason_or_commit": reason, "actor": actor,
+        })
+
+    if summary_verify_has_bug(comments, head_sha, cr_reviews) and not override:
+        blocked.append(f"CodeRabbit Verify reports bug(s) on {head_sha[:7]}")
+
+    files = gh.api_list(f"repos/{repo}/pulls/{pr}/files?per_page=100")
+    hr_reasons = detect_high_risk(files)
+    high_risk = bool(hr_reasons)
+    hr_approved, hr_detail = (True, "") if not high_risk else find_max_high_risk_approval(reviews, comments, max_login, head_sha)
+
+    if telemetry_file:
+        append_telemetry(telemetry_file, telemetry)
+
+    blocked_high_risk = high_risk and not hr_approved
+    if blocked_high_risk:
+        cats = ", ".join(sorted(hr_reasons))
+        blocked.append(f"High-risk PR ({cats}) requires approval from {max_login} on {head_sha[:7]}")
+
+    if blocked_high_risk:
+        status = "BLOCKED_HIGH_RISK"
+    elif blocked:
+        status = "BLOCKED"
+    elif pending:
+        status = "PENDING"
+    else:
+        status = "PASS"
+
+    return {
+        "status": status,
+        "repo": repo,
+        "pr": pr,
+        "head_sha": head_sha,
+        "base_ref": base_ref,
+        "high_risk": high_risk,
+        "high_risk_reasons": hr_reasons,
+        "high_risk_approval": hr_detail,
+        "open_findings": open_findings,
+        "override_used": override_used,
+        "checks": ci_details,
+        "blocked": blocked,
+        "pending": pending,
+        "pr_author": ((pr_data.get("user") or {}).get("login") or ""),
+    }
+
+
+def exit_code_for(status: str) -> int:
+    return 0 if status == "PASS" else (2 if status == "PENDING" else 1)
+
+
+def print_result(res: dict[str, Any], as_json: bool = False) -> None:
+    if as_json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return
+    print(f"pr-gate: {res['status']} ({res['repo']}#{res['pr']} @ {res['head_sha'][:7]})")
+    for item in res["checks"]:
+        print(f"  [{item['state']}] {item['name']}: {item['detail']}")
+    for b in res["blocked"]:
+        print(f"  [blocked] {b}")
+    for p in res["pending"]:
+        print(f"  [pending] {p}")
+    if res["high_risk"]:
+        note = res["high_risk_approval"] or "MISSING"
+        print(f"  [high-risk] {', '.join(sorted(res['high_risk_reasons']))} (approval: {note})")
+
+
+def maybe_alert(res: dict[str, Any]) -> None:
+    alert_bin = shutil.which("fleet-alert")
+    if not alert_bin:
+        return
+    msg = f"pr-gate {res['status']} on {res['repo']}#{res['pr']} ({res['head_sha'][:7]}): " + (
+        "; ".join(res["blocked"] or res["pending"])[:240]
+    )
+    subprocess.run([alert_bin, "--project", "pr-gate", msg], check=False, timeout=15)
+
+
+def active_approvals_on_sha(
+    reviews: list[dict[str, Any]], head_sha: str, pr_author: str, expected_logins: set[str] | None
+) -> list[str]:
+    latest_by_user: dict[str, dict[str, Any]] = {}
+    for r in sorted(reviews, key=lambda x: x.get("id") or 0):
+        if (r.get("commit_id") or "").lower() != head_sha.lower():
+            continue
+        state = (r.get("state") or "").upper()
+        if state not in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+            continue
+        login = ((r.get("user") or {}).get("login") or "").lower()
+        if not login:
+            continue
+        latest_by_user[login] = r
+    approvers = []
+    for login, r in latest_by_user.items():
+        if (r.get("state") or "").upper() != "APPROVED":
+            continue
+        if login == pr_author.lower() or is_coderabbit(login):
+            continue
+        if expected_logins is not None and login not in expected_logins:
+            continue
+        approvers.append(login)
+    return approvers
+
+
+def parse_checks(raw: str) -> list[str]:
+    return [c.strip() for c in raw.split("|") if c.strip()]
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    gh = GitHubClient()
+    res = evaluate_pr(gh, args.repo, args.pr, parse_checks(args.required_checks), args.max_login, args.telemetry_file)
+    print_result(res, as_json=args.json)
+    return exit_code_for(res["status"])
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    gh = GitHubClient()
+    start = time.monotonic()
+    while True:
+        res = evaluate_pr(gh, args.repo, args.pr, parse_checks(args.required_checks), args.max_login, args.telemetry_file)
+        print_result(res, as_json=False)
+        if res["status"] == "PASS":
+            return 0
+        if res["status"] in {"BLOCKED", "BLOCKED_HIGH_RISK"}:
+            if args.alert_on_block:
+                maybe_alert(res)
+            return 1
+        if time.monotonic() - start >= args.timeout:
+            print(f"pr-gate: REFUSED, still PENDING after {args.timeout}s", file=sys.stderr)
+            if args.alert_on_block:
+                maybe_alert(res)
+            return 1
+        time.sleep(args.interval)
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    app_token, app_login = get_app_installation_token(args.repo)
+    gh_read = GitHubClient()
+    res = evaluate_pr(gh_read, args.repo, args.pr, parse_checks(args.required_checks), args.max_login, args.telemetry_file)
+    print_result(res, as_json=False)
+    if res["status"] != "PASS":
+        print(f"pr-gate approve: REFUSED ({res['status']})", file=sys.stderr)
+        return 1
+    head_sha = res["head_sha"]
+    reviews = gh_read.api_list(f"repos/{args.repo}/pulls/{args.pr}/reviews?per_page=100")
+    existing = active_approvals_on_sha(reviews, head_sha, res["pr_author"], {app_login.lower()})
+    if existing:
+        print(f"pr-gate approve: already approved by {app_login} on {head_sha[:7]}")
+        return 0
+    gh_app = GitHubClient(token=app_token)
+    body = f"pr-gate verified exact commit `{head_sha[:7]}` (CI, CodeRabbit review, zero open Major/Critical findings)."
+    gh_app.api(
+        f"repos/{args.repo}/pulls/{args.pr}/reviews",
+        method="POST",
+        fields={"commit_id": head_sha, "event": "APPROVE", "body": body},
+    )
+    print(f"pr-gate approve: APPROVED {args.repo}#{args.pr} @ {head_sha[:7]} as {app_login}")
+    return 0
+
+
+def cmd_dismiss_stale(args: argparse.Namespace) -> int:
+    app_token, app_login = get_app_installation_token(args.repo)
+    gh_read = GitHubClient()
+    pr_data = gh_read.api(f"repos/{args.repo}/pulls/{args.pr}")
+    head_sha = ((pr_data.get("head") or {}).get("sha") or "").strip()
+    reviews = gh_read.api_list(f"repos/{args.repo}/pulls/{args.pr}/reviews?per_page=100")
+    gh_app = GitHubClient(token=app_token)
+    dismissed = 0
+    for r in reviews:
+        if (r.get("state") or "").upper() != "APPROVED":
+            continue
+        if ((r.get("user") or {}).get("login") or "").lower() != app_login.lower():
+            continue
+        if (r.get("commit_id") or "").lower() == head_sha.lower():
+            continue
+        rid = r.get("id")
+        gh_app.api(
+            f"repos/{args.repo}/pulls/{args.pr}/reviews/{rid}/dismissals",
+            method="PUT",
+            fields={"message": f"Dismissed stale approval: PR head moved to {head_sha[:7]}."},
+        )
+        dismissed += 1
+        print(f"pr-gate dismiss-stale: dismissed review {rid} (commit {(r.get('commit_id') or '')[:7]})")
+    if dismissed == 0:
+        print(f"pr-gate dismiss-stale: no stale {app_login} approvals on {args.repo}#{args.pr}")
+    return 0
+
+
+def cmd_merge(args: argparse.Namespace) -> int:
+    gh = GitHubClient()
+    res = evaluate_pr(gh, args.repo, args.pr, parse_checks(args.required_checks), args.max_login, args.telemetry_file)
+    print_result(res, as_json=False)
+    if res["status"] != "PASS":
+        print(f"pr-gate merge: REFUSED ({res['status']})", file=sys.stderr)
+        return 1
+    head_sha = res["head_sha"]
+    if args.require_approval > 0:
+        reviews = gh.api_list(f"repos/{args.repo}/pulls/{args.pr}/reviews?per_page=100")
+        approver_env = os.environ.get("PR_GATE_APPROVER_LOGIN", "").strip().lower()
+        expected = {args.max_login.lower(), approver_env} if approver_env else None
+        approvers = active_approvals_on_sha(reviews, head_sha, res["pr_author"], expected)
+        count = len(approvers)
+        if res["high_risk"] and res["high_risk_approval"].startswith("/approve-high-risk"):
+            if args.max_login.lower() not in approvers:
+                count += 1
+        if count < args.require_approval:
+            print(
+                f"pr-gate merge: REFUSED, need {args.require_approval} active APPROVED review(s) "
+                f"on {head_sha[:7]}, found {count}",
+                file=sys.stderr,
+            )
+            return 1
+    resp = gh.api(
+        f"repos/{args.repo}/pulls/{args.pr}/merge",
+        method="PUT",
+        fields={"merge_method": "squash", "sha": head_sha},
+    )
+    if resp.get("merged") is not True:
+        print(f"pr-gate merge: REFUSED by GitHub: {resp.get('message', resp)}", file=sys.stderr)
+        return 1
+    print(f"pr-gate merge: merged {args.repo}#{args.pr} @ {head_sha[:7]} ({resp.get('sha', '')[:7]})")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="pr-gate", description="Shared fail-closed PR gate CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_common(sp: argparse.ArgumentParser, with_checks: bool = True) -> None:
+        sp.add_argument("--repo", required=True)
+        sp.add_argument("--pr", required=True, type=int)
+        sp.add_argument("--max-login", default=DEFAULT_MAX_LOGIN)
+        if with_checks:
+            sp.add_argument("--required-checks", default="")
+            sp.add_argument("--telemetry-file", default=DEFAULT_TELEMETRY)
+
+    sp_check = sub.add_parser("check")
+    add_common(sp_check)
+    sp_check.add_argument("--json", action="store_true")
+    sp_check.set_defaults(func=cmd_check)
+
+    sp_wait = sub.add_parser("wait")
+    add_common(sp_wait)
+    sp_wait.add_argument("--timeout", type=int, default=2700)
+    sp_wait.add_argument("--interval", type=int, default=30)
+    sp_wait.add_argument("--alert-on-block", action="store_true")
+    sp_wait.set_defaults(func=cmd_wait)
+
+    sp_approve = sub.add_parser("approve")
+    add_common(sp_approve)
+    sp_approve.set_defaults(func=cmd_approve)
+
+    sp_dismiss = sub.add_parser("dismiss-stale")
+    add_common(sp_dismiss, with_checks=False)
+    sp_dismiss.set_defaults(func=cmd_dismiss_stale)
+
+    sp_merge = sub.add_parser("merge")
+    add_common(sp_merge)
+    sp_merge.add_argument("--require-approval", type=int, default=1)
+    sp_merge.set_defaults(func=cmd_merge)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"pr-gate: ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,114 @@
+name: Shared PR Gate
+
+# Fail-closed review and check gate for main. Uses scripts/pr-gate from the
+# default branch (never PR code) to evaluate required CI checks, exact-SHA
+# CodeRabbit completion, zero unresolved Major/Critical findings, and
+# high-risk path/diff approval, then posts commit status "pr-gate" on head_sha.
+#
+# pull_request_target on purpose: the workflow and gate script come from main,
+# so a PR cannot weaken its own gate. No PR code is checked out or executed,
+# and this workflow never auto-merges.
+#
+# Note: this repo already has .github/workflows/pr-gate.yml running the
+# required "Local Gates" check on pull_request (untrusted PR checkout on
+# ubuntu-24.04). That file is intentionally left untouched.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to evaluate"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: write
+
+concurrency:
+  group: shared-pr-gate-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  shared-pr-gate:
+    name: Shared PR gate
+    # Public repo safety: never act on external fork PRs with write-scoped tokens.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number || inputs.pr }}
+      EVENT_ACTION: ${{ github.event.action }}
+      REQUIRED_CHECKS: "Local Gates|Local build SEO check (pre-deploy)"
+      PR_GATE_APP_ID: ${{ secrets.PR_GATE_APP_ID }}
+      PR_GATE_APP_PRIVATE_KEY: ${{ secrets.PR_GATE_APP_PRIVATE_KEY }}
+    steps:
+      - name: Checkout default branch only
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Load PR context
+        id: ctx
+        run: |
+          set -euo pipefail
+          if ! [[ "$PR" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number: $PR"
+            exit 1
+          fi
+          head_sha=$(gh api "repos/$GH_REPO/pulls/$PR" --jq '.head.sha')
+          if ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid head SHA: $head_sha"
+            exit 1
+          fi
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Dismiss stale app approvals on synchronize
+        if: env.EVENT_ACTION == 'synchronize' && env.PR_GATE_APP_ID != '' && env.PR_GATE_APP_PRIVATE_KEY != ''
+        run: |
+          set -euo pipefail
+          scripts/pr-gate dismiss-stale --repo "$GH_REPO" --pr "$PR"
+
+      - name: Run pr-gate check and post status
+        id: check
+        env:
+          HEAD_SHA: ${{ steps.ctx.outputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          set +e
+          scripts/pr-gate check \
+            --repo "$GH_REPO" \
+            --pr "$PR" \
+            --required-checks "$REQUIRED_CHECKS" \
+            --telemetry-file ""
+          rc=$?
+          set -e
+          case "$rc" in
+            0) st="success"; desc="pr-gate passed on exact head SHA" ;;
+            2) st="pending"; desc="pr-gate pending (CI or CodeRabbit still running)" ;;
+            *) st="failure"; desc="pr-gate blocked (see workflow log)" ;;
+          esac
+          gh api -X POST "repos/$GH_REPO/statuses/$HEAD_SHA" \
+            -f state="$st" \
+            -f context="pr-gate" \
+            -f description="$desc" \
+            -f target_url="$RUN_URL" >/dev/null
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+
+      - name: Approve exact head SHA via GitHub App (if configured and passed)
+        if: steps.check.outputs.rc == '0' && env.PR_GATE_APP_ID != '' && env.PR_GATE_APP_PRIVATE_KEY != ''
+        run: |
+          set -euo pipefail
+          scripts/pr-gate approve \
+            --repo "$GH_REPO" \
+            --pr "$PR" \
+            --required-checks "$REQUIRED_CHECKS" \
+            --telemetry-file ""
