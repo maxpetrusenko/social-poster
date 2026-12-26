@@ -174,7 +174,7 @@ describe("x-liked long-form threads (full length + tightened containment)", () =
     ).toMatch(/compressed thread too short/i);
 
     const verbatim = SHONU_CHAIN.map((t) =>
-      t.text.replace(/paradigm shift/gi, "new angle")
+      (t.text ?? "").replace(/paradigm shift/gi, "new angle")
     ).join("\n---\n");
     expect(
       getXLikedAutopostContentRejection({
