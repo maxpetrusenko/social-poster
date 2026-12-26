@@ -5,6 +5,7 @@ import { dedupCache, pipelineRuns, platforms, posts, postTargets, profiles, sche
 import { fetchOpenGraphImage } from "@/lib/open-graph-image";
 import {
   getLikedTweetsForPlatform,
+  getThreadForPlatform,
   getTweetAuthor,
   getTweetAuthorName,
   getTweetImageUrl,
@@ -12,6 +13,11 @@ import {
   isReplyTweet,
   type BirdTweet,
 } from "@/lib/replies/bird";
+import {
+  buildThreadSourceTexts,
+  detectThreadRootSignal,
+  extractAuthorThreadChain,
+} from "@/lib/x-liked-autopost-thread";
 import {
   readXLikedAutopostBlackoutHours,
   readXLikedAutopostMaxPerDay,
@@ -178,6 +184,7 @@ export function buildXLikedPlatformOverrides(
     content: string;
     firstComment?: string;
     quoteUrl?: string;
+    format?: string;
   }>
 ) {
   return Object.fromEntries(
@@ -187,6 +194,7 @@ export function buildXLikedPlatformOverrides(
         caption: target.content,
         ...(target.firstComment ? { firstComment: target.firstComment } : {}),
         ...(target.quoteUrl ? { quoteUrl: target.quoteUrl } : {}),
+        ...(target.format ? { format: target.format } : {}),
       },
     ])
   );
@@ -619,19 +627,44 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
     }
 
     const authorHandle = getTweetAuthor(tweet);
-    const rawText = getTweetText(tweet);
-    const cleanText = cleanXLikedText(rawText);
+    let threadTweets: BirdTweet[] = [tweet];
+    if (detectThreadRootSignal(tweet)) {
+      try {
+        const conversation = await getThreadForPlatform(xPlatform, sourceUrl);
+        const chain = extractAuthorThreadChain(tweet, conversation);
+        if (chain.length >= 2) threadTweets = chain;
+      } catch {
+        // Non-fatal: fall back to the single liked root tweet
+      }
+    }
+    const isThread = threadTweets.length >= 2;
+    const { combinedRawText, combinedCleanText } = buildThreadSourceTexts(threadTweets, cleanXLikedText);
+    const rawText = combinedRawText;
+    const cleanText = combinedCleanText;
     if (!cleanText.trim()) {
       result.skipped.push({ url: sourceUrl, reason: "empty cleaned tweet text" });
       continue;
     }
 
-    const rawUrls = extractRawTweetUrls({ tweet, rawText });
-    const resolvedUrls = await resolveShortUrls(rawUrls);
-    const externalUrls = getXLikedExternalUrls({
-      tweet,
-      sourceText: `${rawText}\n${resolvedUrls.join("\n")}`,
-    });
+    const threadMedia =
+      media ??
+      threadTweets
+        .slice(1)
+        .map((part) => pickXLikedMedia(part, getTweetImageUrl(part)))
+        .find((item): item is XLikedMedia => Boolean(item)) ??
+      null;
+    const rawUrls = threadTweets.flatMap((part) =>
+      extractRawTweetUrls({ tweet: part, rawText: getTweetText(part) })
+    );
+    const uniqueRawUrls = [...new Set(rawUrls)];
+    const resolvedUrls = await resolveShortUrls(uniqueRawUrls);
+    const externalUrls = threadTweets.flatMap((part) =>
+      getXLikedExternalUrls({
+        tweet: part,
+        sourceText: `${getTweetText(part)}\n${resolvedUrls.join("\n")}`,
+      })
+    );
+    const uniqueExternalUrls = [...new Set(externalUrls)];
     const productSource = resolveProductLaunchSources({
       tweet,
       rawText,
@@ -696,11 +729,12 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
         authorHandle,
         sourceUrl,
         sourceText: cleanText,
-        externalUrls,
+        externalUrls: uniqueExternalUrls,
         productSource,
-        hasMedia: Boolean(media),
-        mediaType: media?.mediaType ?? null,
-        mediaSourceUrl: media?.sourceUrl ?? null,
+        ...(isThread ? { threadInfo: { isThread: true, partCount: threadTweets.length } } : {}),
+        hasMedia: Boolean(threadMedia),
+        mediaType: threadMedia?.mediaType ?? null,
+        mediaSourceUrl: threadMedia?.sourceUrl ?? null,
       });
       runSteps.push(
         completedStep("x-like:draft", new Date(), {
@@ -766,18 +800,20 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
 
     const content = writer.content;
     const mediaUrl = dryRun
-      ? media?.url ?? null
-      : await snapshotMedia(options.workspaceId, tweet.id, media);
+      ? threadMedia?.url ?? null
+      : await snapshotMedia(options.workspaceId, tweet.id, threadMedia);
     const publishTargets = publishPlatforms.map((platform) => {
-      const { mainContent, firstComment, quoteUrl } = buildXLikedPlatformPostContent({
+      const isX = isXPlatform(platform);
+      const { mainContent, firstComment, quoteUrl, format } = buildXLikedPlatformPostContent({
         baseContent: content,
         platformType: platform.type,
-        media,
+        media: threadMedia,
         sourceUrl,
         authorHandle,
         sourceText: cleanText,
-        externalUrls,
+        externalUrls: uniqueExternalUrls,
         productSource,
+        isThread,
       });
 
       return {
@@ -785,12 +821,13 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
         content: mainContent,
         ...(firstComment ? { firstComment } : {}),
         ...(quoteUrl ? { quoteUrl } : {}),
+        ...(format ? { format } : {}),
         mediaUrl:
-          resolveXLikedPlatformMedia(platform.type, media) && mediaUrl
+          resolveXLikedPlatformMedia(platform.type, threadMedia) && mediaUrl
             ? mediaUrl
             : undefined,
-        mediaType: resolveXLikedPlatformMedia(platform.type, media)?.mediaType,
-        threadLongPosts: false,
+        mediaType: resolveXLikedPlatformMedia(platform.type, threadMedia)?.mediaType,
+        threadLongPosts: isThread && isX,
       };
     });
     const validationFailures = validateXLikedPublishTargets(publishTargets);
@@ -918,6 +955,7 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
         tweetId: tweet.id ?? null,
         authorHandle,
         sourceOwners,
+        ...(isThread ? { isThread: true, threadPartCount: threadTweets.length } : {}),
         platformOverrides,
         mediaUrlsByPlatformId,
         contentMachine: {

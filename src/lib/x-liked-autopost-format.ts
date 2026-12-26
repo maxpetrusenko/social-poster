@@ -1,5 +1,6 @@
 import type { BirdTweet } from "@/lib/replies/bird";
 import { normalizeQuoteStatusUrl } from "@/lib/post-publish-metadata";
+import { stripThreadMarkersForSinglePost } from "@/lib/x-liked-autopost-thread";
 
 export type XLikedMedia = {
   url: string;
@@ -658,9 +659,15 @@ export function buildXLikedPlatformPostContent(input: {
   sourceText?: string;
   externalUrls?: string[];
   productSource?: ProductLaunchSources;
-}): { mainContent: string; firstComment?: string; quoteUrl?: string } {
+  isThread?: boolean;
+}): { mainContent: string; firstComment?: string; quoteUrl?: string; format?: string } {
   const normalized = input.platformType.toLowerCase();
   const isX = normalized === "x" || normalized === "twitter";
+  const isThread = Boolean(input.isThread);
+
+  if (isThread && !isX) {
+    return { mainContent: stripThreadMarkersForSinglePost(input.baseContent) };
+  }
 
   // For X with video, embed source URL in main post body (video posts don't move links to replies).
   // A liked-post URL is only needed when X cannot carry the object natively: a trailing
@@ -696,6 +703,7 @@ export function buildXLikedPlatformPostContent(input: {
       mainContent,
       ...(firstComment ? { firstComment } : {}),
       ...(quoteUrl ? { quoteUrl } : {}),
+      ...(isThread ? { format: "thread" } : {}),
     };
   }
 
@@ -707,10 +715,11 @@ export function buildXLikedPlatformPostContent(input: {
   if (shouldEmbedSourceVideo) {
     const embedUrl = input.media?.sourceUrl || input.sourceUrl;
     if (baseContent.includes(embedUrl)) {
-      return { mainContent: baseContent };
+      return { mainContent: baseContent, ...(isThread ? { format: "thread" } : {}) };
     }
     return {
       mainContent: [baseContent.trim(), "", embedUrl].join("\n"),
+      ...(isThread ? { format: "thread" } : {}),
     };
   }
 
@@ -722,22 +731,25 @@ export function buildXLikedPlatformPostContent(input: {
   if (isX && input.externalUrls && input.externalUrls.length > 0) {
     const externalArtifact = pickExternalArtifact(input.externalUrls);
     if (externalArtifact && input.authorHandle) {
-      // Fix #2: Strip artifact URL from main post when moved to first reply
-      let mainContent = baseContent
-        .replace(input.sourceUrl, "")
-        .replace(externalArtifact.url, "")
-        .trim();
-      // Clean up any double spaces or trailing punctuation from URL removal
-      mainContent = mainContent.replace(/\s+/g, " ").replace(/[,;]\s*$/, "").trim();
+      // Preserve newlines when threading; clean double spaces for standalone posts
+      const mainContent = isThread
+        ? stripUrlFromBody(stripUrlFromBody(baseContent, input.sourceUrl), externalArtifact.url)
+        : baseContent
+            .replace(input.sourceUrl, "")
+            .replace(externalArtifact.url, "")
+            .trim()
+            .replace(/\s+/g, " ")
+            .replace(/[,;]\s*$/, "")
+            .trim();
       
       // Fix #1: Ensure authorHandle starts with '@'
       const handle = input.authorHandle.startsWith('@') ? input.authorHandle : `@${input.authorHandle}`;
       const firstComment = `${externalArtifact.url}\n\nvia ${handle}`;
-      return { mainContent, firstComment };
+      return { mainContent, firstComment, ...(isThread ? { format: "thread" } : {}) };
     }
   }
 
-  return { mainContent: baseContent };
+  return { mainContent: baseContent, ...(isThread ? { format: "thread" } : {}) };
 }
 
 /**

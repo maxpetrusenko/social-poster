@@ -14,7 +14,23 @@ export function humanizeFormatLabel(format: string | null | undefined) {
 }
 
 export function parseThreadChunks(content: string | null | undefined) {
-  const paragraphs = (content || "")
+  const trimmed = (content || "").trim();
+  if (!trimmed) return null;
+
+  const byDivider = trimmed
+    .split(/\n[ \t]*---[ \t]*\n/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (byDivider.length >= 2) {
+    return byDivider.map((part) =>
+      part
+        .replace(/^\d+\/\d+\s+/, "")
+        .replace(/\s*\(\s*\d+\s*\/\s*\d+\s*\)\s*$/, "")
+        .trim()
+    );
+  }
+
+  const paragraphs = trimmed
     .split(/\n{2,}/)
     .map((paragraph) => paragraph.trim())
     .filter(Boolean);
@@ -22,13 +38,23 @@ export function parseThreadChunks(content: string | null | undefined) {
   if (paragraphs.length < 2) return null;
 
   const chunks = paragraphs.map((paragraph) => {
-    const match = paragraph.match(/^(\d+)\/(\d+)\s+([\s\S]+)$/);
-    if (!match) return null;
-    return {
-      index: Number(match[1]),
-      total: Number(match[2]),
-      content: match[3].trim(),
-    };
+    const lead = paragraph.match(/^(\d+)\/(\d+)\s+([\s\S]+)$/);
+    if (lead) {
+      return {
+        index: Number(lead[1]),
+        total: Number(lead[2]),
+        content: lead[3].trim(),
+      };
+    }
+    const trail = paragraph.match(/^([\s\S]+?)\s*\(\s*(\d+)\s*\/\s*(\d+)\s*\)\s*$/);
+    if (trail) {
+      return {
+        index: Number(trail[2]),
+        total: Number(trail[3]),
+        content: trail[1].trim(),
+      };
+    }
+    return null;
   });
 
   if (chunks.some((chunk) => !chunk)) return null;

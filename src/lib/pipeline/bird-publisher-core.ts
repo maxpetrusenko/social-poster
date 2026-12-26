@@ -349,6 +349,49 @@ function splitContentByLimit(content: string, limit: number): string[] {
   return chunks;
 }
 
+function parseSequentialNumberedBlocks(content: string): string[] | null {
+  const paragraphs = content
+    .trim()
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paragraphs.length < 2) return null;
+
+  const parseOne = (p: string): { index: number; total: number } | null => {
+    const lead = p.match(/^(\d+)\/(\d+)\s+[\s\S]+$/);
+    if (lead) return { index: Number(lead[1]), total: Number(lead[2]) };
+    const trail = p.match(/[\s\S]+\(\s*(\d+)\s*\/\s*(\d+)\s*\)\s*$/);
+    if (trail) return { index: Number(trail[1]), total: Number(trail[2]) };
+    return null;
+  };
+
+  const parsed = paragraphs.map(parseOne);
+  if (parsed.some((item) => !item)) return null;
+  const total = parsed[0]?.total ?? 0;
+  if (total < 2 || parsed.length !== total) return null;
+  if (!parsed.every((item, i) => item?.total === total && item?.index === i + 1)) return null;
+  return paragraphs;
+}
+
+/**
+ * Parse explicit multi-part thread boundaries (`---` divider lines, or sequential
+ * `1/N` / `(1/N)` blocks) without truncating individual X Premium tweet parts.
+ */
+export function parseExplicitThreadParts(content: string): string[] | null {
+  const trimmed = content.trim();
+  if (!trimmed) return null;
+
+  const byDivider = trimmed
+    .split(/\n[ \t]*---[ \t]*\n/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (byDivider.length >= 2) {
+    return byDivider;
+  }
+
+  return parseSequentialNumberedBlocks(trimmed);
+}
+
 export function splitBirdThreadContent(
   content: string,
   chunkLimit = DEFAULT_THREAD_CHUNK_LIMIT
