@@ -83,25 +83,29 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          set +e
-          scripts/pr-gate check \
-            --repo "$GH_REPO" \
-            --pr "$PR" \
-            --required-checks "$REQUIRED_CHECKS" \
+          args=(
+            publish-status
+            --repo "$GH_REPO"
+            --pr "$PR"
+            --required-checks "$REQUIRED_CHECKS"
             --telemetry-file ""
-          rc=$?
-          set -e
-          case "$rc" in
-            0) st="success"; desc="pr-gate passed on exact head SHA" ;;
-            2) st="pending"; desc="pr-gate pending (CI or CodeRabbit still running)" ;;
-            *) st="failure"; desc="pr-gate blocked (see workflow log)" ;;
-          esac
-          gh api -X POST "repos/$GH_REPO/statuses/$HEAD_SHA" \
-            -f state="$st" \
-            -f context="pr-gate" \
-            -f description="$desc" \
-            -f target_url="$RUN_URL" >/dev/null
-          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+            --context "pr-gate"
+            --target-sha "$HEAD_SHA"
+            --target-url "$RUN_URL"
+          )
+          if [ -z "${PR_GATE_APP_ID:-}" ] || [ -z "${PR_GATE_APP_PRIVATE_KEY:-}" ]; then
+            echo "::warning::PR_GATE_APP_ID/PR_GATE_APP_PRIVATE_KEY not set; posting pr-gate status via GH_TOKEN fallback (NOT Gate-App-signed)"
+            args+=(--fallback-gh-token)
+          fi
+          out=$(scripts/pr-gate "${args[@]}")
+          printf '%s\n' "$out"
+          if printf '%s\n' "$out" | grep '^pr-gate publish-status: posted context=pr-gate state=success on ' >/dev/null; then
+            echo "rc=0" >> "$GITHUB_OUTPUT"
+          elif printf '%s\n' "$out" | grep '^pr-gate publish-status: posted context=pr-gate state=pending on ' >/dev/null; then
+            echo "rc=2" >> "$GITHUB_OUTPUT"
+          else
+            echo "rc=1" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Approve exact head SHA via GitHub App (if configured and passed)
         if: steps.check.outputs.rc == '0' && env.PR_GATE_APP_ID != '' && env.PR_GATE_APP_PRIVATE_KEY != ''

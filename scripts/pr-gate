@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shared fail-closed PR gate CLI (stdlib + gh CLI + openssl for RS256 JWT).
 
-Subcommands: check | wait | approve | dismiss-stale | merge
+Subcommands: check | wait | approve | dismiss-stale | publish-status | merge
 Exit codes:  0 = PASS / done, 1 = BLOCKED / BLOCKED_HIGH_RISK / error, 2 = PENDING.
 """
 from __future__ import annotations
@@ -311,6 +311,10 @@ def find_max_override(comments: list[dict[str, Any]], max_login: str, head_sha: 
 def find_max_high_risk_approval(
     reviews: list[dict[str, Any]], comments: list[dict[str, Any]], max_login: str, head_sha: str
 ) -> tuple[bool, str]:
+    """Require a genuine GitHub APPROVED review by max_login on exact head_sha.
+
+    Comment-based /approve-high-risk is disabled for this phase.
+    """
     max_reviews = [
         r for r in sorted(reviews, key=lambda x: x.get("id") or 0)
         if ((r.get("user") or {}).get("login") or "").lower() == max_login.lower()
@@ -319,13 +323,19 @@ def find_max_high_risk_approval(
     ]
     if max_reviews and (max_reviews[-1].get("state") or "").upper() == "APPROVED":
         return True, f"review by {max_login} on {head_sha[:7]}"
+    return False, ""
+
+
+def find_max_comment_approval_attempt(
+    comments: list[dict[str, Any]], max_login: str, head_sha: str
+) -> tuple[str, str] | None:
     for c in reversed(sorted(comments, key=lambda x: x.get("id") or 0)):
         if ((c.get("user") or {}).get("login") or "").lower() != max_login.lower():
             continue
         match = HIGH_RISK_APPROVE_RE.search(c.get("body") or "")
         if match and sha_matches(match.group(1), head_sha):
-            return True, f"/approve-high-risk comment by {max_login} on {head_sha[:7]}"
-    return False, ""
+            return (match.group(2) or "").strip(), (c.get("user") or {}).get("login") or max_login
+    return None
 
 
 def strip_non_status_sections(body: str) -> str:
@@ -544,6 +554,7 @@ def evaluate_pr(
 
     blocked: list[str] = []
     pending: list[str] = []
+    notes: list[str] = []
     telemetry: list[dict[str, Any]] = []
 
     if state != "OPEN":
@@ -594,23 +605,25 @@ def evaluate_pr(
         if not MAJOR_CRITICAL_RE.search(root_body):
             continue
         severity = "critical" if CRITICAL_RE.search(root_body) else "major"
-        waiver = None
+        waiver_attempt = None
         for reply in nodes[1:]:
             r_login = ((reply.get("author") or {}).get("login") or "")
             if r_login.lower() != max_login.lower():
                 continue
             m = WAIVE_RE.match(reply.get("body") or "")
             if m and m.group(1).strip():
-                waiver = (m.group(1).strip(), r_login)
+                waiver_attempt = (m.group(1).strip(), r_login)
                 break
-        if waiver:
-            outcome, reason, actor = "waived", waiver[0], waiver[1]
-        elif th.get("isResolved"):
+        if th.get("isResolved"):
             outcome, reason, actor = "fixed", head_sha[:7], "resolved"
         else:
             outcome, reason, actor = "open", head_sha[:7], "coderabbitai[bot]"
             open_findings += 1
             blocked.append(f"Unresolved {severity} finding {th.get('id')} at {root.get('path')}:{root.get('line')}")
+            if waiver_attempt:
+                blocked.append(
+                    f"waive_disabled_this_phase: /waive by {waiver_attempt[1]} on {th.get('id')} is disabled"
+                )
         telemetry.append({
             "ts": now_iso(), "repo": repo, "pr": pr, "head_sha": head_sha,
             "finding_id": th.get("id") or root.get("id"),
@@ -635,14 +648,26 @@ def evaluate_pr(
         )
     high_risk = bool(hr_reasons)
     hr_approved, hr_detail = (True, "") if not high_risk else find_max_high_risk_approval(reviews, comments, max_login, head_sha)
+    comment_approval_attempt = find_max_comment_approval_attempt(comments, max_login, head_sha)
 
     if telemetry_file:
         append_telemetry(telemetry_file, telemetry)
 
     blocked_high_risk = high_risk and not hr_approved
+    if comment_approval_attempt:
+        msg = (
+            f"comment_approval_disabled_this_phase: /approve-high-risk by "
+            f"{comment_approval_attempt[1]} on {head_sha[:7]} is disabled"
+        )
+        if blocked_high_risk:
+            blocked.append(msg)
+        else:
+            notes.append(msg)
     if blocked_high_risk:
         cats = ", ".join(sorted(hr_reasons))
-        blocked.append(f"High-risk PR ({cats}) requires approval from {max_login} on {head_sha[:7]}")
+        blocked.append(
+            f"High-risk PR ({cats}) requires a genuine GitHub APPROVED review from {max_login} on {head_sha[:7]}"
+        )
 
     if blocked_high_risk:
         status = "BLOCKED_HIGH_RISK"
@@ -667,6 +692,7 @@ def evaluate_pr(
         "checks": ci_details,
         "blocked": blocked,
         "pending": pending,
+        "notes": notes,
         "pr_author": ((pr_data.get("user") or {}).get("login") or ""),
     }
 
@@ -686,6 +712,8 @@ def print_result(res: dict[str, Any], as_json: bool = False) -> None:
         print(f"  [blocked] {b}")
     for p in res["pending"]:
         print(f"  [pending] {p}")
+    for n in res.get("notes") or []:
+        print(f"  [note] {n}")
     if res["high_risk"]:
         note = res["high_risk_approval"] or "MISSING"
         print(f"  [high-risk] {', '.join(sorted(res['high_risk_reasons']))} (approval: {note})")
@@ -833,6 +861,88 @@ def cmd_dismiss_stale(args: argparse.Namespace) -> int:
     return 0
 
 
+def _has_gate_app_secrets() -> bool:
+    return bool(
+        os.environ.get("PR_GATE_APP_ID", "").strip()
+        and os.environ.get("PR_GATE_APP_PRIVATE_KEY", "").strip()
+    )
+
+
+def status_payload_for_result(res: dict[str, Any]) -> tuple[str, str]:
+    status = res.get("status") or ""
+    if status == "PASS":
+        return "success", "pr-gate passed on exact head SHA"
+    if status == "PENDING":
+        detail = "; ".join(res.get("pending") or []) or "CI or CodeRabbit still running"
+        return "pending", f"pr-gate pending: {detail}"[:140]
+    detail = "; ".join(res.get("blocked") or []) or status or "blocked"
+    return "failure", f"pr-gate blocked: {detail}"[:140]
+
+
+def cmd_publish_status(args: argparse.Namespace) -> int:
+    checks = resolve_required_checks(args)
+    if _has_gate_app_secrets():
+        app_token, app_login = get_app_installation_token(args.repo)
+        gh_status = GitHubClient(token=app_token)
+        actor = app_login
+    elif args.fallback_gh_token:
+        print(
+            "pr-gate publish-status: WARNING: MISSING_GATE_APP_SECRETS; "
+            "posting commit status with ambient GH_TOKEN fallback (NOT Gate-App-signed)",
+            file=sys.stderr,
+        )
+        gh_status = GitHubClient()
+        actor = "GH_TOKEN fallback"
+    else:
+        print(
+            "pr-gate publish-status: ERROR: MISSING_GATE_APP_SECRETS "
+            "(set PR_GATE_APP_ID and PR_GATE_APP_PRIVATE_KEY, or pass --fallback-gh-token explicitly)",
+            file=sys.stderr,
+        )
+        return 1
+
+    gh_read = GitHubClient()
+    res = evaluate_pr(
+        gh_read, args.repo, args.pr, checks, args.max_login, args.telemetry_file,
+        allow_empty_checks=args.allow_empty_checks,
+    )
+    print_result(res, as_json=False)
+    head_sha = res["head_sha"]
+    target_sha = (args.target_sha or "").strip() or head_sha
+    if args.target_sha and target_sha.lower() != head_sha.lower():
+        print(
+            f"pr-gate publish-status: REFUSED, --target-sha {target_sha[:7]} != PR head {head_sha[:7]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    status_state, desc = status_payload_for_result(res)
+    fields: dict[str, str] = {
+        "state": status_state,
+        "context": args.context,
+        "description": desc,
+    }
+    target_url = (args.target_url or "").strip()
+    if not target_url:
+        srv = os.environ.get("GITHUB_SERVER_URL", "").strip().rstrip("/")
+        gh_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+        run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+        if srv and gh_repo and run_id:
+            target_url = f"{srv}/{gh_repo}/actions/runs/{run_id}"
+    if target_url:
+        fields["target_url"] = target_url
+    gh_status.api(
+        f"repos/{args.repo}/statuses/{target_sha}",
+        method="POST",
+        fields=fields,
+    )
+    print(
+        f"pr-gate publish-status: posted context={args.context} state={status_state} "
+        f"on {target_sha[:7]} as {actor}"
+    )
+    return 0
+
+
 def cmd_merge(args: argparse.Namespace) -> int:
     checks = resolve_required_checks(args)
     gh = GitHubClient()
@@ -851,9 +961,6 @@ def cmd_merge(args: argparse.Namespace) -> int:
         expected = {args.max_login.lower(), approver_env} if approver_env else None
         approvers = active_approvals_on_sha(reviews, head_sha, res["pr_author"], expected)
         count = len(approvers)
-        if res["high_risk"] and res["high_risk_approval"].startswith("/approve-high-risk"):
-            if args.max_login.lower() not in approvers:
-                count += 1
         if count < args.require_approval:
             print(
                 f"pr-gate merge: REFUSED, need {args.require_approval} active APPROVED review(s) "
@@ -905,6 +1012,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dismiss = sub.add_parser("dismiss-stale")
     add_common(sp_dismiss, with_checks=False)
     sp_dismiss.set_defaults(func=cmd_dismiss_stale)
+
+    sp_publish = sub.add_parser("publish-status")
+    add_common(sp_publish)
+    sp_publish.add_argument("--context", default="pr-gate")
+    sp_publish.add_argument("--target-sha", default="")
+    sp_publish.add_argument("--target-url", default="")
+    sp_publish.add_argument("--fallback-gh-token", action="store_true")
+    sp_publish.set_defaults(func=cmd_publish_status)
 
     sp_merge = sub.add_parser("merge")
     add_common(sp_merge)
