@@ -148,6 +148,7 @@ export async function draftXLikedAutopostContent(input: {
     ];
 
     let lastRejection = "";
+    let lastDraft = "";
     let lastTraceUrl: string | null = null;
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
@@ -158,6 +159,7 @@ export async function draftXLikedAutopostContent(input: {
           ...input,
           maxContext,
           previousRejection: lastRejection || null,
+          previousDraft: lastDraft || null,
         }),
         json: true,
         fallbackModel: DEFAULT_MODEL,
@@ -216,6 +218,7 @@ export async function draftXLikedAutopostContent(input: {
       }
 
       lastRejection = rejection;
+      lastDraft = content;
     }
 
     throw new XLikedAutopostWriterError(lastRejection || "writer quality rejected", {
@@ -303,13 +306,35 @@ export function buildXLikedAutopostWriterPrompt(input: {
   mediaSourceUrl?: string | null;
   maxContext?: MaxContextFact[];
   previousRejection?: string | null;
+  previousDraft?: string | null;
 }) {
+  const isSimilarityRetry = Boolean(
+    input.previousRejection?.startsWith("writer draft too similar to source")
+  );
   const retryInstruction = input.previousRejection
     ? [
         "",
         `Previous draft failed: ${input.previousRejection}`,
-        "Rewrite the draft to satisfy that issue while preserving the source's concrete point.",
-        "If rejected for similarity, word containment, or verbatim phrases, replace every flagged phrase with completely fresh wording, different sentence structure, and Max's own framing. Do not keep any 5+ word span from the source.",
+        ...(input.previousDraft
+          ? [
+              "Rejected draft (do NOT reuse its phrasing or sentence layout):",
+              "<rejected-draft>",
+              input.previousDraft.slice(0, 1800),
+              "</rejected-draft>",
+            ]
+          : []),
+        ...(isSimilarityRetry
+          ? [
+              "HARD OVERRIDE FOR SIMILARITY RETRY:",
+              "- Discard the rejected draft's structure and write from scratch in Max's plain voice.",
+              "- Lead with a different angle (the takeaway, practical consequence, or underlying mechanism) instead of mirroring the source's opening.",
+              "- Restructure and tighten freely so word overlap stays well under 35% and ZERO 5+ word phrases match the source.",
+              "- Always replace every flagged phrase with completely fresh wording, keep only exact numbers, named tools/actors, and core facts, and never paraphrase sentence-by-sentence.",
+            ]
+          : [
+              "Rewrite the draft to satisfy that issue while preserving the source's concrete point.",
+              "If rejected for similarity, word containment, or verbatim phrases, replace every flagged phrase with completely fresh wording, different sentence structure, and Max's own framing. Do not keep any 5+ word span from the source.",
+            ]),
         "",
       ].join("\n")
     : "";
@@ -403,7 +428,7 @@ Rules for this draft:
 - Keep lists as lists when the source uses list format. Do not convert structured lists into prose unless the source is prose.
 - Preserve ALL numbers, named actors, mechanisms, and concrete details exactly as they appear in the source. Numbers must match exactly.
 - Preserve the full length when needed to cover all points. Do not summarize or compress.
-- Do NOT reproduce the original's exact wording or layout. Preserve the core meaning and insight, but genuinely change the wording, sentence structure, and framing (never copy any 5+ word phrase verbatim from the source, and do not just synonym-swap the author's sentences).
+- Do NOT reproduce the original's exact wording or layout. Preserve the core meaning and insight, but genuinely change the wording, sentence structure, and framing (aim for under 35% word overlap, never copy any 5+ word phrase verbatim from the source, and never walk sentence-by-sentence doing synonym swaps).
 - No em-dashes (—). Use commas, periods, or conjunctions instead.
 - No subject flips: if the source says "X does Y", do not flip to "Y happens because of X" unless the source already uses that structure.
 - For personal stories and first-person anecdotes (e.g., "I went to a tech meetup today..."): extract the underlying insight or observation in Max's own framing instead of claiming or retelling the author's exact personal story as Max's own. Preserve specific timeframes, events, and outcomes only as context without claiming the author's completed work or personal ownership.

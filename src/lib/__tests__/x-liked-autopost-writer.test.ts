@@ -1437,6 +1437,8 @@ describe("Anti-clone rewrite guards (Dec 15 Noah Reeves regression)", () => {
     const secondCall = vi.mocked(callOpenAIResponses).mock.calls[1]?.[0];
     const retryPrompt = String((secondCall?.body as { input?: string } | undefined)?.input ?? "");
     expect(retryPrompt).toContain("Previous draft failed:");
+    expect(retryPrompt).toContain("<rejected-draft>");
+    expect(retryPrompt).toContain("HARD OVERRIDE FOR SIMILARITY RETRY:");
     expect(retryPrompt).toContain("i met developers designers and marketers");
     expect(retryPrompt).toContain('"nobody had a hermes agent"');
     expect(retryPrompt).toContain("replace every flagged phrase with completely fresh wording");
