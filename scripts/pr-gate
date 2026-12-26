@@ -36,6 +36,14 @@ SUMMARY_BLOCK_MARKERS = (
     "temporarily unavailable",
 )
 SUMMARY_PENDING_MARKERS = ("review in progress",)
+WALKTHROUGH_BLOCK_RE = re.compile(
+    r"<!--\s*walkthrough_start\s*-->.*?<!--\s*walkthrough_end\s*-->",
+    re.IGNORECASE | re.DOTALL,
+)
+VERIFY_REPORT_BLOCK_RE = re.compile(
+    r"<!--\s*coderabbit_verify_report_start\s*-->.*?<!--\s*coderabbit_verify_report_end\s*-->",
+    re.IGNORECASE | re.DOTALL,
+)
 
 MAJOR_CRITICAL_RE = re.compile(
     r"(?:major-16\.svg|critical-16\.svg|\*\*major\*\*|\*\*critical\*\*)",
@@ -320,6 +328,13 @@ def find_max_high_risk_approval(
     return False, ""
 
 
+def strip_non_status_sections(body: str) -> str:
+    """Strip walkthrough and verify report blocks before scanning review-status markers."""
+    cleaned = WALKTHROUGH_BLOCK_RE.sub("", body)
+    cleaned = VERIFY_REPORT_BLOCK_RE.sub("", cleaned)
+    return cleaned
+
+
 def detect_high_risk(files: list[dict[str, Any]]) -> dict[str, list[str]]:
     reasons: dict[str, list[str]] = {}
 
@@ -330,26 +345,39 @@ def detect_high_risk(files: list[dict[str, Any]]) -> dict[str, list[str]]:
 
     for f in files:
         path = f.get("filename") or ""
-        pl = path.lower().replace("\\", "/")
+        prev_path = f.get("previous_filename") or ""
+        paths = [path]
+        if prev_path and prev_path != path:
+            paths.append(prev_path)
         patch = f.get("patch") or ""
         added = [line[1:] for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")]
-        test_file = is_test_path(path)
+        test_file = bool(paths) and all(is_test_path(p) for p in paths)
 
-        if "drizzle/" in pl or "/migrations/" in pl or pl.startswith("migrations/") or pl.endswith(".sql"):
-            add("migrations", path)
-        if any(term in pl for term in AUTH_PATH_TERMS):
-            add("security_auth_creds", path)
-        elif any(term in line for line in added for term in AUTH_DIFF_TERMS):
+        auth_path_hit = False
+        msg_path_hit = False
+        for candidate in paths:
+            if not candidate:
+                continue
+            cl = candidate.lower().replace("\\", "/")
+            label = candidate if candidate == path else f"{candidate} (renamed to {path})"
+            if "drizzle/" in cl or "/migrations/" in cl or cl.startswith("migrations/") or cl.endswith(".sql"):
+                add("migrations", label)
+            if any(term in cl for term in AUTH_PATH_TERMS):
+                add("security_auth_creds", label)
+                auth_path_hit = True
+            if any(term in cl for term in PAYMENT_PATH_TERMS):
+                add("payments", label)
+            if any(term in candidate for term in INFRA_PATH_TERMS):
+                add("infra_deploy_ci_gate", label)
+            if any(term in cl for term in MESSAGING_PATH_TERMS):
+                add("real_people_messaging", label)
+                msg_path_hit = True
+
+        if not auth_path_hit and any(term in line for line in added for term in AUTH_DIFF_TERMS):
             add("security_auth_creds", f"{path} (diff)")
-        if any(term in pl for term in PAYMENT_PATH_TERMS):
-            add("payments", path)
-        if any(term in path for term in INFRA_PATH_TERMS):
-            add("infra_deploy_ci_gate", path)
         if not test_file and any(DESTRUCTIVE_DIFF_RE.search(line) for line in added):
             add("destructive_ops", f"{path} (diff)")
-        if any(term in pl for term in MESSAGING_PATH_TERMS) or (
-            not test_file and any("api.telegram.org" in line.lower() for line in added)
-        ):
+        if not msg_path_hit and not test_file and any("api.telegram.org" in line.lower() for line in added):
             add("real_people_messaging", path)
     return reasons
 
@@ -429,9 +457,8 @@ def evaluate_coderabbit(
     check_runs: list[dict[str, Any]],
     reviews: list[dict[str, Any]],
     comments: list[dict[str, Any]],
-    override: tuple[str, str] | None,
-) -> tuple[list[str], list[str], bool]:
-    """Return (blocked, pending, override_used)."""
+) -> tuple[list[str], list[str]]:
+    """Return (blocked, pending). /override-gate is disabled for this phase."""
     cr_runs = [r for r in check_runs if (r.get("name") or "").lower() == "coderabbit"]
     if not cr_runs:
         cr_runs = [r for r in check_runs if (r.get("name") or "").lower().startswith("coderabbit")]
@@ -444,34 +471,26 @@ def evaluate_coderabbit(
     cr_comments = [c for c in comments if is_coderabbit((c.get("user") or {}).get("login"))]
     latest_cr_comment = latest_by_id(cr_comments)
     comment_body = (latest_cr_comment.get("body") or "") if latest_cr_comment else ""
-    body_l = comment_body.lower()
+    body_l = strip_non_status_sections(comment_body).lower()
 
     block_marker = next((m for m in SUMMARY_BLOCK_MARKERS if m in body_l), None)
     if block_marker:
-        if override:
-            return [], [], True
-        return [f"CodeRabbit summary reports '{block_marker}'"], [], False
+        return [f"CodeRabbit summary reports '{block_marker}'"], []
 
     if cr_run:
         st = (cr_run.get("status") or "").lower()
         conc = (cr_run.get("conclusion") or "").lower()
         if st == "completed" and conc != "success":
-            if override:
-                return [], [], True
-            return [f"CodeRabbit check-run ended with conclusion '{conc or 'none'}'"], [], False
+            return [f"CodeRabbit check-run ended with conclusion '{conc or 'none'}'"], []
         if st != "completed":
-            return [], [f"CodeRabbit check-run is {st or 'pending'}"], False
+            return [], [f"CodeRabbit check-run is {st or 'pending'}"]
     if any(m in body_l for m in SUMMARY_PENDING_MARKERS):
-        return [], ["CodeRabbit review in progress"], False
+        return [], ["CodeRabbit review in progress"]
     if not cr_run:
-        if override:
-            return [], [], True
-        return [], [f"CodeRabbit check-run not reported on {head_sha[:7]}"], False
+        return [], [f"CodeRabbit check-run not reported on {head_sha[:7]}"]
     if not cr_reviews:
-        if override:
-            return [], [], True
-        return [], [f"CodeRabbit check-run is green on {head_sha[:7]}, but no coderabbitai[bot] review exists for exact commit_id {head_sha[:7]}"], False
-    return [], [], False
+        return [], [f"CodeRabbit check-run is green on {head_sha[:7]}, but no coderabbitai[bot] review exists for exact commit_id {head_sha[:7]}"]
+    return [], []
 
 
 def summary_verify_has_bug(
@@ -509,7 +528,13 @@ def evaluate_pr(
     required_checks: list[str],
     max_login: str = DEFAULT_MAX_LOGIN,
     telemetry_file: str = DEFAULT_TELEMETRY,
+    allow_empty_checks: bool = False,
 ) -> dict[str, Any]:
+    if not required_checks and not allow_empty_checks:
+        raise ValueError(
+            "MISSING_REQUIRED_CHECKS: --required-checks is empty "
+            "(pass --allow-empty-checks for repos with 0 CI workflows)"
+        )
     pr_data = gh.api(f"repos/{repo}/pulls/{pr}")
     head_sha = ((pr_data.get("head") or {}).get("sha") or "").strip()
     base_ref = ((pr_data.get("base") or {}).get("ref") or "main").strip()
@@ -546,17 +571,14 @@ def evaluate_pr(
 
     reviews = gh.api_list(f"repos/{repo}/pulls/{pr}/reviews?per_page=100")
     comments = gh.api_list(f"repos/{repo}/issues/{pr}/comments?per_page=100")
-    override = find_max_override(comments, max_login, head_sha)
-    cr_blocked, cr_pending, override_used = evaluate_coderabbit(head_sha, check_runs, reviews, comments, override)
+    override_attempt = find_max_override(comments, max_login, head_sha)
+    cr_blocked, cr_pending = evaluate_coderabbit(head_sha, check_runs, reviews, comments)
     blocked.extend(cr_blocked)
     pending.extend(cr_pending)
-    if override_used and override:
-        telemetry.append({
-            "ts": now_iso(), "repo": repo, "pr": pr, "head_sha": head_sha,
-            "finding_id": f"coderabbit-override-{head_sha[:7]}",
-            "path": "", "line": None, "severity": "override",
-            "outcome": "waived", "reason_or_commit": override[0], "actor": override[1],
-        })
+    if override_attempt:
+        blocked.append(
+            f"override_disabled_this_phase: /override-gate by {override_attempt[1]} on {head_sha[:7]} is disabled"
+        )
 
     cr_reviews = [r for r in reviews if is_coderabbit((r.get("user") or {}).get("login"))]
     threads = fetch_review_threads(gh, repo, pr)
@@ -597,11 +619,20 @@ def evaluate_pr(
             "reason_or_commit": reason, "actor": actor,
         })
 
-    if summary_verify_has_bug(comments, head_sha, cr_reviews) and not override:
+    if summary_verify_has_bug(comments, head_sha, cr_reviews):
         blocked.append(f"CodeRabbit Verify reports bug(s) on {head_sha[:7]}")
 
     files = gh.api_list(f"repos/{repo}/pulls/{pr}/files?per_page=100")
     hr_reasons = detect_high_risk(files)
+    expected_changed_files = pr_data.get("changed_files")
+    if isinstance(expected_changed_files, bool) or not isinstance(expected_changed_files, int):
+        hr_reasons.setdefault("incomplete_file_list", []).append(
+            f"incomplete_file_list: got {len(files)} of {expected_changed_files!r} changed_files"
+        )
+    elif len(files) != expected_changed_files:
+        hr_reasons.setdefault("incomplete_file_list", []).append(
+            f"incomplete_file_list: got {len(files)} of {expected_changed_files} changed_files"
+        )
     high_risk = bool(hr_reasons)
     hr_approved, hr_detail = (True, "") if not high_risk else find_max_high_risk_approval(reviews, comments, max_login, head_sha)
 
@@ -632,7 +663,7 @@ def evaluate_pr(
         "high_risk_reasons": hr_reasons,
         "high_risk_approval": hr_detail,
         "open_findings": open_findings,
-        "override_used": override_used,
+        "override_used": False,
         "checks": ci_details,
         "blocked": blocked,
         "pending": pending,
@@ -700,18 +731,36 @@ def parse_checks(raw: str) -> list[str]:
     return [c.strip() for c in raw.split("|") if c.strip()]
 
 
+def resolve_required_checks(args: argparse.Namespace) -> list[str]:
+    checks = parse_checks(args.required_checks)
+    if not checks and not getattr(args, "allow_empty_checks", False):
+        raise ValueError(
+            "MISSING_REQUIRED_CHECKS: --required-checks is empty "
+            "(pass --allow-empty-checks for repos with 0 CI workflows)"
+        )
+    return checks
+
+
 def cmd_check(args: argparse.Namespace) -> int:
+    checks = resolve_required_checks(args)
     gh = GitHubClient()
-    res = evaluate_pr(gh, args.repo, args.pr, parse_checks(args.required_checks), args.max_login, args.telemetry_file)
+    res = evaluate_pr(
+        gh, args.repo, args.pr, checks, args.max_login, args.telemetry_file,
+        allow_empty_checks=args.allow_empty_checks,
+    )
     print_result(res, as_json=args.json)
     return exit_code_for(res["status"])
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
+    checks = resolve_required_checks(args)
     gh = GitHubClient()
     start = time.monotonic()
     while True:
-        res = evaluate_pr(gh, args.repo, args.pr, parse_checks(args.required_checks), args.max_login, args.telemetry_file)
+        res = evaluate_pr(
+            gh, args.repo, args.pr, checks, args.max_login, args.telemetry_file,
+            allow_empty_checks=args.allow_empty_checks,
+        )
         print_result(res, as_json=False)
         if res["status"] == "PASS":
             return 0
@@ -728,9 +777,13 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 
 def cmd_approve(args: argparse.Namespace) -> int:
+    checks = resolve_required_checks(args)
     app_token, app_login = get_app_installation_token(args.repo)
     gh_read = GitHubClient()
-    res = evaluate_pr(gh_read, args.repo, args.pr, parse_checks(args.required_checks), args.max_login, args.telemetry_file)
+    res = evaluate_pr(
+        gh_read, args.repo, args.pr, checks, args.max_login, args.telemetry_file,
+        allow_empty_checks=args.allow_empty_checks,
+    )
     print_result(res, as_json=False)
     if res["status"] != "PASS":
         print(f"pr-gate approve: REFUSED ({res['status']})", file=sys.stderr)
@@ -781,8 +834,12 @@ def cmd_dismiss_stale(args: argparse.Namespace) -> int:
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
+    checks = resolve_required_checks(args)
     gh = GitHubClient()
-    res = evaluate_pr(gh, args.repo, args.pr, parse_checks(args.required_checks), args.max_login, args.telemetry_file)
+    res = evaluate_pr(
+        gh, args.repo, args.pr, checks, args.max_login, args.telemetry_file,
+        allow_empty_checks=args.allow_empty_checks,
+    )
     print_result(res, as_json=False)
     if res["status"] != "PASS":
         print(f"pr-gate merge: REFUSED ({res['status']})", file=sys.stderr)
@@ -826,6 +883,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--max-login", default=DEFAULT_MAX_LOGIN)
         if with_checks:
             sp.add_argument("--required-checks", default="")
+            sp.add_argument("--allow-empty-checks", action="store_true")
             sp.add_argument("--telemetry-file", default=DEFAULT_TELEMETRY)
 
     sp_check = sub.add_parser("check")
