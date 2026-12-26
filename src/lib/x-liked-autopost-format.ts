@@ -725,26 +725,28 @@ export function buildXLikedPlatformPostContent(input: {
 
   // New rule: first-reply source logic - only when original contains external artifact we can't reproduce
   // Do NOT add a default 'source: <url>' first reply. Only add when:
-  // - Paper/arxiv, GitHub repo, product/docs link, or demo video in original
-  // - Reply links that artifact (prefer artifact URL over tweet URL) and credits @author
-  // Pure explanation/opinion posts fully covered by our rewrite get no source reply
+  // - Paper/arxiv, GitHub repo, Hugging Face model/dataset, product/docs link, or demo video in original
+  // - Threads keep up to 4 unique artifact links in firstComment; standalone posts keep the top artifact.
   if (isX && input.externalUrls && input.externalUrls.length > 0) {
-    const externalArtifact = pickExternalArtifact(input.externalUrls);
-    if (externalArtifact && input.authorHandle) {
-      // Preserve newlines when threading; clean double spaces for standalone posts
-      const mainContent = isThread
-        ? stripUrlFromBody(stripUrlFromBody(baseContent, input.sourceUrl), externalArtifact.url)
-        : baseContent
-            .replace(input.sourceUrl, "")
-            .replace(externalArtifact.url, "")
-            .trim()
-            .replace(/\s+/g, " ")
-            .replace(/[,;]\s*$/, "")
-            .trim();
-      
-      // Fix #1: Ensure authorHandle starts with '@'
-      const handle = input.authorHandle.startsWith('@') ? input.authorHandle : `@${input.authorHandle}`;
-      const firstComment = `${externalArtifact.url}\n\nvia ${handle}`;
+    const artifacts = collectExternalArtifacts(input.externalUrls, isThread ? 4 : 1);
+    if (artifacts.length > 0 && input.authorHandle) {
+      let mainContent = baseContent;
+      if (isThread) {
+        mainContent = stripUrlFromBody(mainContent, input.sourceUrl);
+        for (const art of artifacts) {
+          mainContent = stripUrlFromBody(mainContent, art.url);
+        }
+      } else {
+        mainContent = baseContent
+          .replace(input.sourceUrl, "")
+          .replace(artifacts[0].url, "")
+          .trim()
+          .replace(/\s+/g, " ")
+          .replace(/[,;]\s*$/, "")
+          .trim();
+      }
+      const handle = input.authorHandle.startsWith("@") ? input.authorHandle : `@${input.authorHandle}`;
+      const firstComment = `${artifacts.map((a) => a.url).join("\n")}\n\nvia ${handle}`;
       return { mainContent, firstComment, ...(isThread ? { format: "thread" } : {}) };
     }
   }
@@ -753,55 +755,72 @@ export function buildXLikedPlatformPostContent(input: {
 }
 
 /**
- * Pick external artifact that we can't reproduce:
- * - Paper/arxiv
- * - GitHub repo
- * - Product/docs link
- * - Demo video
- * Returns the artifact URL if found, null otherwise
+ * Collect unique external artifacts that we can't reproduce (papers, GitHub repos,
+ * Hugging Face models/datasets, docs, or demo videos), capped at `limit`.
  */
-function pickExternalArtifact(externalUrls: string[]): { url: string; type: string } | null {
+export function collectExternalArtifacts(
+  externalUrls: string[],
+  limit = 4
+): Array<{ url: string; type: string }> {
+  const found: Array<{ url: string; type: string }> = [];
+  const seen = new Set<string>();
+
   for (const url of externalUrls) {
-    const lowerUrl = url.toLowerCase();
-    
-    // Paper/arxiv
-    if (lowerUrl.includes("arxiv.org") || 
-        lowerUrl.includes("doi.org") ||
-        lowerUrl.includes("papers.") ||
-        lowerUrl.includes("/paper/") ||
-        lowerUrl.includes("proceedings.") ||
-        lowerUrl.includes("acm.org") ||
-        lowerUrl.includes("ieee.org")) {
-      return { url, type: "paper" };
+    if (found.length >= limit) break;
+    const trimmed = url.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    const lowerUrl = trimmed.toLowerCase();
+    let type: string | null = null;
+
+    if (
+      lowerUrl.includes("arxiv.org") ||
+      lowerUrl.includes("doi.org") ||
+      lowerUrl.includes("papers.") ||
+      lowerUrl.includes("/paper/") ||
+      lowerUrl.includes("proceedings.") ||
+      lowerUrl.includes("acm.org") ||
+      lowerUrl.includes("ieee.org")
+    ) {
+      type = "paper";
+    } else if (
+      lowerUrl.includes("github.com") &&
+      !lowerUrl.includes("/issues/") &&
+      !lowerUrl.includes("/pull/")
+    ) {
+      type = "github";
+    } else if (lowerUrl.includes("huggingface.co")) {
+      type = "huggingface";
+    } else if (
+      lowerUrl.includes("docs.") ||
+      lowerUrl.includes("/docs") ||
+      lowerUrl.includes("/documentation") ||
+      lowerUrl.includes("/guide") ||
+      lowerUrl.includes("/api-reference") ||
+      lowerUrl.includes("readme.")
+    ) {
+      type = "docs";
+    } else if (
+      lowerUrl.includes("youtube.com") ||
+      lowerUrl.includes("youtu.be") ||
+      lowerUrl.includes("vimeo.com") ||
+      lowerUrl.includes("loom.com") ||
+      lowerUrl.includes("/video/") ||
+      lowerUrl.includes("/watch")
+    ) {
+      type = "video";
     }
-    
-    // GitHub repo
-    if (lowerUrl.includes("github.com") && !lowerUrl.includes("/issues/") && !lowerUrl.includes("/pull/")) {
-      return { url, type: "github" };
-    }
-    
-    // Product/docs link (common documentation patterns)
-    if (lowerUrl.includes("docs.") || 
-        lowerUrl.includes("/docs") ||
-        lowerUrl.includes("/documentation") ||
-        lowerUrl.includes("/guide") ||
-        lowerUrl.includes("/api-reference") ||
-        lowerUrl.includes("readme.")) {
-      return { url, type: "docs" };
-    }
-    
-    // Demo video (YouTube, Vimeo, Loom, etc)
-    if (lowerUrl.includes("youtube.com") ||
-        lowerUrl.includes("youtu.be") ||
-        lowerUrl.includes("vimeo.com") ||
-        lowerUrl.includes("loom.com") ||
-        lowerUrl.includes("/video/") ||
-        lowerUrl.includes("/watch")) {
-      return { url, type: "video" };
+
+    if (type) {
+      seen.add(trimmed);
+      found.push({ url: trimmed, type });
     }
   }
-  
-  return null;
+
+  return found;
+}
+
+function pickExternalArtifact(externalUrls: string[]): { url: string; type: string } | null {
+  return collectExternalArtifacts(externalUrls, 1)[0] ?? null;
 }
 
 function pickTweetMedia(tweet: BirdTweet): XLikedMedia | null {
