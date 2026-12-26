@@ -732,7 +732,7 @@ export function buildXLikedPlatformPostContent(input: {
     const externalArtifact = pickExternalArtifact(input.externalUrls);
     if (externalArtifact && input.authorHandle) {
       // Preserve newlines when threading; clean double spaces for standalone posts
-      let mainContent = isThread
+      const mainContent = isThread
         ? stripUrlFromBody(stripUrlFromBody(baseContent, input.sourceUrl), externalArtifact.url)
         : baseContent
             .replace(input.sourceUrl, "")
