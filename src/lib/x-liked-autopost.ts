@@ -26,6 +26,7 @@ import {
 import {
   buildXLikedDedupKey,
   buildXLikedPlatformPostContent,
+  extractRawTweetUrls,
   getXLikedExternalUrls,
   getXLikedSourceOwners,
   buildXLikedPostContent,
@@ -33,6 +34,7 @@ import {
   cleanXLikedText,
   getXLikedAutopostSkipReason,
   pickXLikedMedia,
+  resolveProductLaunchSources,
   resolveXLikedPlatformMedia,
   type XLikedMedia,
 } from "@/lib/x-liked-autopost-format";
@@ -70,6 +72,8 @@ export type XLikedAutopostResult = {
       platform: string;
       success: boolean;
       content?: string;
+      firstComment?: string;
+      quoteUrl?: string;
       postUrl?: string;
       error?: string;
     }>;
@@ -95,6 +99,98 @@ type RunOptions = {
   fetchCount?: number;
   dryRun?: boolean;
 };
+
+const SHORT_URL_MAX_HOPS = 3;
+const SHORT_URL_TIMEOUT_MS = 5_000;
+
+function isTcoUrl(rawUrl: string) {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      parsed.hostname.toLowerCase() === "t.co"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves t.co short URLs via bounded HEAD requests without following non-t.co hops.
+ * Non-t.co URLs pass through unchanged; errors or timeouts fall back to the original URL.
+ */
+export async function resolveShortUrls(
+  urls: string[],
+  fetchFn: typeof safeFetchRemote = safeFetchRemote
+): Promise<string[]> {
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+
+  const push = (url: string) => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    resolved.push(url);
+  };
+
+  for (const rawUrl of urls) {
+    if (!isTcoUrl(rawUrl)) {
+      push(rawUrl);
+      continue;
+    }
+
+    let current = rawUrl;
+    for (let hop = 0; hop < SHORT_URL_MAX_HOPS; hop += 1) {
+      if (!isTcoUrl(current)) break;
+      let response;
+      try {
+        response = await fetchFn(current, {
+          method: "HEAD",
+          redirect: "manual",
+          signal: AbortSignal.timeout(SHORT_URL_TIMEOUT_MS),
+        });
+      } catch {
+        break;
+      }
+
+      if (!response || response.status < 300 || response.status >= 400) break;
+      const location = response.headers.get("location")?.trim();
+      if (!location) break;
+
+      try {
+        const nextUrl = new URL(location, current);
+        if (!["http:", "https:"].includes(nextUrl.protocol)) break;
+        current = nextUrl.toString();
+      } catch {
+        break;
+      }
+    }
+
+    push(current);
+  }
+
+  return resolved;
+}
+
+/** Builds per-platform metadata overrides including optional reply and quote URL fields. */
+export function buildXLikedPlatformOverrides(
+  publishTargets: Array<{
+    platform: { id: string };
+    content: string;
+    firstComment?: string;
+    quoteUrl?: string;
+  }>
+) {
+  return Object.fromEntries(
+    publishTargets.map((target) => [
+      target.platform.id,
+      {
+        caption: target.content,
+        ...(target.firstComment ? { firstComment: target.firstComment } : {}),
+        ...(target.quoteUrl ? { quoteUrl: target.quoteUrl } : {}),
+      },
+    ])
+  );
+}
 
 function clampPositiveInteger(value: unknown, fallback: number, max: number) {
   const parsed = typeof value === "number" ? value : Number(value);
@@ -523,11 +619,33 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
     }
 
     const authorHandle = getTweetAuthor(tweet);
-    const cleanText = cleanXLikedText(getTweetText(tweet));
-    const externalUrls = getXLikedExternalUrls({ tweet, sourceText: cleanText });
-    const sourceOwners = getXLikedSourceOwners({ tweet, sourceText: cleanText });
+    const rawText = getTweetText(tweet);
+    const cleanText = cleanXLikedText(rawText);
     if (!cleanText.trim()) {
       result.skipped.push({ url: sourceUrl, reason: "empty cleaned tweet text" });
+      continue;
+    }
+
+    const rawUrls = extractRawTweetUrls({ tweet, rawText });
+    const resolvedUrls = await resolveShortUrls(rawUrls);
+    const externalUrls = getXLikedExternalUrls({
+      tweet,
+      sourceText: `${rawText}\n${resolvedUrls.join("\n")}`,
+    });
+    const productSource = resolveProductLaunchSources({
+      tweet,
+      rawText,
+      resolvedUrls,
+      sourceUrl,
+      authorHandle,
+    });
+    const sourceOwners = getXLikedSourceOwners({ tweet, sourceText: cleanText });
+
+    if (productSource.isProductLaunch && !productSource.hasRequiredSource) {
+      result.skipped.push({
+        url: sourceUrl,
+        reason: "third-party product release missing repo or original product post",
+      });
       continue;
     }
 
@@ -579,6 +697,7 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
         sourceUrl,
         sourceText: cleanText,
         externalUrls,
+        productSource,
         hasMedia: Boolean(media),
         mediaType: media?.mediaType ?? null,
         mediaSourceUrl: media?.sourceUrl ?? null,
@@ -650,7 +769,7 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
       ? media?.url ?? null
       : await snapshotMedia(options.workspaceId, tweet.id, media);
     const publishTargets = publishPlatforms.map((platform) => {
-      const { mainContent, firstComment } = buildXLikedPlatformPostContent({
+      const { mainContent, firstComment, quoteUrl } = buildXLikedPlatformPostContent({
         baseContent: content,
         platformType: platform.type,
         media,
@@ -658,12 +777,14 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
         authorHandle,
         sourceText: cleanText,
         externalUrls,
+        productSource,
       });
-      
+
       return {
         platform,
         content: mainContent,
-        firstComment,
+        ...(firstComment ? { firstComment } : {}),
+        ...(quoteUrl ? { quoteUrl } : {}),
         mediaUrl:
           resolveXLikedPlatformMedia(platform.type, media) && mediaUrl
             ? mediaUrl
@@ -683,6 +804,8 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
           platform: target.platform.type,
           contentLength: target.content.length,
           mediaType: target.mediaType ?? null,
+          ...(target.firstComment ? { firstComment: target.firstComment } : {}),
+          ...(target.quoteUrl ? { quoteUrl: target.quoteUrl } : {}),
         })),
       })
     );
@@ -760,18 +883,15 @@ export async function runXLikedAutopost(options: RunOptions): Promise<XLikedAuto
           platform: target.platform.type,
           success: true,
           content: target.content,
+          ...(target.firstComment ? { firstComment: target.firstComment } : {}),
+          ...(target.quoteUrl ? { quoteUrl: target.quoteUrl } : {}),
         })),
       });
       continue;
     }
 
     const postId = crypto.randomUUID();
-    const platformOverrides = Object.fromEntries(
-      publishTargets.map((target) => [
-        target.platform.id,
-        { caption: target.content },
-      ])
-    );
+    const platformOverrides = buildXLikedPlatformOverrides(publishTargets);
     const mediaUrlsByPlatformId = Object.fromEntries(
       publishTargets
         .filter((target) => target.mediaUrl)
