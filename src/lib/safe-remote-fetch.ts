@@ -35,6 +35,7 @@ export async function safeFetchRemote(
   const response = await requestPinnedRemote(resolved.url, resolved.address, init);
 
   if (response.status >= 300 && response.status < 400) {
+    if (init.redirect === "manual") return response;
     if (redirectsRemaining <= 0) return null;
     const location = response.headers.get("location");
     if (!location) return null;
