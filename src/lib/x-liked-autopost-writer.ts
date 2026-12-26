@@ -25,6 +25,8 @@ const X_LONG_POST_LIMIT = Number(process.env.X_LIKES_AUTOPUBLISH_LONG_POST_LIMIT
 export const X_THREAD_MAX_CHARS = 12_000;
 export const MAX_JACCARD_SIMILARITY = 0.38;
 export const MAX_WORD_CONTAINMENT = 0.42;
+export const MAX_THREAD_JACCARD_SIMILARITY = 0.38;
+export const MAX_THREAD_WORD_CONTAINMENT = 0.48;
 export const VERBATIM_NGRAM_WORDS = 5;
 // Long mode is the default for long sources; can be explicitly disabled
 const ALLOW_LONG_POSTS = process.env.X_LIKES_AUTOPUBLISH_ALLOW_LONG_POSTS !== "false";
@@ -370,12 +372,12 @@ export function buildXLikedAutopostWriterPrompt(input: {
     ? [
         "",
         "Long-Form Multi-Tweet Thread Format (overrides the standalone single-post rule and Fix #4 SKIP rule above):",
-        `- Output a multi-tweet thread of ${threadPartCount} tweets (minimum ${Math.min(threadPartCount, 3)} tweets) separated by a line containing exactly --- between tweets.`,
-        "- Keep EVERY substantive point, experiment result, mechanism, scaling cliff, failure mode, mental-model shift, builder takeaway, and artifact detail from every source part. Do NOT compress, drop points, or turn it into a short summary.",
-        "- Keep each tweet substantial and long-form (~300 to 900 chars per tweet, X Premium thread style), matching the depth and arc of the source thread.",
+        `- Output a multi-tweet thread of ${threadPartCount} tweets (minimum ${Math.min(threadPartCount, 5)} tweets) separated by a line containing exactly --- between tweets.`,
+        "- Keep EVERY substantive point, sub-detail, domain list, secondary trace count, architecture layer breakdown, failure quote/behavior, MLX/BF16 artifact spec, caveat, and open challenge from every source part. Do NOT compress, drop points, or merge into a summary.",
+        "- Match 80% to 100% of the source thread's full length (~400 to 850 chars per tweet, X Premium thread style), preserving every real artifact link (GitHub, Hugging Face, papers).",
         `- End each tweet with sequential counters (1/${threadPartCount}) through (${threadPartCount}/${threadPartCount}) matching the exact number of tweets you output.`,
         "- Reframe third-person research or experiment threads cleanly to what the experiment tested and showed. Do NOT return SKIP, and do NOT invent first-person build claims.",
-        "- Zero em-dashes, zero AI slop, zero author narration (@handle says), zero 5+ word verbatim phrases copied from the source.",
+        `- Fresh wording is mandatory: max ${Math.round(MAX_THREAD_JACCARD_SIMILARITY * 100)}% Jaccard similarity, max ${Math.round(MAX_THREAD_WORD_CONTAINMENT * 100)}% word containment, zero em-dashes, zero AI slop, zero author narration (@handle says), zero 5+ word verbatim phrases copied from the source.`,
         `- Total thread length budget: up to ${X_THREAD_MAX_CHARS} characters.`,
       ].join("\n")
     : "";
@@ -702,13 +704,19 @@ export function getXLikedAutopostContentRejection(input: {
     return `writer exceeded ${maxLength} character budget`;
   }
   if (isThread) {
-    const minParts = Math.max(2, Math.min(input.threadInfo?.partCount ?? 2, 2));
+    const minParts = input.sourceText.length >= 1500 ? Math.min(input.threadInfo?.partCount ?? 2, 5) : 2;
     if (threadParts.length < minParts) {
       return `writer compressed thread into ${threadParts.length} part(s); expected >= ${minParts} --- separated tweets`;
     }
-    const minThreadChars = Math.min(800, Math.round(input.sourceText.length * 0.4));
+    const minThreadChars = Math.round(
+      input.sourceText.length * (input.sourceText.length >= 1000 ? 0.7 : 0.65)
+    );
     if (content.length < minThreadChars) {
       return `writer compressed thread too short (${content.length} chars, min ${minThreadChars})`;
+    }
+    const avgPartChars = content.length / Math.max(1, threadParts.length);
+    if (input.sourceText.length >= 1800 && avgPartChars < 320) {
+      return `writer compressed thread parts too short (avg ${Math.round(avgPartChars)} chars, min 320)`;
     }
   } else if (/^1\s*\/\s*2\b/m.test(content)) {
     return "writer returned thread numbering";
@@ -886,8 +894,8 @@ export function getXLikedAutopostContentRejection(input: {
   const similarity = calculateTextSimilarity(comparableContent, comparableSource);
   const containment = calculateWordContainment(comparableContent, comparableSource);
   const sharedNgrams = findSharedNgrams(comparableContent, comparableSource, VERBATIM_NGRAM_WORDS);
-  const maxJaccard = isThread ? 0.50 : MAX_JACCARD_SIMILARITY;
-  const maxContainment = isThread ? 0.65 : MAX_WORD_CONTAINMENT;
+  const maxJaccard = isThread ? MAX_THREAD_JACCARD_SIMILARITY : MAX_JACCARD_SIMILARITY;
+  const maxContainment = isThread ? MAX_THREAD_WORD_CONTAINMENT : MAX_WORD_CONTAINMENT;
 
   const overlapReasons: string[] = [];
   if (similarity > maxJaccard) {
