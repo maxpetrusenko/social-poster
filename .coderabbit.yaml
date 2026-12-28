@@ -1,0 +1,65 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  high_level_summary: true
+  collapse_walkthrough: true
+  review_status: true
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!**/*.lock"
+    - "!pnpm-lock.yaml"
+    - "!**/package-lock.json"
+    - "!**/yarn.lock"
+    - "!**/uv.lock"
+    - "!**/Cargo.lock"
+    - "!**/*.log"
+    - "!**/*.log.*"
+    - "!logs/**"
+    - "!**/logs/**"
+    - "!state/**"
+    - "!**/state/**"
+    - "!**/*.jsonl"
+    - "!**/*.sqlite"
+    - "!**/*.sqlite3"
+    - "!**/*.db"
+    - "!**/*.pid"
+    - "!**/*.snap"
+    - "!**/*.snap.*"
+    - "!**/__snapshots__/**"
+    - "!dist/**"
+    - "!.next/**"
+    - "!out/**"
+    - "!coverage/**"
+    - "!reports/**"
+    - "!manatee-results/**"
+    - "!**/*.generated.*"
+    - "!**/__pycache__/**"
+  path_instructions:
+    - path: "**/*"
+      instructions: >-
+        Only post Major and Critical bugs (real bugs, broken callers, race
+        conditions, data loss, and security vulnerabilities). Skip Minor,
+        nitpick, style, formatting, naming, and minor refactor comments. Never
+        allow direct calls to api.telegram.org. Flag any committed secrets,
+        tokens, .env values, OAuth credentials, runtime DBs, or Keychain reads
+        (security, keyring, keytar, Safe Storage, cookie-import); secrets belong
+        in Doppler only.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Preserve the required check names ("Local Gates" in pr-gate.yml and
+        "Local build SEO check (pre-deploy)" in seo-indexing-gate.yml). In
+        pull_request_target workflows (shared-pr-gate.yml), ensure untrusted PR
+        code is never checked out or executed with elevated tokens, fork PRs
+        remain blocked from write-scoped jobs, and no auto-merge is added.
+    - path: "scripts/**"
+      instructions: >-
+        Enforce `set -euo pipefail` in bash scripts and safe quoting. Never log
+        secret values, touch Keychain, or call api.telegram.org directly. Verify
+        CLI flags and exit codes before changing scripts used by workflows.
+    - path: "src/**"
+      instructions: >-
+        Focus on auth/OAuth boundaries, XSS/injection, SSRF, posting kill-switch
+        safety, idempotency, and broken API contracts. Skip minor style nits.
